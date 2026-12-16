@@ -358,7 +358,7 @@ pub(crate) fn detect_visual_regions_while(
         }
         if !dup {
             kept.push(cand);
-            if kept.len() >= 48 {
+            if kept.len() >= 96 {
                 break;
             }
         }
@@ -415,7 +415,7 @@ pub(crate) fn detect_visual_regions_while(
 
         let rw = r - l;
         let rh = bot - t;
-        if rw < 48 || rh < 32 {
+        if rw < 42 || rh < 24 {
             continue;
         }
 
@@ -436,7 +436,7 @@ pub(crate) fn detect_visual_regions_while(
 
 fn recover_cards(rgba: &[u8], w: usize, h: usize, boxes: &mut Vec<RawBox>, active: &dyn Fn() -> bool) {
     let edge = |i: usize, step: usize| {
-        (0..3).any(|c| rgba[i+c].abs_diff(rgba[i+c-step]) >= 9)
+        (0..3).any(|c| rgba[i+c].abs_diff(rgba[i+c-step]) >= 7)
     };
     let mut runs = Vec::<HSeg>::new();
     for y in 1..h {
@@ -457,13 +457,32 @@ fn recover_cards(rgba: &[u8], w: usize, h: usize, boxes: &mut Vec<RawBox>, activ
         if i%16 == 0 && !active(){return;}
         for b in runs.iter().skip(i+1).take(360) {
             let height=b.y-a.y;
-            if height<32 || a.x0.abs_diff(b.x0)>9 || a.x1.abs_diff(b.x1)>9 {continue;}
+            if height<24 || a.x0.abs_diff(b.x0)>12 || a.x1.abs_diff(b.x1)>12 {continue;}
             if budget==0 {return;}
             budget-=1;
-            let support=|x:usize| (1..16).filter(|k|edge(((a.y+height*k/16)*w+x)*4,4)).count();
-            let Some(left)=(a.x0.saturating_sub(20).max(1)..=(a.x0+2).min(w-1)).rev().find(|&x|support(x)>=12) else {continue};
-            let Some(right)=(a.x1.saturating_sub(3).max(1)..=(a.x1+20).min(w-1)).find(|&x|support(x)>=12) else {continue};
-            if right < left+48 || height > 10*(right-left) || right-left>height*16 {continue;}
+            // Test the straight part of rounded corners, then reject gaps
+            // between stacked cards that happen to have the same width.
+            let inset=(height/3).min(10);
+            let support=|x:usize| {
+                // A bottom edge of the previous card must not become this one's top.
+                let corner=|y:usize| (x.saturating_sub(5).max(1)..=(x+5).min(w-1))
+                    .any(|col|edge((y*w+col)*4,4));
+                if !corner(a.y+4) || !corner(b.y-5) {return false;}
+                let mut gap=0;
+                let mut hits=0;
+                let step=(height/96).max(1);
+                let mut count=0;
+                for y in (a.y+inset..b.y-inset).step_by(step) {
+                    count+=1;
+                    if edge((y*w+x)*4,4) { hits+=1; gap=0; }
+                    else { gap+=step; if gap>step.max(4) {return false;} }
+                }
+                hits*5>=count*4
+            };
+            let reach=12;
+            let Some(left)=(a.x0.saturating_sub(reach).max(1)..=(a.x0+2).min(w-1)).rev().find(|&x|support(x)) else {continue};
+            let Some(right)=(a.x1.saturating_sub(3).max(1)..=(a.x1+reach).min(w-1)).find(|&x|support(x)) else {continue};
+            if right < left+42 || height > 10*(right-left) || right-left>height*16 {continue;}
             boxes.push(RawBox{x0:left as i32,x1:right as i32,y0:a.y as i32,y1:b.y as i32,score:55.});
         }
     }
@@ -581,6 +600,19 @@ mod tests {
             let matched:Vec<_>=cards.iter().filter(|c| (c.x-x).abs()<=2).collect();
             assert_eq!(matched.len(),1);
             assert_eq!(matched[0].height,109);
+        }
+    }
+
+    #[test]
+    fn stacked_outlined_cards_and_short_chat_bubbles() {
+        let mut rgba=vec![20;640*420*4];
+        for (x,y,w,h) in [(48,80,153,29),(89,130,163,37),(328,48,236,96),(328,156,236,99),(328,267,236,60)] {
+            fill_rounded_rect(&mut rgba,640,420,x,y,w,h,8,[35,45,58]);
+            if x==328 {fill_rounded_rect(&mut rgba,640,420,x+1,y+1,w-2,h-2,7,[21,22,23]);}
+        }
+        let cards=detect_visual_regions(&rgba,640,420,&[]);
+        for (x,y,h) in [(48,80,29),(89,130,37),(328,48,96),(328,156,99),(328,267,60)] {
+            assert!(cards.iter().any(|c|(c.x-x).abs()<=2 && (c.y-y).abs()<=2 && (c.height as i32-h).abs()<=3), "missing {x} {y}");
         }
     }
 

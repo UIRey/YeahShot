@@ -39,11 +39,25 @@ pub(super) fn enrich(
         if !active() {
             return;
         }
-        if !targets.is_empty() {
-            regions.extend(probe_uia_regions_while(&targets, x, y, w, h, &active));
-        }
-        // Reacquire only after UIA. A canceled frame can be freed while
-        // a slow external accessibility provider is still answering.
+        // Publish pixel boundaries before waiting on other applications' UIA providers.
+        let publish = |regions: Vec<DetectedWindow>| {
+            if !active() {
+                return;
+            }
+            if let Some(pending) = state.pending_payload.write().as_mut() {
+                if pending.id == session_id {
+                    pending.detected_windows = regions.clone();
+                }
+            }
+            let _ = app.emit_to(
+                "overlay",
+                "capture-regions-updated",
+                CaptureRegionsUpdated {
+                    session_id,
+                    regions,
+                },
+            );
+        };
         let frame = state
             .active_frame
             .read()
@@ -57,22 +71,14 @@ pub(super) fn enrich(
             return;
         }
         regions.extend(visual);
-        let regions = dedupe_detected_regions(regions, 6);
-        if !active() {
-            return;
-        }
-        if let Some(pending) = state.pending_payload.write().as_mut() {
-            if pending.id == session_id {
-                pending.detected_windows = regions.clone();
+        let mut regions = dedupe_detected_regions(regions, 6);
+        publish(regions.clone());
+        if !targets.is_empty() && active() {
+            let extra = probe_uia_regions_while(&targets, x, y, w, h, &active);
+            if !extra.is_empty() && active() {
+                regions.extend(extra);
+                publish(dedupe_detected_regions(regions, 6));
             }
         }
-        let _ = app.emit_to(
-            "overlay",
-            "capture-regions-updated",
-            CaptureRegionsUpdated {
-                session_id,
-                regions,
-            },
-        );
     });
 }

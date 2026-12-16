@@ -59,6 +59,7 @@ import type {
 type SettingsTab = "home" | "clipboard" | "history" | "model" | "general";
 
 export const SettingsApp: React.FC = () => {
+  const [historyVersion, refreshHistory] = useState(0);
   const [activeTab, setActiveTab] = useState<SettingsTab>("home");
   const [settings, setSettings] = useState<SettingsDto | null>(null);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
@@ -198,7 +199,7 @@ export const SettingsApp: React.FC = () => {
 
 
   useEffect(()=>{
-    const go=()=>invoke<SettingsTab|null>("take_tab").then(tab=>{if(tab)setActiveTab(tab)});
+    const go=()=>invoke<SettingsTab|null>("take_tab").then(tab=>{if(tab==="history")refreshHistory(v=>v+1);if(tab)setActiveTab(tab)});
     const nav=listen("navigate-tab",go);
     void nav.then(go).catch(()=>{});
     const update=listen("settings-updated",async()=>{
@@ -708,7 +709,7 @@ export const SettingsApp: React.FC = () => {
           )}
 
           {/* TAB 2: UNIFIED HISTORY LIBRARY */}
-          {activeTab === "history" && <HistoryPanel canRelease={panelIdle} incognitoMode={settings.incognitoMode} />}
+          {activeTab === "history" && <HistoryPanel key={historyVersion} canRelease={panelIdle} incognitoMode={settings.incognitoMode} />}
           {activeTab==="clipboard"&&<ClipboardPanel canRelease={panelIdle}/>}
 
           {/* TAB 3: TRANSLATION ENGINE, PROFILES, PROMPTS & VLM */}

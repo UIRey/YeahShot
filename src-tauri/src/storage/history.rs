@@ -85,7 +85,10 @@ pub struct HistoryStore {
 
 impl HistoryStore {
     pub fn open() -> Self {
-        let root_dir = app_data_root().join("history");
+        Self::open_at(app_data_root().join("history"))
+    }
+
+    pub(crate) fn open_at(root_dir: PathBuf) -> Self {
         let thumbs_dir = root_dir.join("thumbs");
         let originals_dir = root_dir.join("originals");
         let _ = fs::create_dir_all(&thumbs_dir);
@@ -517,6 +520,11 @@ impl HistoryStore {
             }
         }
         total
+    }
+
+    pub(crate) fn count_saved_paths(&self, paths: &[String]) -> usize {
+        let index = self.mu.lock();
+        paths.iter().filter(|path| index.items.iter().any(|item| &item.saved_path == *path)).count()
     }
 
     pub fn query(

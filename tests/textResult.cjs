@@ -46,12 +46,35 @@ const emit=(i,type,more={})=>channels[i].onmessage({type,...more})
  tokens[0].click();await tick();tokens[1].click();await tick()
  document.body.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,code:'KeyC',ctrlKey:true}))
  await tick()
+ if(tokens[0].dataset.join!=='r'||tokens[1].dataset.join!=='l')throw Error('adjacent words did not merge')
+ const runWidth=parseFloat(tokens[0].style.getPropertyValue('--run-width'))
+ if(Math.abs(runWidth-(tokens[1].getBoundingClientRect().right-tokens[0].getBoundingClientRect().left))>.01 ||
+   !Number.isFinite(runWidth)||getComputedStyle(tokens[1],'::before').content!=='none')throw Error('expected one surface')
+ const pane=tokens[0].parentElement
+ pane.style.width='72px';window.dispatchEvent(new Event('resize'));await tick()
+ if(tokens[0].style.getPropertyValue('--run-width')||tokens[0].dataset.join||tokens[1].dataset.join)throw Error('joined across a line break')
+ pane.style.width='';window.dispatchEvent(new Event('resize'));await tick()
+ tokens[1].click();await tick()
+ if(tokens[0].dataset.join||tokens[1].dataset.join)throw Error('stale join')
+ tokens[1].click();await tick()
  const drag=document.querySelector('.drag').getBoundingClientRect().width
  const overflow=[...document.querySelectorAll('header,footer')].some(x=>x.scrollWidth>x.clientWidth)
  const before=document.querySelector('.rsBody').clientHeight
  click('已选 2 词');await tick()
  const preview=document.querySelector('.rsPopover')?.textContent
  const stable=before===document.querySelector('.rsBody').clientHeight
+ const mouse=(target,type,detail,x)=>target.dispatchEvent(new MouseEvent(type,{bubbles:true,detail,clientX:x,clientY:80,buttons:type==='mouseup'?0:1}))
+ document.querySelector('[title="取消选择"]').click();await tick()
+ mouse(tokens[0],'mousedown',1,28);mouse(tokens[0],'mouseup',1,28);await tick()
+ mouse(tokens[0],'mousedown',2,28);await tick()
+ mouse(tokens[1],'mousemove',2,88);mouse(tokens[1],'mouseover',2,88);mouse(tokens[1],'mouseup',2,88);await tick()
+ if(pane.querySelectorAll('[aria-pressed=true]').length!==2||pane.children.length!==2)throw Error('drag accidentally split word')
+ document.querySelector('[title="取消选择"]').click();await tick()
+ for(const detail of [1,2]){mouse(tokens[0],'mousedown',detail,28);await tick();mouse(tokens[0],'mouseup',detail,28);await tick()}
+ if(pane.children.length!==6)throw Error('double-click failed')
+ pane.children[0].click();await tick()
+ pane.children[4].dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}));await tick()
+ if(!document.querySelector('footer').textContent.includes('已选 5 字'))throw Error('wrong character count')
  events['text-commit']({payload:{...task,id:2,translate:true}})
  await tick()
  emit(2,'ocrCompleted',{blocks,engineName:'test'})

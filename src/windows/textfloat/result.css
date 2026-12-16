@@ -131,8 +131,7 @@
   color: var(--accent);
 }
 .rs button.main,
-.rs button.main:hover:not(:disabled),
-.rs .rsWord[aria-pressed="true"] {
+.rs button.main:hover:not(:disabled) {
   background: linear-gradient(180deg, #119eda, #0874b0);
   box-shadow:
     inset 0 1px 0 #cbf3ff94,
@@ -200,27 +199,83 @@
 
 .rs .droplets .rsPane {
   user-select: none;
+  display:flex;
+  flex-wrap:wrap;
+  align-content:flex-start;
+  align-items:center;
 }
-.rs button.rsWord {
-  background: linear-gradient(160deg, #edf7ff21, #d7edff10);
-  box-shadow:
-    inset 0 1px #f4fbff22,
-    inset 0 0 0 1px #dbebff10;
-  border-radius: 8px;
-  white-space: pre-wrap;
-  max-width: 100%;
-  font: inherit;
-  font-size: 14px;
-  padding: 2px 7px;
-  margin: 2px;
-  min-height: 28px;
+.rs .rsPane button.rsWord {
+  position: relative;
+  isolation:isolate;
+  flex:none;
+  max-width:calc(100% - 4px);
+  background:none;
+  box-shadow:none;
+  border-radius:11px;
+  white-space:pre-wrap;
+  font:inherit;
+  font-size:14px;
+  padding:2px 8px;
+  margin:2px;
+  min-height:29px;
 }
-.rs button.rsWord:hover:not([aria-pressed="true"]) {
-  box-shadow: inset 0 0 0 1px var(--accent);
+/* Cover the half-gaps for pointer gestures without reflowing the text. */
+.rs .rsWord::after {
+  content:"";
+  position:absolute;
+  inset:-2px;
 }
-.rs button.punct[aria-pressed="false"] {
-  padding-inline: 2px;
-  background: none;
+.rs .rsWord::before {
+  content:"";
+  position:absolute;
+  pointer-events:none;
+  z-index:-1;
+  inset:0;
+  border-radius:11px;
+  background:linear-gradient(160deg,#edf7ff21,#d7edff0c);
+  box-shadow:inset 0 1px #f4fbff20,inset 0 0 0 1px #dbebff0e;
+  right:auto;
+  width:100%;
+  transition:border-radius 150ms ease;
+}
+.rs .rsPane .rsWord.punct {padding-inline:4px}
+.rs .rsWord.punct:not([aria-pressed=true])::before {opacity:.45}
+.rs .rsWord:not([aria-pressed=true]):hover::before {background-color:#b4e8ff1c}
+.rs .rsPane .rsWord.related::before {
+  background:linear-gradient(#38bdf85c,#0e9ee13d);
+  box-shadow:inset 0 0 0 1px #7dd3fcc2;
+}
+.rs .rsPane .rsWord[aria-pressed=true] {
+  color:white;
+  text-shadow:0 1px 2px #00325770;
+}
+.rs .rsWord[aria-pressed=true]::before {
+  width:var(--run-width,100%);
+  border-radius:999px;
+  background:linear-gradient(#20b6f1,#078cd1 65%,#087dc4);
+  box-shadow:inset 0 1px #b6efffa8,inset 0 -1px #4ec6ff66,0 4px 9px -4px #0ba9fb8c;
+  animation:rsDropIn 175ms ease-out;
+}
+/* Only the leading button paints. The remaining buttons still receive clicks. */
+.rs .rsWord[aria-pressed=true][data-join*="l"]::before {
+  content:none;
+}
+.rs .rsWord[aria-pressed=true][data-join="r"]::before {
+  transition:width var(--run-duration,105ms) cubic-bezier(.16,.8,.28,1);
+  animation:rsMerge 165ms ease-out;
+}
+@keyframes rsMerge {
+  from {transform:scaleY(.93)}
+  60% {transform:scaleY(1.035)}
+  to {transform:scaleY(1)}
+}
+@keyframes rsDropIn {
+  0% {transform:scale(.92,.82)}
+  58% {transform:scale(1.015,1.065)}
+  100% {transform:scale(1)}
+}
+@media (prefers-reduced-motion: reduce) {
+  .rs .rsPane button.rsWord::before {animation:none;transition:none}
 }
 .rsMenu,
 .rsPopover,
@@ -462,9 +517,6 @@
 }
 
 .rs .rsHead{display:none}
-.rs .rsPane.linked{border:none;background:rgba(56,189,248,.06);border-radius:8px}
-.rs .rsWord.related{background:rgba(56,189,248,.22);box-shadow:inset 0 0 0 1.5px rgba(125,211,252,.8);color:#f0f9ff;border-bottom:none}
-.rs .rsWord[aria-pressed=true]{background:#0ea5e9;color:white}
 @media(min-width:680px){
 .rs .both .rsHead,.rs .both article{display:grid;grid-template-columns:1fr 1fr;gap:0;margin:0}
 .rs .both .rsHead{height:28px;line-height:28px;font-size:11px;color:#aec3d8;border-bottom:1px solid var(--line)}

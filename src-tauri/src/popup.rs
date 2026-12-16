@@ -30,6 +30,11 @@ static TAB: Mutex<Option<String>> = Mutex::new(None);
 pub fn take_tab() -> Option<String> {
     TAB.lock().take()
 }
+pub(crate) fn navigate_settings(app: &AppHandle, tab: String) {
+    *TAB.lock() = Some(tab);
+    commands::present_settings(app);
+    let _ = app.emit_to("settings", "navigate-tab", ());
+}
 pub(crate) fn remember_tab(tab: String) {
     if matches!(tab.as_str(),"clipboard"|"history"|"model"|"general") {
         TAB.lock().get_or_insert(tab);
@@ -268,9 +273,7 @@ pub async fn panel_action(
     }
     match action.as_str() {
         "home" | "history" | "general" | "clipboard" => {
-            *TAB.lock() = Some(action);
-            commands::present_settings(&app);
-            let _ = app.emit_to("settings", "navigate-tab", ());
+            navigate_settings(&app, action);
         }
         "workbench" => commands::trigger_clipboard_workbench(&app),
         "quit" => app.exit(0),

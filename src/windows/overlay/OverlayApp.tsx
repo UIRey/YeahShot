@@ -30,6 +30,7 @@ import {
   Smile,
   Square,
   Stamp,
+  PaintBucket,
   Type,
   Undo2,
   X,
@@ -1555,7 +1556,9 @@ export const OverlayApp: React.FC = () => {
       session.detectedWindows.some(peer=>peer.kind==="card" && peer.source==="visual" &&
         peer.zOrder===c.zOrder && Math.abs(c.y-peer.y)<=3 && Math.abs(c.height-peer.height)<=4 &&
         (peer.x+peer.width<=c.x || c.x+c.width<=peer.x)));
-    if(cardIndex>0) deduped.unshift(...deduped.splice(cardIndex,1));
+    // An aligned dashboard column may itself contain a smaller chat card.
+    if (cardIndex > 0 && !deduped.slice(0, cardIndex).some(c => c.source === "visual" && c.kind === "card"))
+      deduped.unshift(...deduped.splice(cardIndex,1));
     return deduped;
   }, [session]);
   earlySelection.current=([id,x,y,width,height])=>{
@@ -2641,8 +2644,9 @@ const propertyBar=hasProperties?(
                   </div>
                 ) : annotationTool==="mosaic"||annotationTool==="eraser"?null: (
                   <div className="flex items-center gap-1.5">
-{canSpot&&<><button type="button" title="聚光" aria-label="聚光" aria-pressed={spotlight} onClick={()=>setSpot(true)} className="rounded-md p-0.5 hover:bg-white/10 aria-pressed:ring-2 ring-sky-400">
-<svg width="19" height="19" viewBox="0 0 20 20"><rect x="1" y="2" width="18" height="16" rx="4" fill="#0f172a" stroke="#94a3b8"/><circle cx="10" cy="10" r="5" fill="#e0f2fe"/></svg>
+{canSpot&&<><button type="button" title="聚光" aria-label="聚光" aria-pressed={spotlight} onClick={()=>setSpot(v=>!v)}
+ className={`relative grid h-4 w-4 shrink-0 place-items-center rounded-full border bg-slate-950 transition before:absolute before:-inset-1.5 before:rounded-full focus-visible:outline-sky-300 ${spotlight ? "scale-125 border-white ring-2 "+nestTheme.swatchRing : "border-white/40 hover:scale-110 hover:border-white/90"}`}>
+ <span className="h-2 w-2 rounded-full bg-sky-50 shadow-[0_0_4px_#bae6fd]" />
 </button><span className="h-4 w-px bg-white/20"/></>}
                     {ANNOTATION_COLORS.map((c) => (
                       <button
@@ -2803,7 +2807,9 @@ const propertyBar=hasProperties?(
                   ))}
                 </div></>}
  {annotationTool==="text"&&<><span className="h-4 w-px bg-white/20"/>{[2,4,6].map((v,i)=><button key={v} aria-label={"字号"+v} className="rounded-lg px-2 py-1 hover:bg-white/15 aria-pressed:bg-sky-500" aria-pressed={textSize===v} onClick={()=>setTextSize(v)}>{["小","中","大"][i]}</button>)}</>}
-{annotationTool==="text"&&<><span className="h-4 w-px bg-white/20"/><button aria-pressed={textBg} className="p-1 rounded-lg aria-pressed:bg-sky-500" onClick={()=>setTextBg(!textBg)}>背景</button>
+{annotationTool==="text"&&<><span className="h-4 w-px bg-white/20"/><button type="button" title="文字背景" aria-label="文字背景" aria-pressed={textBg}
+ className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 transition hover:border-white/30 hover:bg-white/15 active:scale-95 aria-pressed:bg-sky-500 aria-pressed:hover:bg-sky-400 focus-visible:outline-sky-300"
+ onClick={()=>setTextBg(v=>!v)}><PaintBucket size={14} aria-hidden/>背景</button>
 {textBg&&<>{[0,1].map(v=><React.Fragment key={v}>
 {v===1&&<input data-text-radius aria-label="圆角比例" className="w-[90px] cursor-pointer accent-sky-400" type="range" min="0" max="1" step=".05" value={radius} onChange={e=>setRadius(+e.target.value)} onPointerUp={()=>document.querySelector<HTMLInputElement>("[data-annotation-input]")?.focus()} />}
 <button title={v?"胶囊":"直角"} className="p-1 rounded hover:bg-white/10" onClick={()=>setRadius(v)}>

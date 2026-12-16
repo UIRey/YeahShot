@@ -11,7 +11,7 @@ Capture, translate in place, take 2D panorama & scrolling screenshots, sub-captu
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/UIRey/YeahShot/releases)
 [![Built with Tauri 2](https://img.shields.io/badge/Tauri-2.x%20%2B%20Rust-24C8D8?logo=tauri)](https://tauri.app/)
-[![Version](https://img.shields.io/badge/Version-v2.9.4-brightgreen)](https://github.com/UIRey/YeahShot/releases)
+[![Version](https://img.shields.io/badge/Version-v2.10.0-brightgreen)](https://github.com/UIRey/YeahShot/releases)
 
 [简体中文](README.md) | **English**
 
@@ -156,4 +156,4 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for deep technical details.
 
 Licensed under **[GNU General Public License v3.0 (GPL-3.0-or-later)](LICENSE)**.
 
-Built with: [Tauri](https://tauri.app/) · [PaddleOCR (PP-OCRv4)](https://github.com/PaddlePaddle/PaddleOCR) & [oar-ocr](https://crates.io/crates/oar-ocr) · [jieba-rs](https://github.com/messense/jieba-rs) · [React](https://react.dev/) · [Tailwind CSS](https://tailwindcss.com/) · [Lucide Icons](https://lucide.dev/)
+Built with: [Tauri](https://tauri.app/) · [PaddleOCR (PP-OCRv4)](https://github.com/PaddlePaddle/PaddleOCR) & [oar-ocr](https://crates.io/crates/oar-ocr) · [jieba-rs](https://github.com/messense/jieba-rs) · [ECDICT](https://github.com/skywind3000/ECDICT) ([MIT License](src-tauri/resources/ECDICT-LICENSE.txt)) · [React](https://react.dev/) · [Tailwind CSS](https://tailwindcss.com/) · [Lucide Icons](https://lucide.dev/)

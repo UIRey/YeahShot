@@ -199,7 +199,12 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
   noExtraDividers();const mosaic=counts()
   await press('消除笔')
   noExtraDividers();const eraser=counts()
-  await press('文字');await press('贴纸')
+  await press('文字')
+  const background=labelled('文字背景')
+  if (!background?.querySelector("svg") || !background.className.includes("hover:bg-")) throw Error("missing background feedback")
+  await press('文字背景')
+  if (!labelled("圆角比例")) throw Error("missing radius")
+  await press('文字背景');await press('贴纸')
   const emoji=counts()
   await press('矩形')
   const positions=()=>[...tools().querySelectorAll("button[title]")].filter(b=>['矩形','椭圆','放大镜','聚光灯'].includes(b.title)).map(b=>b.getBoundingClientRect().left).join(',')
@@ -209,6 +214,7 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
     if(!fixed||positions()!==fixed)throw Error('toolbar moved '+k)
   }
   if(labelled('聚光灯')||!labelled("聚光"))throw Error('spotlight palette');
+  if(!labelled("聚光").classList.contains("h-4") || !labelled("聚光").classList.contains("w-4"))throw Error("spotlight size")
   await press("聚光")
   if(!tools().querySelector('[title="聚光"][aria-pressed=true]')||counts()[1])throw Error('unexpected border')
   tools().querySelector('[aria-label^="标注颜色"]').click();await tick()

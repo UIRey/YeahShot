@@ -316,6 +316,7 @@ pub fn run() {
             commands::get_staged_clips,
             commands::copy_staged_clip,
             commands::save_staged_clip,
+            commands::save_all_staged_clips,
             commands::remove_staged_clip,
             commands::clear_staged_clips,
             commands::stage_selection_clip,

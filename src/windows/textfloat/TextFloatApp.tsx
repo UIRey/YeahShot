@@ -1,3 +1,4 @@
+import { localLinks } from "../../lib/phraseLinks";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -275,7 +276,10 @@ function Result({
   const pointerPos = useRef<{ x: number; y: number } | null>(null);
   const edgeRaf = useRef<number | null>(null);
   const lastTap = useRef<{
+    double?: boolean;
     time: number;
+    x: number;
+    y: number;
     word: Word;
     selected: Set<string>;
   } | null>(null);
@@ -300,13 +304,25 @@ function Result({
       })),
     [blocks, tr, visual],
   );
+  const displaySpans = (raw: string) => {
+    const source = Object.hasOwn(spans, raw) ? spans[raw] : [];
+    if (granularity !== "smart") return source;
+    const result: Span[] = [];
+    for (const token of source) {
+      const previous = result.at(-1);
+      if (previous && previous.utf16End === token.utf16Start && /^[。！？.!?，,、；;：:]+$/u.test(token.text)) {
+        result[result.length-1] = { ...previous, text: previous.text + token.text, utf16End: token.utf16End };
+      } else result.push(token);
+    }
+    return result;
+  };
   const all = useMemo(() => {
     const list = (s: Side) =>
       rows.flatMap((b) =>
         words(
           b[s],
           b.id,
-          Object.hasOwn(spans, b[s]) ? spans[b[s]] : [],
+          displaySpans(b[s]),
           new Set(
             [...expanded]
               .filter((k) => k.startsWith(s + ":"))
@@ -337,6 +353,73 @@ function Result({
     }
   }, [split, all, side, selected]);
 
+  // Preserve each token's hit area. Only fuse neighbours on the same visual line.
+  React.useLayoutEffect(() => {
+    const root = body.current;
+    if (!root || !split) return;
+    const update = () => {
+      const joins = new Map<HTMLElement, string>();
+      const widths = new Map<HTMLElement, number>();
+      let head: HTMLElement | undefined;
+      let left = 0;
+      let prev: HTMLElement | undefined;
+      let box: DOMRect | undefined;
+      for (const word of root.querySelectorAll<HTMLElement>('.rsWord[aria-pressed="true"]')) {
+        const rect = word.getBoundingClientRect();
+        if (prev && box && prev.nextElementSibling === word &&
+            Math.abs(box.top - rect.top) < 1 && Math.abs(box.bottom - rect.bottom) < 1 &&
+            Math.abs(rect.left - box.right - 4) < 1) {
+          joins.set(prev, (joins.get(prev) ?? "") + "r");
+          joins.set(word, "l");
+          if (head) widths.set(head, rect.right - left);
+        } else {
+          head = word;
+          left = rect.left;
+        }
+        prev = word;
+        box = rect;
+      }
+      // One surface per run, anchored on the first word. Measure before writing
+      // so neither wrapping nor the individual word hit boxes change.
+      for (const word of root.querySelectorAll<HTMLElement>("[data-join]")) {
+        if (!joins.has(word)) delete word.dataset.join;
+        if (!widths.has(word)) word.style.removeProperty("--run-width");
+      }
+      for (const [word, join] of joins) {
+        if (word.dataset.join !== join) word.dataset.join = join;
+        const width = widths.get(word);
+        if (width) {
+          const previous = parseFloat(word.style.getPropertyValue("--run-width")) || 0;
+          if (width !== previous) {
+            word.style.setProperty("--run-duration", width > previous ? "105ms" : "0ms");
+            word.style.setProperty("--run-width", width + "px");
+          }
+        }
+      }
+    };
+    update();
+    if (selected.size < 2) return;
+    const observer = new ResizeObserver(update);
+    observer.observe(root);
+    root.querySelectorAll(".rsPane:has([aria-pressed=true])").forEach(pane=>observer.observe(pane));
+    window.addEventListener("resize", update);
+    return () => { observer.disconnect(); window.removeEventListener("resize", update); };
+  }, [split, selected, side, both, all, editing, picture]);
+
+  const selectionLabel = useMemo(() => {
+    if (!split || !selected.size) return "";
+    if (granularity === "char") return selected.size + " 字";
+    const parts = [...expanded].filter(k => k.startsWith(side + ":"))
+      .map(k => k.slice(side.length + 1).split("-").map(Number));
+    let chars = 0, units = 0;
+    for (const w of all[side]) {
+      if (!selected.has(w.key)) continue;
+      if (parts.some(([id, start, end]) => id === w.block && start <= w.utf16Start && end >= w.utf16End)) chars++;
+      else if (!/^\p{P}+$/u.test(w.text)) units++;
+    }
+    if (!units) return (chars || selected.size) + " 字";
+    return units + (granularity === "line" ? " 行" : " 词") + (chars ? " · " + chars + " 字" : "");
+  }, [split, selected, expanded, side, all, granularity]);
   const picked = split
     ? selected.size &&
       selected.size === all[side].length &&
@@ -347,7 +430,11 @@ function Result({
       : selectedString(all[side], selected)
     : native;
 
+  const local = useMemo(() => both && done && split
+    ? localLinks(all.original, all.translated) : new Map<Word, Set<Word>>(),
+    [all, both, done, split]);
   const cache = useRef(new Map<string, string>());
+  const inFlight = useRef(new Map<string, Promise<string>>());
   const [, refreshLinks] = useState(0);
   const related = new Set<string>(),
     missing = new Map<string, string>();
@@ -378,10 +465,14 @@ function Result({
     const row = rows.find((r) => r.id === w.block)!;
     const target = row[other].toLowerCase(),
       tokens = all[other].filter((v) => v.block === w.block);
+    if (w.utf16Start === 0 && w.utf16End === row[side].length) {
+      tokens.forEach(token => related.add(token.key));
+      continue;
+    }
     const pos = (w.utf16Start + w.utf16End) / 2 / row[side].length;
     const match = (value: string, loose = false, center = pos) => {
       const q = norm(value);
-      if (!q || /^(a|an|the|of|to|in|is|are)$/.test(q)) return false;
+      if (!q || (!loose && /^(a|an|the|of|to|in|is|are)$/.test(q))) return false;
       let best: typeof tokens = [],
         distance = Infinity;
       for (let i = target.indexOf(q); i >= 0; i = target.indexOf(q, i + 1)) {
@@ -395,6 +486,7 @@ function Result({
           continue;
         if (/[a-z0-9]/.test(q[0]) && /[a-z0-9]/.test(target[i - 1] ?? ""))
           continue;
+        if (/[a-z0-9]/.test(q.at(-1)!) && /[a-z0-9]/.test(target[i + q.length] ?? "")) continue;
         const d = Math.abs((i + q.length / 2) / target.length - center);
         if (d < distance) {
           distance = d;
@@ -412,12 +504,20 @@ function Result({
     const matched = parts.map((part) => {
       const center = (part.utf16Start + part.utf16End) / 2 / row[side].length;
       for (const u of units) {
-        const from = side === "original" ? u.orig : u.trans;
+        const from = norm(side === "original" ? u.orig : u.trans);
+        const sentence = row[side].toLowerCase();
         if (!from) continue;
-        for (let i = row[side].indexOf(from); i >= 0; i = row[side].indexOf(from,i+1)) {
+        for (let i = sentence.indexOf(from); i >= 0; i = sentence.indexOf(from,i+1)) {
+          if (/[a-z0-9]/.test(from[0]) && /[a-z0-9]/.test(sentence[i-1] ?? "")) continue;
+          if (/[a-z0-9]/.test(from.at(-1)!) && /[a-z0-9]/.test(sentence[i+from.length] ?? "")) continue;
           if (i < part.utf16End && i + from.length > part.utf16Start &&
               match(side === "original" ? u.trans : u.orig, true, center)) return true;
         }
+      }
+      const hits = local.get(part);
+      if (hits?.size) {
+        hits.forEach(token => related.add(token.key));
+        return true;
       }
       return match(part.text,false,center);
     });
@@ -430,6 +530,7 @@ function Result({
       side,
       w.key,
       w.text,
+      row[other],
     ]);
     const value = cache.current.get(key);
     if (value === undefined) missing.set(key, w.text);
@@ -445,6 +546,7 @@ function Result({
   }
   useEffect(() => {
     if (!missing.size) return;
+    const version = rev.current;
     let live = true;
     const timer = setTimeout(async () => {
       const queue = [...missing].values();
@@ -453,20 +555,30 @@ function Result({
           for (const [key, text] of queue) {
             if (!live) return;
             try {
-              const value = await invoke<string>("translate_text_snippet", {
-                text,
-                targetLang: side === "original" ? lang : "auto",
-                useLlm: false,
-              });
-              if (live) cache.current.set(key, value || "");
+              let pending = inFlight.current.get(key);
+              if (!pending) {
+                const destination = side === "original" ? translation : original;
+                const auto = /[\u3040-\u30ff]/u.test(destination) ? "ja" :
+                  /[\uac00-\ud7af]/u.test(destination) ? "ko" :
+                  /\p{Script=Han}/u.test(destination) ? "zh" :
+                  /\p{Script=Han}/u.test(text) && /[a-z]/i.test(destination) ? "en" : "auto";
+                pending = invoke<string>("translate_text_snippet", {
+                  text,
+                  targetLang: side === "original" && lang !== "auto" ? lang : auto,
+                  useLlm: false,
+                }).finally(() => inFlight.current.delete(key));
+                inFlight.current.set(key, pending);
+              }
+              const value = await pending;
+              if (value && version === rev.current) cache.current.set(key, value);
             } catch {
-              /* keep paragraph hint */
+              /* Leave uncertain matches unmarked. */
             }
           }
         }),
       );
       if (live) refreshLinks((v) => v + 1);
-    }, 120);
+    }, 80);
     return () => {
       live = false;
       clearTimeout(timer);
@@ -501,6 +613,7 @@ function Result({
   }
 
   function clear() {
+    lastTap.current = null;
     select(empty());
     highlight("");
     invalidate(false);
@@ -1019,7 +1132,7 @@ function Result({
     const updated = words(
       w.raw,
       w.block,
-      spans[w.raw],
+      displaySpans(w.raw),
       new Set(
         [...next]
           .filter((k) => k.startsWith(a + ":"))
@@ -1038,8 +1151,8 @@ function Result({
     stopEdgeScroll();
   }
 
-  function startWord(w: Word, a: Side, shift = false) {
-    let base = side === a ? selected : empty();
+  function startWord(w: Word, a: Side, shift = false, initial = selected) {
+    let base = side === a ? initial : empty();
     const list = all[a],
       i = list.indexOf(w);
     const start =
@@ -1125,14 +1238,10 @@ function Result({
   function pane(id: number, a: Side, value: string) {
     const chosen = side === a;
     const tokens = all[a].filter((w) => w.block === id);
-    const linked =
-      !chosen &&
-      !tokens.some((w) => related.has(w.key)) &&
-      all[side].some((w) => w.block === id && selected.has(w.key));
     return (
       <div
         key={a}
-        className={"rsPane " + a + (linked ? " linked" : "")}
+        className={"rsPane " + a}
         data-side={a}
         data-block={id}
       >
@@ -1191,18 +1300,22 @@ function Result({
                   e.preventDefault();
                   const prev = lastTap.current;
                   if (
-                    prev &&
+                    prev && e.detail === 2 && !e.shiftKey &&
                     chosen &&
                     prev.word.key === w.key &&
                     performance.now() - prev.time < 350
                   ) {
-                    explode(w, a, prev.selected);
-                    lastTap.current = null;
+                    // Commit a double click only on release. The second press
+                    // may instead be the beginning of a continuous drag.
+                    lastTap.current = { ...prev, double: true, x: e.clientX, y: e.clientY };
+                    pointerPos.current = { x: e.clientX, y: e.clientY };
+                    startWord(w, a, false, prev.selected);
                     return;
                   }
                   lastTap.current = {
                     word: w,
                     time: performance.now(),
+                    x: e.clientX, y: e.clientY,
                     selected: chosen ? selected : empty(),
                   };
                   pointerPos.current = { x: e.clientX, y: e.clientY };
@@ -1210,7 +1323,8 @@ function Result({
                 }}
                 onMouseEnter={() => {
                   const d = drag.current;
-                  if (d?.side === a)
+                  if (d?.side === a) {
+                    if (lastTap.current?.word.key !== w.key) lastTap.current = null;
                     select(
                       rangeSelection(
                         all[a].map((v) => v.key),
@@ -1219,6 +1333,7 @@ function Result({
                         d.base,
                       ),
                     );
+                  }
                 }}
                 onClick={(e) => {
                   if (e.detail === 0) {
@@ -1244,11 +1359,21 @@ function Result({
   useEffect(() => {
     const onWinMouseMove = (e: MouseEvent) => {
       if (!drag.current) return;
+      const tap = lastTap.current;
+      if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 5) lastTap.current = null;
       pointerPos.current = { x: e.clientX, y: e.clientY };
       startEdgeScrollIfNeeded();
     };
-    const stop = () => {
+    const stop = (e: MouseEvent) => {
       if (drag.current) {
+        const tap = lastTap.current;
+        if (tap?.double) {
+          lastTap.current = null;
+          if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= 5) {
+            explode(tap.word, drag.current.side, tap.selected);
+            return;
+          }
+        }
         drag.current = null;
         stopEdgeScroll();
       } else if (!split) {
@@ -1256,6 +1381,7 @@ function Result({
       }
     };
     const onBlur = () => {
+      lastTap.current = null;
       drag.current = null;
       stopEdgeScroll();
     };
@@ -1758,7 +1884,7 @@ function Result({
               {invalid
                 ? "重新选择"
                 : split
-                  ? "已选 " + selected.size + " 词"
+                  ? "已选 " + selectionLabel
                   : "已选 " + graphemeCount(picked) + " 字"}
             </button>
             {menu === "preview" && !invalid && (

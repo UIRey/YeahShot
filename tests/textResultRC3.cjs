@@ -33,6 +33,10 @@ const initialTask = {
 };
 async function invoke(cmd, a) {
   calls.push(cmd);
+  if(cmd==="translate_text_snippet" && a.text==="Zorble") {
+    await new Promise(resolve=>setTimeout(resolve,240));return "术语";
+  }
+  if(cmd==="align_bilingual_phrases")return [{id:1,units:[{orig:"zorble",trans:"术语"}]}]
   if(cmd==="translate_text_snippet" && a.useLlm===false)return a.text==="世界"?"world":"hello";
   if (cmd === "pending_text") return initialTask;
   if (cmd === "ack_text") return true;
@@ -171,6 +175,49 @@ const click = (name) => {
   if(targets[0].classList.contains("related")||!targets[2].classList.contains("related"))throw Error("relative repeat");
   echoes[0].dispatchEvent(new MouseEvent("click",{bubbles:true,shiftKey:true}));await tick();
   if(!targets[0].classList.contains("related")||!targets[2].classList.contains("related"))throw Error("multi match");
+  const samples = [
+    ["Follow the coastal trail to the lighthouse.","沿着 海岸 小道 前往 灯塔。"],
+    ["The best time for photography is sunset.","摄影 的 最佳 时间 是 日落。"],
+    ["Walk back through the old town.","穿过 老城区 往回 走。"]
+  ];
+  events["text-commit"]({payload:{...initialTask,id:104,blocks:samples.map(([rawText],i)=>({...initialTask.blocks[0],id:i+1,rawText})),translations:{1:samples[0][1],2:samples[1][1],3:samples[2][1]}}});
+  await tick();await tick();
+  if(!document.querySelector(".both")){document.querySelector('[title="对照"]').click();await tick()}
+  if(!document.querySelector(".droplets")){document.body.dispatchEvent(new KeyboardEvent("keydown",{bubbles:true,code:"KeyD",ctrlKey:true}));await tick();await tick()}
+  const checkLink=async (from,to)=>{
+    document.querySelector('[title="取消选择"]')?.click();await tick();
+    for(const word of from.split("|")){
+      const el=[...document.querySelectorAll(".rsWord")].find(w=>w.textContent===word);
+      if(!el)throw Error("absent "+word)
+      el.click();await tick()
+    }
+    const got=[...document.querySelectorAll(".rsWord.related")].map(w=>w.textContent).join("|")
+    if(got!==to)throw Error(from+" expected "+to+" got "+got)
+  }
+  await checkLink("best","最佳");
+  await checkLink("最佳|时间","best|time");
+  await checkLink("coastal|trail","海岸|小道");
+  await checkLink("海岸|小道","coastal|trail");
+  await checkLink("灯塔。","lighthouse.");
+  await checkLink("photography","摄影");
+  await checkLink("老城区","old|town.");
+  await checkLink("Walk|back","往回|走。");
+  const custom={...initialTask,id:105,blocks:[{...initialTask.blocks[0],rawText:"Zorble time"}],translations:{1:"术语 时间"}};
+  async function loadPair(payload){
+    events["text-commit"]({payload});await tick();await tick();
+    if(!document.querySelector(".both")){document.querySelector('[title="对照"]').click();await tick()}
+    if(!document.querySelector(".droplets")){document.body.dispatchEvent(new KeyboardEvent("keydown",{bubbles:true,code:"KeyD",ctrlKey:true}));await tick();await tick()}
+  }
+  await loadPair(custom);
+  const customWords=document.querySelectorAll(".original .rsWord");
+  customWords[0].click();await tick();await tick();
+  await checkLink("time","时间");
+  await tick();await tick();await tick();
+  if(document.querySelector(".related")?.textContent!=="时间")throw Error("stale translation overwrote selection")
+  await checkLink("Zorble","术语");
+  await loadPair({...custom,id:106,ai:true,align:true});
+  await checkLink("Zorble","术语");
+  await checkLink("术语","Zorble");
   parent.document.title = JSON.stringify({
     width: innerWidth,
     hydratedText,
@@ -220,7 +267,7 @@ try {
         "--disable-extensions",
         "--user-data-dir=" + path.join(d, "profile"),
         "--window-size=" + width + ",400",
-        "--virtual-time-budget=2600",
+        "--virtual-time-budget=8000",
         "--dump-dom",
         require("node:url").pathToFileURL(path.join(d, "host.html")).href,
       ],

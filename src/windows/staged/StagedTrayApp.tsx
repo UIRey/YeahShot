@@ -11,6 +11,8 @@ import {
   Copy,
   Download,
   FolderDown,
+  History,
+  Loader2,
   Layers,
   Maximize2,
   Rows2,
@@ -28,21 +30,29 @@ interface StagedClipDto {
   createdLabel: string;
 }
 
-const clipName = (clip: StagedClipDto) => clip.isCollage ? '拼图' : 'L' + clip.depth + ' 截图';
+const clipName = (clip: StagedClipDto) =>
+  clip.isCollage ? "拼图" : "L" + clip.depth + " 截图";
 
 function getStagedUrl(id: string): string {
   const isWin = navigator.userAgent.includes("Windows");
-  return isWin ? `http://capture.localhost/staged/${id}` : `capture://localhost/staged/${id}`;
+  return isWin
+    ? `http://capture.localhost/staged/${id}`
+    : `capture://localhost/staged/${id}`;
 }
 
 export const StagedTrayApp: React.FC = () => {
   const [clips, setClips] = useState<StagedClipDto[]>([]);
-  const sourceCount = clips.filter(c => !c.isCollage).length;
+  const saving = useRef(false);
+  const [batch, setBatch] = useState<"save" | "view" | null>(null);
+  const sourceCount = clips.filter((c) => !c.isCollage).length;
   const [feedback, setFeedback] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [previewClip, setPreviewClip] = useState<StagedClipDto | null>(null);
   const [alignMax, setAlignMax] = useState<boolean>(true);
-  const savedBoundsRef = useRef<{ pos: PhysicalPosition; size: PhysicalSize } | null>(null);
+  const savedBoundsRef = useRef<{
+    pos: PhysicalPosition;
+    size: PhysicalSize;
+  } | null>(null);
 
   const openLightbox = async (clip: StagedClipDto) => {
     try {
@@ -59,16 +69,32 @@ export const StagedTrayApp: React.FC = () => {
         const maxH = Math.max(380, Math.round(mon.size.height * 0.82));
         const minW = Math.min(maxW, Math.round(680 * sf));
         const minH = Math.min(maxH, Math.round(480 * sf));
-        const targetW = Math.min(Math.max(clip.width + Math.round(72 * sf), minW), maxW);
-        const targetH = Math.min(Math.max(clip.height + Math.round(112 * sf), minH), maxH);
-        const cx = mon.position.x + Math.max(12, Math.round((mon.size.width - targetW) / 2));
-        const cy = mon.position.y + Math.max(12, Math.round((mon.size.height - targetH) / 2));
+        const targetW = Math.min(
+          Math.max(clip.width + Math.round(72 * sf), minW),
+          maxW,
+        );
+        const targetH = Math.min(
+          Math.max(clip.height + Math.round(112 * sf), minH),
+          maxH,
+        );
+        const cx =
+          mon.position.x +
+          Math.max(12, Math.round((mon.size.width - targetW) / 2));
+        const cy =
+          mon.position.y +
+          Math.max(12, Math.round((mon.size.height - targetH) / 2));
         await win.setSize(new PhysicalSize(targetW, targetH));
         await win.setPosition(new PhysicalPosition(cx, cy));
       } else {
         const dpr = window.devicePixelRatio || 1;
-        const targetW = Math.min(Math.max(clip.width + 80, Math.round(680 * dpr)), Math.round(window.screen.availWidth * dpr * 0.82));
-        const targetH = Math.min(Math.max(clip.height + 120, Math.round(480 * dpr)), Math.round(window.screen.availHeight * dpr * 0.82));
+        const targetW = Math.min(
+          Math.max(clip.width + 80, Math.round(680 * dpr)),
+          Math.round(window.screen.availWidth * dpr * 0.82),
+        );
+        const targetH = Math.min(
+          Math.max(clip.height + 120, Math.round(480 * dpr)),
+          Math.round(window.screen.availHeight * dpr * 0.82),
+        );
         await win.setSize(new PhysicalSize(targetW, targetH));
       }
     } catch {
@@ -92,9 +118,9 @@ export const StagedTrayApp: React.FC = () => {
     }
   };
 
-  const flash = (msg: string) => {
+  const flash = (msg: string, delay = 1800) => {
     setFeedback(msg);
-    window.setTimeout(() => setFeedback((p) => (p === msg ? null : p)), 1800);
+    window.setTimeout(() => setFeedback((p) => (p === msg ? null : p)), delay);
   };
 
   useEffect(() => {
@@ -103,13 +129,16 @@ export const StagedTrayApp: React.FC = () => {
       if (active) setClips(list);
     });
 
-    const unlistenPromise = listen<StagedClipDto[]>("staged-clips-updated", (ev) => {
-      if (active) setClips(ev.payload);
-    });
+    const unlistenPromise = listen<StagedClipDto[]>(
+      "staged-clips-updated",
+      (ev) => {
+        if (active) setClips(ev.payload);
+      },
+    );
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (savedBoundsRef.current) return;
+        if (savedBoundsRef.current || saving.current) return;
         void invoke("clear_staged_clips");
       }
     };
@@ -122,12 +151,45 @@ export const StagedTrayApp: React.FC = () => {
     };
   }, []);
 
+  const saveAll = async (view: boolean) => {
+    if (saving.current || !clips.length) return;
+    saving.current = true;
+    setBatch(view ? "view" : "save");
+    try {
+      const result = await invoke<{
+        saved: number;
+        failed: string[];
+        indexed: number;
+        incognito: boolean;
+      }>("save_all_staged_clips", { view });
+      const { saved, failed, indexed, incognito } = result;
+      if (failed.length) {
+        flash(
+          `已保存 ${saved} 张，${failed.length} 张失败。${failed[0]}`,
+          5000,
+        );
+      } else if (incognito) {
+        flash(`已保存 ${saved} 张，无痕模式下不写入历史`, 3600);
+      } else if (indexed < saved) {
+        flash(`已保存 ${saved} 张，${saved - indexed} 张未写入历史`, 3600);
+      } else if (!view) flash(`已保存 ${saved} 张`);
+    } catch (err) {
+      flash("保存失败：" + String(err));
+    } finally {
+      saving.current = false;
+      setBatch(null);
+    }
+  };
+
   const handleCopy = async (clip: StagedClipDto) => {
     try {
       const msg = await invoke<string>("copy_staged_clip", { id: clip.id });
       setCopiedId(clip.id);
       flash(msg);
-      window.setTimeout(() => setCopiedId((p) => (p === clip.id ? null : p)), 1200);
+      window.setTimeout(
+        () => setCopiedId((p) => (p === clip.id ? null : p)),
+        1200,
+      );
     } catch (err) {
       flash(`复制失败：${String(err)}`);
     }
@@ -135,7 +197,10 @@ export const StagedTrayApp: React.FC = () => {
 
   const handleSave = async (clip: StagedClipDto) => {
     try {
-      await invoke<string>("save_staged_clip", { id: clip.id, customPath: null });
+      await invoke<string>("save_staged_clip", {
+        id: clip.id,
+        customPath: null,
+      });
       flash(`${clipName(clip)}已保存到默认目录`);
     } catch (err) {
       flash(`保存失败：${String(err)}`);
@@ -145,11 +210,14 @@ export const StagedTrayApp: React.FC = () => {
   const handleSaveAs = async (clip: StagedClipDto) => {
     try {
       const picked = await saveDialog({
-        defaultPath: `YeahShot_${clip.isCollage ? 'Collage' : 'L'+clip.depth}_${Date.now()}.png`,
+        defaultPath: `YeahShot_${clip.isCollage ? "Collage" : "L" + clip.depth}_${Date.now()}.png`,
         filters: [{ name: "PNG 图像", extensions: ["png"] }],
       });
       if (!picked) return;
-      await invoke<string>("save_staged_clip", { id: clip.id, customPath: picked });
+      await invoke<string>("save_staged_clip", {
+        id: clip.id,
+        customPath: picked,
+      });
       flash(`${clipName(clip)}已另存`);
     } catch (err) {
       flash(`另存失败：${String(err)}`);
@@ -163,7 +231,7 @@ export const StagedTrayApp: React.FC = () => {
 
   const handleStitchCollage = async (
     direction: "vertical" | "horizontal",
-    action: "copy" | "save"
+    action: "copy" | "save",
   ) => {
     try {
       const msg = await invoke<string>("stitch_staged_clips", {
@@ -192,13 +260,16 @@ export const StagedTrayApp: React.FC = () => {
           <div>
             <div className="text-xs font-semibold text-white">多图收集箱</div>
             <div className="text-[10px] text-slate-400">
-              共 {clips.length} 张 · 点击预览大图 · 支持纵横拼图
+              {sourceCount} 张截图
+              {clips.length > sourceCount &&
+                ` · ${clips.length - sourceCount} 张拼图`}
             </div>
           </div>
         </div>
 
         <button
           type="button"
+          disabled={!!batch}
           onClick={() => void invoke("clear_staged_clips")}
           className="flex h-7 w-7 items-center justify-center rounded-xl text-rose-400 transition hover:bg-rose-500/20 hover:text-rose-300"
           title="清空并关闭收集箱"
@@ -207,62 +278,20 @@ export const StagedTrayApp: React.FC = () => {
         </button>
       </div>
 
-      {/* Direction A: One-Click Vertical / Horizontal Collage Bar when >= 2 clips collected! */}
-      {sourceCount >= 2 && (
-        <div className="shrink-0 space-y-1.5 border-b border-white/10 bg-white/[0.025] px-3 py-2 text-[11px]">
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              onClick={() => void handleStitchCollage("vertical", "copy")}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                void handleStitchCollage("vertical", "save");
-              }}
-              className="glass-btn active:bg-sky-500/40 flex h-8 items-center justify-center gap-1.5 rounded-xl font-medium"
-              title="左键：纵向拼图并复制 · 右键：保存"
-            >
-              <Rows2 className="h-3.5 w-3.5" strokeWidth={1.9} />
-              <span>纵向拼图 ({sourceCount})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleStitchCollage("horizontal", "copy")}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                void handleStitchCollage("horizontal", "save");
-              }}
-              className="glass-btn active:bg-sky-500/40 flex h-8 items-center justify-center gap-1.5 rounded-xl font-medium"
-              title="左键：横向拼图并复制 · 右键：保存"
-            >
-              <Columns2 className="h-3.5 w-3.5" strokeWidth={1.9} />
-              <span>横向拼图 ({sourceCount})</span>
-            </button>
-          </div>
-          <div className="flex items-center justify-between px-0.5 text-[10px] text-slate-400">
-            <span>{alignMax ? "按最大分辨率等比齐边（推荐）" : "保持各图原始像素居中"}</span>
-            <button
-              type="button"
-              onClick={() => setAlignMax((v) => !v)}
-              className={`rounded-lg px-2 py-0.5 font-medium transition ${
-                alignMax
-                  ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/40"
-                  : "bg-white/[0.06] text-slate-300 hover:bg-white/[0.12]"
-              }`}
-            >
-              {alignMax ? "等比齐边：开" : "原尺寸居中"}
-            </button>
-          </div>
-        </div>
-      )}
-
       {feedback && (
-        <div className="shrink-0 border-b border-emerald-400/20 bg-emerald-500/15 px-3 py-1.5 text-center text-[11px] text-emerald-200">
+        <div
+          role="status"
+          className="max-h-16 shrink-0 overflow-auto break-all border-b border-sky-400/20 bg-sky-500/10 px-3 py-1.5 text-center text-[11px] text-sky-100"
+        >
           {feedback}
         </div>
       )}
 
       {/* Staged Clips List */}
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
+      <div
+        inert={!!batch}
+        className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3"
+      >
         {clips.map((clip) => (
           <div
             key={clip.id}
@@ -277,7 +306,7 @@ export const StagedTrayApp: React.FC = () => {
                       : "bg-violet-500/25 text-violet-200"
                   }`}
                 >
-                  {clip.isCollage ? '拼图' : 'L'+clip.depth}
+                  {clip.isCollage ? "拼图" : "L" + clip.depth}
                 </span>
                 <span className="font-mono text-slate-300">
                   {clip.width} × {clip.height}
@@ -350,6 +379,86 @@ export const StagedTrayApp: React.FC = () => {
           </div>
         ))}
       </div>
+
+      <footer className="shrink-0 space-y-2.5 border-t border-white/10 bg-slate-950/20 px-3 py-3 text-xs">
+        {sourceCount >= 2 && (
+          <div className="grid grid-cols-3 items-center gap-2">
+            {(["vertical", "horizontal"] as const).map((direction) => {
+              const vertical = direction === "vertical";
+              const Icon = vertical ? Rows2 : Columns2;
+              const label = vertical ? "纵向拼图" : "横向拼图";
+              return (
+                <button
+                  type="button"
+                  key={direction}
+                  disabled={!!batch}
+                  onClick={() => void handleStitchCollage(direction, "copy")}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    if (!saving.current)
+                      void handleStitchCollage(direction, "save");
+                  }}
+                  title={label + "并复制，右键保存"}
+                  className="glass-btn flex h-8 items-center justify-center gap-1 whitespace-nowrap rounded-[10px] text-[11px]"
+                >
+                  <Icon size={14} />
+                  {label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={alignMax}
+              disabled={!!batch}
+              title={alignMax ? "按最大边等比缩放" : "保留原尺寸并居中"}
+              onClick={() => setAlignMax((v) => !v)}
+              className="flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg text-[11px] text-slate-200 transition hover:bg-white/10"
+            >
+              等比齐边
+              <span
+                className={`flex h-4 w-7 shrink-0 items-center rounded-full p-0.5 transition-colors ${alignMax ? "bg-sky-500" : "bg-slate-500"}`}
+              >
+                <span
+                  className={`h-3 w-3 rounded-full bg-white shadow transition-transform ${alignMax ? "translate-x-3" : ""}`}
+                />
+              </span>
+            </button>
+          </div>
+        )}
+        <div className="grid grid-cols-[1fr_1.3fr] gap-2">
+          {(["save", "view"] as const).map((action) => {
+            const view = action === "view";
+            const Icon = view ? History : Download;
+            return (
+              <button
+                key={action}
+                type="button"
+                disabled={!clips.length || !!batch}
+                onClick={() => void saveAll(view)}
+                title={
+                  view
+                    ? "全部保存并打开历史记录"
+                    : "保存所有截图和拼图到默认目录"
+                }
+                className={`flex h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl font-medium disabled:opacity-60 ${view ? "glass-btn-sky" : "glass-btn"}`}
+              >
+                {batch === action ? (
+                  <>
+                    <Loader2 size={15} className="animate-spin" />
+                    保存中…
+                  </>
+                ) : (
+                  <>
+                    <Icon size={15} />
+                    {view ? "全部保存并查看" : "全部保存"}
+                  </>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </footer>
 
       {previewClip && (
         <ImageLightbox

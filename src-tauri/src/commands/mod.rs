@@ -1196,10 +1196,12 @@ pub fn show_staged_tray_if_non_empty(app: &AppHandle) {
             let _ = existing.emit("staged-clips-updated", &clips_dto);
             return;
         }
-        let tray_w = 340u32;
-        let tray_h = 420u32;
+        let (logical_w,logical_h)=(352.0,496.0);
         let monitors = capture::list_monitors().unwrap_or_default();
         let primary = monitors.iter().find(|m| m.is_primary).or_else(|| monitors.first());
+        let scale=primary.map_or(1.0, |m|m.scale_factor.max(1.0) as f64);
+        let tray_w=(logical_w*scale).round() as u32;
+        let tray_h=((logical_h*scale).round() as u32).min(primary.map_or(u32::MAX,|m|m.height.saturating_sub(84)));
         let (tx, ty) = if let Some(m) = primary {
             (
                 (m.x + m.width as i32 - tray_w as i32 - 20).max(m.x + 12),
@@ -1214,7 +1216,7 @@ pub fn show_staged_tray_if_non_empty(app: &AppHandle) {
             "staged-tray",
             WebviewUrl::App("staged.html".into()),
         )
-        .title("嵌套截图待选框")
+        .title("多图收集箱")
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -1222,7 +1224,8 @@ pub fn show_staged_tray_if_non_empty(app: &AppHandle) {
         .shadow(false)
         .resizable(true)
         .visible(false)
-        .inner_size(tray_w as f64, tray_h as f64)
+        .inner_size(logical_w, logical_h)
+        .min_inner_size(316.0, 300.0)
         .build()
         {
             disable_dwm_window_chrome(&win);
@@ -1257,7 +1260,12 @@ pub fn copy_staged_clip(state: State<'_, AppState>, id: String) -> Result<String
             bytes: Cow::Borrowed(&found.rgba),
         }).inspect(|_|crate::clipboard::watcher::mark_own())
         .map_err(|e| format!("复制暂存截图失败: {e}"))?;
-    Ok(format!("L{} ({}×{}) 已复制到剪贴板", found.depth, found.width, found.height))
+    let label = if found.is_collage {
+        "拼图".to_string()
+    } else {
+        format!("L{}", found.depth)
+    };
+    Ok(format!("{label} ({}×{}) 已复制到剪贴板", found.width, found.height))
 }
 
 #[tauri::command]
@@ -1274,15 +1282,27 @@ pub fn save_staged_clip(
         .cloned()
         .ok_or_else(|| "未找到该暂存截图".to_string())?;
 
+    let dir = state.settings.read().screenshot_dir.clone();
+    write_staged_png(&found, &dir, custom_path)
+}
+
+fn write_staged_png(
+    found: &StagedClipEntry,
+    dir_str: &str,
+    custom_path: Option<String>,
+) -> Result<String, String> {
     let automatic = custom_path.is_none();
     let target_path = if let Some(p) = custom_path {
         PathBuf::from(p)
     } else {
-        let dir_str = state.settings.read().screenshot_dir.clone();
         let dir = PathBuf::from(dir_str);
         fs::create_dir_all(&dir).map_err(|e| format!("创建截图目录失败: {e}"))?;
         let ts = Local::now().format("%Y%m%d_%H%M%S");
-        if found.is_collage { dir.join(format!("YeahShot_Collage_{ts}.png")) } else { dir.join(format!("YeahShot_L{}_{ts}.png", found.depth)) }
+        if found.is_collage {
+            dir.join(format!("YeahShot_Collage_{ts}.png"))
+        } else {
+            dir.join(format!("YeahShot_L{}_{ts}.png", found.depth))
+        }
     };
 
     if let Some(parent) = target_path.parent() {
@@ -1290,8 +1310,98 @@ pub fn save_staged_clip(
     }
 
     let (target_path, mut file) = create_image_file(target_path, automatic)?;
-    std::io::Write::write_all(&mut file, &found.png_bytes).map_err(|e| format!("保存暂存 PNG 失败: {e}"))?;
+    if let Err(e) = std::io::Write::write_all(&mut file, &found.png_bytes) {
+        drop(file);
+        if automatic {
+            let _ = fs::remove_file(&target_path);
+        }
+        return Err(format!("保存暂存 PNG 失败: {e}"));
+    }
     Ok(target_path.to_string_lossy().into_owned())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSaveResult {
+    saved: usize,
+    failed: Vec<String>,
+    incognito: bool,
+    indexed: usize,
+}
+
+fn save_staged_batch(
+    clips: &[Arc<StagedClipEntry>],
+    dir: &str,
+    history: Option<&HistoryStore>,
+    max_mb: u32,
+    days: u32,
+) -> BatchSaveResult {
+    let mut paths = Vec::new();
+    let mut failed = Vec::new();
+    // The history index inserts at the front, just like the tray.
+    for (i, clip) in clips.iter().enumerate().rev() {
+        match write_staged_png(clip, dir, None) {
+            Ok(path) => {
+                if let Some(store) = history {
+                    store.add_screenshot(
+                        &clip.rgba,
+                        clip.width,
+                        clip.height,
+                        path.clone(),
+                        max_mb,
+                        days,
+                    );
+                }
+                paths.push(path);
+            }
+            Err(e) => failed.push(format!("第 {} 张：{e}", i + 1)),
+        }
+    }
+    let indexed = history.map_or(0, |store| store.count_saved_paths(&paths));
+    BatchSaveResult {
+        saved: paths.len(),
+        failed,
+        incognito: history.is_none(),
+        indexed,
+    }
+}
+
+#[tauri::command]
+pub async fn save_all_staged_clips(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    view: bool,
+) -> Result<BatchSaveResult, String> {
+    if window.label() != "staged-tray" {
+        return Err("请从收集箱保存".into());
+    }
+    let clips = state.staged_clips.read().clone();
+    if clips.is_empty() {
+        return Err("收集箱为空".into());
+    }
+    let (dir, private, mb, days) = {
+        let s = state.settings.read();
+        (
+            s.screenshot_dir.clone(),
+            s.incognito_mode,
+            s.history_max_mb,
+            s.history_retention_days,
+        )
+    };
+    let history = (!private).then(|| state.history.clone());
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        save_staged_batch(&clips, &dir, history.as_deref(), mb, days)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if view && result.indexed > 0 {
+        if result.failed.is_empty() && result.indexed == result.saved {
+            let _ = window.minimize();
+        }
+        crate::popup::navigate_settings(&app, "history".into());
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -3554,24 +3664,35 @@ fn close_pair(app: &AppHandle, hud: Option<String>) {
     }
 }
 
-/// Computes the exact overlap rect of `stitch-hud` inside `(rx, ry, rw, rh)` so the HUD window
-/// stays 100% visible on VMware/remote displays AND never stamps a single pixel into the panorama!
-fn compute_hud_exclude_rect(
-    app: &AppHandle,
-    hud_label: &str,
-    rx: i32,
-    ry: i32,
-    rw: u32,
-    rh: u32,
-) -> Option<(usize, usize, usize, usize)> {
-    let win = app.get_webview_window(hud_label)?;
-    let pos = win.outer_position().ok()?;
-    let size = win.outer_size().ok()?;
+/// Both live stitching and manual refresh must use the same HUD policy.
+/// A protected HUD leaves the actual desktop pixels available to the stitcher.
+/// On legacy displays, mask its footprint and reject frames taken during a move.
+fn capture_stitch_frame(
+    win: &tauri::WebviewWindow,
+    area: (i32, i32, u32, u32),
+) -> Result<(Vec<u8>, Option<(usize,usize,usize,usize)>), String> {
+    let (x,y,w,h)=area;
+    let protected=hud::excluded(win);
+    let before=if protected {None} else {hud::bounds(win)};
+    if !protected && before.is_none() {return Err("无法确认预览窗位置".into());}
+    let rgba=capture::capture_region_rgba(x,y,w,h)?;
+    if protected {
+        if !hud::excluded(win) {return Err("预览窗状态已变化，请重试".into());}
+    } else if hud::bounds(win)!=before {
+        return Err("请停止移动预览窗后补拍".into());
+    }
+    Ok((rgba,before.and_then(|bounds| stitch_hud_mask(area,bounds))))
+}
+
+fn stitch_hud_mask(
+    (rx,ry,rw,rh): (i32,i32,u32,u32),
+    (left,top,right,bottom): (i32,i32,i32,i32),
+) -> Option<(usize,usize,usize,usize)> {
     let pad = 6i32;
-    let hx0 = pos.x - pad;
-    let hy0 = pos.y - pad;
-    let hx1 = pos.x + size.width as i32 + pad;
-    let hy1 = pos.y + size.height as i32 + pad;
+    let hx0 = left - pad;
+    let hy0 = top - pad;
+    let hx1 = right + pad;
+    let hy1 = bottom + pad;
 
     let ix0 = hx0.max(rx);
     let iy0 = hy0.max(ry);
@@ -3590,9 +3711,14 @@ fn compute_hud_exclude_rect(
     }
 }
 
+#[test]
+fn stitch_preview_fallback_clips_to_selected_monitor() {
+    let area=(-1200,100,900,700);
+    assert_eq!(stitch_hud_mask(area,(-400,50,-50,420)),Some((794,0,106,326)));
+    assert_eq!(stitch_hud_mask(area,(20,10,360,570)),None);
+}
+
 /// Starts a live 1D Scroll Long-Screenshot or 2D Map Pan-and-Stitch session!
-/// Uses unique labels (`stitch-frame-{n}`, `stitch-hud-{n}`) and geometric HUD exclusion masking
-/// so windows are 100% visible everywhere (including VMware / remote displays) with zero HUD bleed!
 #[tauri::command]
 pub async fn start_stitch_session(
     app: AppHandle,
@@ -3617,8 +3743,7 @@ pub async fn start_stitch_session(
     let parsed_mode = StitchMode::from_str(&mode);
 
     // Inset capture region by 6px on each side (when >= 140px) so DPI rounding, browser 1px borders,
-    // and stitch-frame chrome NEVER leak into BitBlt (without using WDA_EXCLUDEFROMCAPTURE which hides
-    // windows on VMware / UU远程 displays!).
+    // and stitch-frame chrome remain outside the sampled content.
     let inset: u32 = if width >= 140 && height >= 140 { 6 } else { 0 };
     let cap_x = x + inset;
     let cap_y = y + inset;
@@ -3648,10 +3773,14 @@ pub async fn start_stitch_session(
         return Err(err);
     }
 
-    // 2. Floating control & fog-of-war minimap HUD docked OUTSIDE the capture region (checks adjacent monitor too!)
+    // Panorama may overlap on the host display. Preserve scroll capture placement.
     let monitors = capture::list_monitors().unwrap_or_default();
-    let (hud_x, hud_y, hud_w, hud_h) =
-        hud::placement(&monitors, (abs_x, abs_y, cw, ch), (348, 558));
+    let area = (abs_x, abs_y, cw, ch);
+    let (hud_x, hud_y, hud_w, hud_h) = if parsed_mode == StitchMode::Pan2d {
+        hud::same_screen_placement(&monitors, area, hud::STITCH)
+    } else {
+        hud::placement(&monitors, area, hud::STITCH)
+    };
 
     let hud_win = WebviewWindowBuilder::new(
         &app,
@@ -3666,7 +3795,7 @@ pub async fn start_stitch_session(
     .shadow(false)
     .resizable(false)
     .visible(false)
-    .inner_size(348.0, 558.0)
+    .inner_size(hud::STITCH.0 as f64, hud::STITCH.1 as f64)
     .build()
     .map_err(|e| {
         window_destroyed(&app, &hud_label);
@@ -3680,7 +3809,11 @@ pub async fn start_stitch_session(
     //    + live capture & registration loop (~8.3fps, Stop-and-Shoot stability gated)
     let cancel = CancellationToken::new();
     *state.stitch_cancel.write() = Some(cancel.clone());
-    crate::glass::prepare(&hud_win);let _ = hud_win.show();
+    crate::glass::prepare(&hud_win);
+    if parsed_mode == StitchMode::Pan2d && !hud::exclude(&hud_win, true) {
+        tracing::warn!("Panorama HUD exclusion unavailable; using geometric mask");
+    }
+    let _ = hud_win.show();
     let bg_app = app.clone();
     let bg_hud_label = hud_label;
 
@@ -3777,7 +3910,7 @@ pub async fn start_stitch_session(
                 continue;
             };
 
-            let exclude_rect = compute_hud_exclude_rect(&bg_app, &bg_hud_label, rx, ry, rw, rh);
+            let win = hud_win.clone();
             let adx = drag_accum_dx.load(Ordering::Relaxed);
             let ady = drag_accum_dy.load(Ordering::Relaxed);
             let is_dragging = drag_active.load(Ordering::Relaxed);
@@ -3789,11 +3922,11 @@ pub async fn start_stitch_session(
             };
 
             let cap_res = tokio::task::spawn_blocking(move || {
-                capture::capture_region_rgba(rx, ry, rw, rh)
+                capture_stitch_frame(&win, (rx, ry, rw, rh))
             })
             .await;
 
-            let Ok(Ok(rgba)) = cap_res else {
+            let Ok(Ok((rgba, exclude_rect))) = cap_res else {
                 continue;
             };
 
@@ -3899,11 +4032,9 @@ pub async fn stitch_manual_capture(
     };
     let hud_lbl = state.active_stitch_hud_label.read().clone();
     let token = state.stitch_cancel.read().clone();
-    let exclude_rect = hud_lbl
-        .as_deref()
-        .and_then(|l| compute_hud_exclude_rect(&app, l, rx, ry, rw, rh));
-
-    let rgba = tokio::task::spawn_blocking(move || capture::capture_region_rgba(rx, ry, rw, rh))
+    let win = hud_lbl.as_deref().and_then(|label| app.get_webview_window(label))
+        .ok_or("拼接预览窗已关闭")?;
+    let (rgba, exclude_rect) = tokio::task::spawn_blocking(move || capture_stitch_frame(&win, (rx, ry, rw, rh)))
         .await
         .map_err(|e| format!("手动补拍线程异常: {e}"))??;
 
@@ -4223,6 +4354,21 @@ fn close_gif_windows(app: &AppHandle) {
     close_pair(app, hud);
 }
 
+fn gif_hud(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let label=app.state::<AppState>().active_gif_hud_label.read().clone()?;
+    app.get_webview_window(&label)
+}
+
+fn resize_gif_hud(app:&AppHandle, size:(u32,u32)) {
+    let Some(win)=gif_hud(app) else {return};
+    let state=app.state::<AppState>();
+    let Some(area)=state.gif_rec.read().as_ref().map(|s|(s.abs_x,s.abs_y,s.raw_w,s.raw_h)) else {return};
+    let monitors=capture::list_monitors().unwrap_or_default();
+    let (x,y,w,h)=hud::same_screen_placement(&monitors,area,size);
+    let _=win.set_position(PhysicalPosition::new(x,y));
+    let _=win.set_size(PhysicalSize::new(w,h));
+}
+
 fn emit_gif_status(app: &AppHandle) {
     let state = app.state::<AppState>();
     let status = state.gif_rec.read().as_ref().map(|s| s.status());
@@ -4266,6 +4412,7 @@ fn trigger_gif_encoding(app: AppHandle, recording: &std::sync::Weak<std::sync::a
             Some((ow, oh, frames, prog, live, first, sess.frame_count()))
         }
     };
+    if let Some(win)=gif_hud(&app){hud::exclude(&win,false);}
     emit_gif_status(&app);
 
     let Some((ow, oh, frames, prog, live, first, count)) = encode_job else {
@@ -4348,6 +4495,9 @@ fn trigger_gif_encoding(app: AppHandle, recording: &std::sync::Weak<std::sync::a
                 }
             }
         }
+        if state.gif_rec.read().as_ref().is_some_and(|s|s.phase==GifRecPhase::Done) {
+            resize_gif_hud(&app,hud::EDIT);
+        }
         emit_gif_status(&app);
     });
 }
@@ -4406,7 +4556,7 @@ pub async fn start_gif_session(
     // 2. Floating liquid-glass GIF Recorder HUD docked outside the recording region
     let monitors = capture::list_monitors().unwrap_or_default();
     let (hud_x, hud_y, hud_w, hud_h) =
-        hud::placement(&monitors, (abs_x, abs_y, cw, ch), (400, 464));
+        hud::same_screen_placement(&monitors, (abs_x, abs_y, cw, ch), hud::READY);
 
     let hud_win = WebviewWindowBuilder::new(
         &app,
@@ -4421,7 +4571,7 @@ pub async fn start_gif_session(
     .shadow(false)
     .resizable(false)
     .visible(false)
-    .inner_size(400.0, 464.0)
+    .inner_size(hud::READY.0 as f64, hud::READY.1 as f64)
     .build()
     .map_err(|e| {
         window_destroyed(&app, &hud_label);
@@ -4478,6 +4628,8 @@ pub fn update_gif_config(
 
 #[tauri::command]
 pub fn begin_gif_recording(app: AppHandle, state: State<'_, AppState>) -> Result<GifRecStatusDto, String> {
+    let control = gif_hud(&app).ok_or("录制控制窗已关闭")?;
+    let protected = hud::exclude(&control,true);
     let cancel = CancellationToken::new();
     let (abs_x, abs_y, raw_w, raw_h, fps, status, recording) = {
         let mut token = state.gif_cancel.write();
@@ -4517,6 +4669,9 @@ pub fn begin_gif_recording(app: AppHandle, state: State<'_, AppState>) -> Result
         let mut last_emit = Instant::now();
         let mut spare = Vec::new();
 
+        #[cfg(windows)]
+        if protected { unsafe { let _=windows::Win32::Graphics::Dwm::DwmFlush(); } }
+        let area=(abs_x,abs_y,raw_w,raw_h);
         while !cancel.is_cancelled() {
             let phase = {
                 let st = bg_app.state::<AppState>();
@@ -4528,10 +4683,12 @@ pub fn begin_gif_recording(app: AppHandle, state: State<'_, AppState>) -> Result
                 Some(GifRecPhase::Recording) => {
                     let loop_start = Instant::now();
                     let buffer = std::mem::take(&mut spare);
+                    let before = hud::bounds(&control);
                     let raw = tokio::task::spawn_blocking(move || {
-                        let cursor = capture::get_cursor_and_lbutton();
+                        let (x,y,pressed) = capture::get_cursor_and_lbutton();
+                        let cursor = (!hud::overlaps((x,y,1,1),before)).then_some((x,y,pressed));
                         let rgba = capture::capture_gif_region(abs_x, abs_y, raw_w, raw_h, buffer)?;
-                        Ok::<(Vec<u8>, (i32, i32, bool)), String>((rgba, cursor))
+                        Ok::<(Vec<u8>, Option<(i32, i32, bool)>), String>((rgba, cursor))
                     })
                     .await;
 
@@ -4539,6 +4696,20 @@ pub fn begin_gif_recording(app: AppHandle, state: State<'_, AppState>) -> Result
                         break;
                     }
 
+                    // Unsupported affinity: discard a frame if the HUD intersects
+                    // either side of capture and pause until the user moves it.
+                    if !protected && (hud::overlaps(area,before) || hud::overlaps(area,hud::bounds(&control))) {
+                        let st=bg_app.state::<AppState>();
+                        {
+                            let mut guard=st.gif_rec.write();
+                            let Some(sess)=guard.as_mut() else {break};
+                            if !recording.ptr_eq(&Arc::downgrade(&sess.encode_progress)) {break;}
+                            sess.phase=GifRecPhase::Paused;
+                            sess.error=Some("系统无法隐藏控制窗，请移出录制区域后继续".into());
+                        }
+                        emit_gif_status(&bg_app);
+                        continue;
+                    }
                     let now = Instant::now();
                     let dt_ms = now.duration_since(last_tick).as_millis().max(target_interval_ms as u128) as u32;
                     last_tick = now;
@@ -4551,7 +4722,7 @@ pub fn begin_gif_recording(app: AppHandle, state: State<'_, AppState>) -> Result
                                 if cancel.is_cancelled() || !recording.ptr_eq(&Arc::downgrade(&sess.encode_progress)) {
                                     break;
                                 }
-                                sess.push_recycling(rgba, dt_ms, Some(cursor), &mut spare)
+                                sess.push_recycling(rgba, dt_ms, cursor, &mut spare)
                             } else {
                                 true
                             }
@@ -4594,7 +4765,7 @@ pub fn toggle_gif_pause(app: AppHandle, state: State<'_, AppState>) -> Option<Gi
         if let Some(sess) = guard.as_mut() {
             match sess.phase {
                 GifRecPhase::Recording => sess.phase = GifRecPhase::Paused,
-                GifRecPhase::Paused => sess.phase = GifRecPhase::Recording,
+                GifRecPhase::Paused => {sess.error=None; sess.phase = GifRecPhase::Recording;},
                 _ => {}
             }
             Some(sess.status())
@@ -4636,6 +4807,7 @@ pub fn rerecord_gif_session(app: AppHandle, state: State<'_, AppState>) -> Optio
         }
     };
     if let Some(st) = &status {
+        resize_gif_hud(&app,hud::READY);
         guides::refresh_gif(&app);
         let _ = app.emit("gif-update", st.clone());
     }
@@ -4933,6 +5105,53 @@ mod image_export_tests {
 
 #[cfg(test)]
 mod v29_collage_tests {
+    #[test]
+    fn batch_png_preserves_order_history_and_privacy() {
+        let dir = std::env::temp_dir().join(format!(
+            "ys-tray-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        ));
+        let photos = dir.join("photos");
+        let root = dir.join("history");
+        let store = HistoryStore::open_at(root.clone());
+        let clips: Vec<_> = (0..3u8)
+            .map(|n| {
+                let rgba = vec![n, 60, 120, 255];
+                Arc::new(StagedClipEntry {
+                    id: n.to_string(),
+                    depth: 1,
+                    width: 1,
+                    height: 1,
+                    is_collage: n == 0,
+                    created_label: String::new(),
+                    png_bytes: encode_rgba_to_png_bytes(&rgba, 1, 1).unwrap(),
+                    rgba,
+                })
+            })
+            .collect();
+        let out = save_staged_batch(&clips, &photos.to_string_lossy(), Some(&store), 200, 30);
+        assert_eq!((out.saved, out.indexed, out.failed.len()), (3, 3, 0));
+        let (items, _) = store.query(None, "", false, 10);
+        assert_eq!(items.len(), 3);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(fs::read(&item.saved_path).unwrap(), clips[i].png_bytes);
+        }
+        let private = save_staged_batch(&clips, &photos.to_string_lossy(), None, 200, 30);
+        assert_eq!((private.saved, private.indexed), (3, 0));
+        assert_eq!(fs::read_dir(&photos).unwrap().count(), 6);
+        let failed = save_staged_batch(&clips, &items[0].saved_path, Some(&store), 200, 30);
+        assert_eq!((failed.saved, failed.failed.len()), (0, 3));
+        assert_eq!(
+            HistoryStore::open_at(root)
+                .query(None, "", false, 10)
+                .0
+                .len(),
+            3
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn results_never_evict_sources() {
         let mut clips = vec![];
