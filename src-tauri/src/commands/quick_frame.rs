@@ -1,0 +1,281 @@
+//! Early Win32 selection on a cold start. The editor still owns all final
+//! rendering. No extra desktop allocation or polling while the pointer rests.
+use super::*;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::OnceLock,
+};
+use windows::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        UI::{
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+static OWNER: AtomicU64 = AtomicU64::new(0);
+thread_local! {static CURRENT:RefCell<Option<Rc<Surface>>>=const{RefCell::new(None)};}
+struct Surface {
+    app: AppHandle,
+    frame: Arc<CapturedFrame>,
+    hwnd: HWND,
+    anchor: Cell<Option<POINT>>,
+    end: Cell<Option<POINT>>,
+    ready: Cell<bool>,
+    finished: Cell<bool>,
+}
+fn current() -> Option<Rc<Surface>> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+pub fn owns(id: u64) -> bool {
+    id != 0 && OWNER.load(Ordering::Acquire) == id
+}
+
+fn bounds(a: POINT, b: POINT) -> RECT {
+    RECT {
+        left: a.x.min(b.x),
+        top: a.y.min(b.y),
+        right: a.x.max(b.x),
+        bottom: a.y.max(b.y),
+    }
+}
+impl Surface {
+    fn live(&self) -> bool {
+        self.app
+            .state::<AppState>()
+            .active_frame
+            .read()
+            .as_ref()
+            .is_some_and(|f| f.id == self.frame.id)
+    }
+    unsafe fn close(&self) {
+        if !owns(self.frame.id) {
+            return;
+        }
+        OWNER.store(0, Ordering::Release);
+        CURRENT.with(|c| c.borrow_mut().take());
+        let _ = DestroyWindow(self.hwnd);
+    }
+    unsafe fn cancel(&self) {
+        let id = self.frame.id;
+        self.close();
+        cancel_capture(self.app.clone(), self.app.state(), id);
+    }
+    unsafe fn handoff(&self) {
+        if !owns(self.frame.id)
+            || !self.ready.get()
+            || self.anchor.get().is_some() && !self.finished.get()
+        {
+            return;
+        }
+        if !self.live() {
+            self.close();
+            return;
+        }
+        let f = &self.frame;
+        if let Some(win) = self.app.get_webview_window("overlay") {
+            if let (Some(a), Some(b)) = (self.anchor.get(), self.end.get()) {
+                let r = bounds(a, b);
+                let _ = win.emit_to(
+                    "overlay",
+                    "early-selection",
+                    (f.id, r.left, r.top, r.right - r.left, r.bottom - r.top),
+                );
+            }
+            let _ = show_spanning_overlay(&win, f.origin_x, f.origin_y, f.width, f.height);
+        }
+        self.close();
+    }
+    unsafe fn update(&self, p: POINT) {
+        let Some(a) = self.anchor.get() else { return };
+        let old = self.end.replace(Some(p));
+        let dc = GetDC(self.hwnd);
+        if !dc.is_invalid() {
+            if let Some(b) = old {
+                let _ = DrawFocusRect(dc, &bounds(a, b));
+            }
+            let _ = DrawFocusRect(dc, &bounds(a, p));
+            ReleaseDC(self.hwnd, dc);
+        }
+    }
+}
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(s) = current().filter(|s| s.hwnd == hwnd) else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    let f = &s.frame;
+    let point = || POINT {
+        x: (lp.0 as i16 as i32).clamp(0, f.width as i32),
+        y: ((lp.0 >> 16) as i16 as i32).clamp(0, f.height as i32),
+    };
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            if !dc.is_invalid() {
+                crate::pin::picture::blit_rgba(
+                    dc,
+                    f.width,
+                    f.height,
+                    &f.rgba,
+                    f.width as i32,
+                    f.height as i32,
+                );
+                if let (Some(a), Some(b)) = (s.anchor.get(), s.end.get()) {
+                    let _ = DrawFocusRect(dc, &bounds(a, b));
+                } else {
+                    let brush = CreateSolidBrush(COLORREF(0xf8bd38));
+                    if !brush.is_invalid() {
+                        FrameRect(
+                            dc,
+                            &RECT {
+                                left: 0,
+                                top: 0,
+                                right: f.width as i32,
+                                bottom: f.height as i32,
+                            },
+                            brush,
+                        );
+                        let _ = DeleteObject(brush);
+                    }
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+        }
+        WM_LBUTTONDOWN if s.anchor.get().is_none() => {
+            s.anchor.set(Some(point()));
+            if GetForegroundWindow() == hwnd {
+                SetCapture(hwnd);
+            }
+        }
+        WM_MOUSEMOVE if !s.finished.get() => s.update(point()),
+        WM_LBUTTONUP if s.anchor.get().is_some() && !s.finished.get() => {
+            s.update(point());
+            s.finished.set(true);
+            if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            s.handoff();
+        }
+        WM_CAPTURECHANGED if !s.finished.get() => {
+            s.anchor.set(None);
+            s.end.set(None);
+            let _ = InvalidateRect(hwnd, None, false);
+            s.handoff();
+        }
+        WM_KEYDOWN if wp.0 == 27 => s.cancel(),
+        WM_RBUTTONUP | WM_CLOSE => s.cancel(),
+        WM_TIMER if wp.0 == 1 => {
+            let _ = KillTimer(hwnd, 1);
+            if !s.ready.get() {
+                s.cancel()
+            }
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+pub fn begin(app: &AppHandle, frame: Arc<CapturedFrame>) {
+    start(app, frame, true)
+}
+pub(super) fn start(app: &AppHandle, frame: Arc<CapturedFrame>, activate: bool) {
+    if frame.width > 32767 || frame.height > 32767 {
+        return;
+    }
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || unsafe {
+        if !app2
+            .state::<AppState>()
+            .active_frame
+            .read()
+            .as_ref()
+            .is_some_and(|f| f.id == frame.id)
+        {
+            return;
+        }
+        static CLASS: OnceLock<bool> = OnceLock::new();
+        if !*CLASS.get_or_init(|| {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: w!("YeahShotEarlyFrame"),
+                hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
+                ..Default::default()
+            }) != 0
+        }) {
+            return;
+        }
+        if let Some(prev) = current() {
+            prev.close()
+        }
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("YeahShotEarlyFrame"),
+            w!("YeahShot"),
+            WS_POPUP,
+            frame.origin_x,
+            frame.origin_y,
+            frame.width as i32,
+            frame.height as i32,
+            None,
+            None,
+            None,
+            None,
+        ) else {
+            return;
+        };
+        OWNER.store(frame.id, Ordering::Release);
+        CURRENT.with(|c| {
+            *c.borrow_mut() = Some(Rc::new(Surface {
+                app: app2,
+                frame,
+                hwnd,
+                anchor: Cell::new(None),
+                end: Cell::new(None),
+                ready: Cell::new(false),
+                finished: Cell::new(false),
+            }))
+        });
+        if SetTimer(hwnd, 1, 6000, None) == 0 {
+            if let Some(s) = current() {
+                s.close()
+            }
+            return;
+        }
+        let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        if activate {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let _ = UpdateWindow(hwnd);
+    });
+}
+pub fn ready(app: &AppHandle, id: u64) -> bool {
+    owns(id)
+        && app
+            .run_on_main_thread(move || {
+                if let Some(s) = current().filter(|s| s.frame.id == id) {
+                    s.ready.set(true);
+                    unsafe { s.handoff() }
+                }
+            })
+            .is_ok()
+}
+pub fn stop(app: &AppHandle, id: u64) {
+    if owns(id) {
+        let _ = app.run_on_main_thread(move || {
+            if let Some(s) = current().filter(|s| s.frame.id == id) {
+                unsafe { s.close() }
+            }
+        });
+    }
+}
+#[test]
+fn reverse_drag() {
+    let r = bounds(POINT { x: 90, y: 160 }, POINT { x: 4, y: 12 });
+    assert_eq!((r.left, r.top, r.right, r.bottom), (4, 12, 90, 160));
+}

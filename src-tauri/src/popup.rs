@@ -1,0 +1,355 @@
+use crate::{
+    capture::CaptureMode,
+    commands::{self, AppState},
+    storage,
+};
+use parking_lot::Mutex;
+use std::{
+    sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst},
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+use windows::Win32::{
+    Foundation::HWND,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+// The menu reports its intrinsic CSS height before the hidden window is revealed.
+static TRAY_MEASURE: Mutex<Option<std::sync::mpsc::Sender<f64>>> = Mutex::new(None);
+#[tauri::command]
+pub fn tray_height(window: tauri::WebviewWindow, height: f64) {
+    if window.label() == "tray-menu" && (240.0..=640.0).contains(&height) {
+        if let Some(tx) = TRAY_MEASURE.lock().take() {
+            let _ = tx.send(height);
+        }
+    }
+}
+static PREV: AtomicIsize = AtomicIsize::new(0);
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+static TAB: Mutex<Option<String>> = Mutex::new(None);
+#[tauri::command]
+pub fn take_tab() -> Option<String> {
+    TAB.lock().take()
+}
+pub(crate) fn remember_tab(tab: String) {
+    if matches!(tab.as_str(),"clipboard"|"history"|"model"|"general") {
+        TAB.lock().get_or_insert(tab);
+    }
+}
+pub fn hide(app: &AppHandle, label: &str) {
+    let Some(w) = app.get_webview_window(label) else {
+        return;
+    };
+    crate::glass::release(label);
+    let _ = w.hide();
+    let _ = w.emit_to(w.label(), "glass-reset", ());
+    let token = tokio_util::sync::CancellationToken::new();
+    if let Some(old) = app
+        .state::<AppState>()
+        .idle
+        .popup_tokens
+        .lock()
+        .insert(label.into(), token.clone())
+    {
+        old.cancel()
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::select! {
+            _ = token.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        let copy = w.clone();
+        let _ = w.run_on_main_thread(move || {
+            if !token.is_cancelled() && !copy.is_visible().unwrap_or(true) {
+                let _ = copy.destroy();
+            }
+        });
+    });
+}
+pub fn blur(app: &AppHandle, label: &str) {
+    let app = app.clone();
+    let label = label.to_owned();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if app
+            .get_webview_window(&label)
+            .is_some_and(|w| !w.is_focused().unwrap_or(true) && w.is_visible().unwrap_or(false))
+        {
+            hide(&app, &label)
+        }
+    });
+}
+pub fn open(app: &AppHandle, tray: bool) {
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if show(&a, tray).is_err() {
+            commands::present_settings(&a)
+        }
+    });
+}
+fn show(app: &AppHandle, tray: bool) -> tauri::Result<()> {
+    let (label, page, width, height) = if tray {
+        ("tray-menu", "tray.html", 296., 378.)
+    } else {
+        ("clipboard-popup", "clipboard.html", 340., 440.)
+    };
+    if let Some(old) = app
+        .state::<AppState>()
+        .idle
+        .popup_tokens
+        .lock()
+        .remove(label)
+    {
+        old.cancel()
+    }
+    let prev = unsafe { GetForegroundWindow() };
+    if !tray
+        && !app
+            .get_webview_window(label)
+            .is_some_and(|w| w.is_focused().unwrap_or(false))
+    {
+        PREV.store(prev.0 as isize, SeqCst)
+    }
+    let pt = app.cursor_position()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if tray {
+        *TRAY_MEASURE.lock() = Some(sender);
+    }
+    let w = match app.get_webview_window(label) {
+        Some(w) => w,
+        None => {
+            let w = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
+                .inner_size(width, height)
+                .transparent(true)
+                .decorations(false)
+                .shadow(false)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .visible(false)
+                .build()?;
+            commands::disable_dwm_window_chrome(&w);
+            w
+        }
+    };
+    let height = if tray {
+        w.emit_to(w.label(), "tray-menu-state", ())?;
+        let h = receiver
+            .recv_timeout(Duration::from_millis(1600))
+            .unwrap_or(height);
+        w.set_size(tauri::LogicalSize::new(width, h))?;
+        h
+    } else {
+        height
+    };
+    if let Some(mon) = app.monitor_from_point(pt.x, pt.y)? {
+        let area = mon.work_area();
+        let scale = mon.scale_factor();
+        let pos = |n: f64, start: i32, length: u32, size: f64| {
+            (n as i32).clamp(
+                start,
+                (start + length as i32 - (size * scale).ceil() as i32).max(start),
+            )
+        };
+        w.set_position(PhysicalPosition::new(
+            pos(
+                pt.x - width * scale / 2.,
+                area.position.x,
+                area.size.width,
+                width,
+            ),
+            pos(
+                pt.y - height * scale - 8.,
+                area.position.y,
+                area.size.height,
+                height,
+            ),
+        ))?;
+    }
+    crate::glass::prepare(&w);
+    w.show()?;
+    w.set_focus()?;
+    if !tray {
+        w.emit_to(w.label(), "tray-menu-state", ())?;
+    }
+    Ok(())
+}
+pub fn paste() -> Result<(), String> {
+    let hwnd = HWND(PREV.swap(0, SeqCst) as _);
+    unsafe {
+        if hwnd.0.is_null() || !SetForegroundWindow(hwnd).as_bool() {
+            return Err("已复制，请手动粘贴".into());
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        for _ in 0..30 {
+            if GetAsyncKeyState(VK_MENU.0 as i32) >= 0 && GetAsyncKeyState(VK_SHIFT.0 as i32) >= 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10))
+        }
+        if GetForegroundWindow() != hwnd
+            || [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+                .iter()
+                .any(|k| GetAsyncKeyState(k.0 as i32) < 0)
+        {
+            return Err("焦点或按键变化，已取消粘贴".into());
+        }
+        let keys = [
+            (VK_CONTROL, false),
+            (VK_V, false),
+            (VK_V, true),
+            (VK_CONTROL, true),
+        ]
+        .map(|(vk, up)| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                    ..Default::default()
+                },
+            },
+        });
+        if SendInput(&keys, std::mem::size_of::<INPUT>() as i32) != 4 {
+            return Err("请手动粘贴".into());
+        }
+    }
+    Ok(())
+}
+#[tauri::command]
+pub async fn panel_action(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    let state = app.state::<AppState>();
+    if !matches!(window.label(), "tray-menu" | "clipboard-popup" | "settings") {
+        return Err("不支持此窗口".into());
+    }
+    if window.label() != "tray-menu" && !matches!(action.as_str(), "state" | "close" | "clipboard")
+    {
+        return Err("不支持此操作".into());
+    }
+    if action == "state" || action == "private" {
+        if action == "private" {
+            {
+                let mut s = state.settings.write();
+                let mut next = s.clone();
+                next.incognito_mode = !next.incognito_mode;
+                storage::save_settings(&next)?;
+                *s = next;
+            }
+            let _ = app.emit("settings-updated", ());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ =
+                tx.send(crate::pin::picture::visibility(None) + crate::pin::card::visibility(None));
+        })
+        .map_err(|e| e.to_string())?;
+        let pins = rx.await.unwrap_or_default() > 0 || !state.pins.read().is_empty();
+        let s = state.settings.read();
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            let _ = tray.set_tooltip(Some(if s.incognito_mode {
+                "YeahShot · 无痕模式"
+            } else {
+                "YeahShot · 截图与翻译助手"
+            }));
+        }
+        return Ok(
+            serde_json::json!({"keys":s.hotkeys,"private":s.incognito_mode,"enabled":s.clipboard_history_enabled,"gif":commands::gif_active(&state),"pins":pins,"hidden":HIDDEN.load(SeqCst)}),
+        );
+    }
+    if matches!(window.label(), "tray-menu" | "clipboard-popup") {
+        hide(&app, window.label())
+    }
+    match action.as_str() {
+        "home" | "history" | "general" | "clipboard" => {
+            *TAB.lock() = Some(action);
+            commands::present_settings(&app);
+            let _ = app.emit_to("settings", "navigate-tab", ());
+        }
+        "workbench" => commands::trigger_clipboard_workbench(&app),
+        "quit" => app.exit(0),
+        "gif" => {
+            let _ = commands::stop_gif_recording(app.clone(), app.state());
+        }
+        "pins" | "restore" => {
+            let restore = action == "restore";
+            let show = restore || HIDDEN.fetch_xor(true, SeqCst);
+            if restore {
+                HIDDEN.store(false, SeqCst)
+            }
+            let _ = app.run_on_main_thread(move || {
+                crate::pin::picture::visibility(Some(show));
+                crate::pin::card::visibility(Some(show));
+                if restore {
+                    crate::pin::picture::restore_all()
+                }
+            });
+            for (label, w) in app.webview_windows() {
+                if label.starts_with("pin-") {
+                    if restore {
+                        let _ = w.set_ignore_cursor_events(false);
+                    }
+                    let _ = if show { w.show() } else { w.hide() };
+                }
+            }
+        }
+        "folder" => {
+            let dir = state.settings.read().screenshot_dir.clone();
+            if std::path::Path::new(&dir).is_dir() {
+                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+            }
+        }
+        "screenshot" | "translate" | "color_picker" | "ocr" | "delay" => {
+            if action == "delay" {
+                let w = WebviewWindowBuilder::new(
+                    &app,
+                    "countdown",
+                    WebviewUrl::App("tray.html".into()),
+                )
+                .inner_size(56., 56.)
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .visible(false)
+                .focused(false)
+                .focusable(false)
+                .skip_taskbar(true)
+                .always_on_top(true)
+                .build()
+                .map_err(|e| e.to_string())?;
+                commands::disable_dwm_window_chrome(&w);
+                let _ = w.set_ignore_cursor_events(true);
+                if let Ok(Some(m)) = window.current_monitor() {
+                    let a = m.work_area();
+                    let _ = w.set_position(PhysicalPosition::new(
+                        a.position.x + a.size.width as i32 - (76. * m.scale_factor()) as i32,
+                        a.position.y + 20,
+                    ));
+                }
+                let _ = w.show();
+                for n in (1..=3).rev() {
+                    let _ = w.emit("tick", n);
+                    for _ in 0..40 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        if unsafe { GetAsyncKeyState(27) } < 0 {
+                            let _ = w.destroy();
+                            return Ok(serde_json::Value::Null);
+                        }
+                    }
+                }
+                let _ = w.hide();
+                let _ = w.destroy();
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            commands::trigger_capture(&app, CaptureMode::from_str(&action))?;
+        }
+        _ => (),
+    }
+    Ok(serde_json::Value::Null)
+}

@@ -1,0 +1,475 @@
+.rs.prism-shell-bg {
+  --line: rgba(222, 239, 255, 0.17);
+  --muted: #c7d6e8;
+  --soft: rgba(222, 239, 255, 0.1);
+  --active: rgba(49, 175, 248, 0.22);
+  --ink: #f5f9ff;
+  --accent: #9bdefe;
+  --paper: rgba(18, 29, 48, 0.98);
+  color: var(--ink);
+  font:
+    14px/1.5 "Segoe UI",
+    "Microsoft YaHei UI",
+    sans-serif;
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  border-radius: 16px;
+  color-scheme: dark;
+  background-color: rgba(9, 18, 35, 0.86);
+  background-image:
+    radial-gradient(
+      110% 95% at 5% -18%,
+      rgba(109, 203, 254, 0.24),
+      transparent 72%
+    ),
+    radial-gradient(
+      100% 86% at 108% 112%,
+      rgba(135, 132, 244, 0.14),
+      transparent 70%
+    );
+}
+.rs[data-tier="L1"] {
+  background-color: rgba(12, 23, 42, 0.93);
+}
+.rs[data-tier="L0"] {
+  background: #111c30;
+}
+.rs .rsLayout.glass-surface {
+  border: 1px solid rgba(221, 239, 255, 0.35);
+  background: linear-gradient(
+    155deg,
+    rgba(224, 244, 255, 0.13),
+    rgba(163, 199, 244, 0.035) 43%,
+    rgba(32, 42, 67, 0.11)
+  );
+  box-shadow:
+    inset 0 1px 0 #ffffff61,
+    inset 0 -1px 0 #d6eaff29;
+}
+.rs .rsLayout[data-tier="L0"] {
+  background: none;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+.rs header,
+.rs footer {
+  background: linear-gradient(180deg, #ffffff09, #ffffff02);
+}
+.rs :is(header, footer) button {
+  transition:
+    color 0.14s ease,
+    background 0.14s ease,
+    box-shadow 0.14s ease;
+}
+.rs button[aria-pressed="true"] {
+  box-shadow:
+    inset 0 1px #c9f0ff45,
+    inset 0 0 0 1px #80d5ff36;
+}
+.rs .rsBody::selection,
+.rs .rsPane::selection {
+  background: #1478aa;
+  color: white;
+}
+.rsLayout {
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+}
+.rs :is(header, footer) {
+  height: 44px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 9px;
+  position: relative;
+}
+.rs header {
+  border-bottom: 1px solid var(--line);
+  z-index: 5;
+}
+.rs footer {
+  border-top: 1px solid var(--line);
+  z-index: 4;
+}
+.rs .drag {
+  flex: 1;
+  min-width: 64px;
+  height: 100%;
+}
+.rs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font: inherit;
+  font-size: 13px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 10px;
+  color: inherit;
+  background: none;
+  cursor: pointer;
+  white-space: nowrap;
+  border: none;
+}
+.rs button:hover:not(:disabled),
+.rs button[aria-expanded="true"] {
+  background: rgba(255, 255, 255, 0.14);
+}
+.rs button:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.rs button:disabled {
+  opacity: 0.49;
+  cursor: default;
+}
+.rs button[aria-pressed="true"] {
+  background: var(--active);
+  color: var(--accent);
+}
+.rs button.main,
+.rs button.main:hover:not(:disabled),
+.rs .rsWord[aria-pressed="true"] {
+  background: linear-gradient(180deg, #119eda, #0874b0);
+  box-shadow:
+    inset 0 1px 0 #cbf3ff94,
+    inset 0 0 0 1px #bdecff52,
+    0 3px 12px #049ddb38;
+  text-shadow: 0 1px 2px #042f4f88;
+  color: white;
+}
+.rs button.main {
+  min-width: 80px;
+}
+.rs svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.8;
+}
+.rs .rsStrategy {
+  display: flex;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(222, 239, 255, 0.14);
+  border-radius: 10px;
+  margin-right: 4px;
+}
+.rs .rsStrategy > button:nth-child(2) {
+  padding-inline: 4px;
+  border-left: 1px solid var(--line);
+}
+.rsBody {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: rgba(8, 17, 34, 0.47);
+  box-shadow: inset 0 1px 6px rgba(3, 9, 21, 0.1);
+  padding: 16px 18px;
+  scrollbar-width: thin;
+}
+.rs article + article {
+  margin-top: 14px;
+}
+.rsPane,
+.rsCard,
+.rsPopover {
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font:
+    15px/1.65 "Segoe UI",
+    "Microsoft YaHei UI",
+    sans-serif;
+}
+.rs .both .original {
+  color: var(--muted);
+  font-size: 14px;
+}
+.rs .both article {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+.rs .both article + article {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.rs .droplets .rsPane {
+  user-select: none;
+}
+.rs button.rsWord {
+  background: linear-gradient(160deg, #edf7ff21, #d7edff10);
+  box-shadow:
+    inset 0 1px #f4fbff22,
+    inset 0 0 0 1px #dbebff10;
+  border-radius: 8px;
+  white-space: pre-wrap;
+  max-width: 100%;
+  font: inherit;
+  font-size: 14px;
+  padding: 2px 7px;
+  margin: 2px;
+  min-height: 28px;
+}
+.rs button.rsWord:hover:not([aria-pressed="true"]) {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.rs button.punct[aria-pressed="false"] {
+  padding-inline: 2px;
+  background: none;
+}
+.rsMenu,
+.rsPopover,
+.rsDialog,
+.rsNotice {
+  background: rgba(12, 21, 38, 0.96);
+  border: 1px solid rgba(221, 239, 255, 0.24);
+  border-radius: 12px;
+  padding: 5px;
+  box-shadow:
+    0 14px 36px rgba(2, 6, 23, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  overflow: auto;
+}
+.rsMenu {
+  min-width: 144px;
+  max-height: min(244px, 70vh);
+}
+.rsMenu button {
+  display: flex;
+  width: 100%;
+  justify-content: start;
+}
+.rs :is(header, footer) .rsMenu {
+  position: absolute;
+  right: 0;
+  top: 36px;
+}
+.rs header .relative:first-of-type .rsMenu,
+.rs footer .relative:first-of-type .rsMenu {
+  left: 0;
+  right: auto;
+}
+.rs footer .rsMenu {
+  top: auto;
+  bottom: 36px;
+}
+.rsPopover {
+  position: absolute;
+  bottom: 44px;
+  left: 10px;
+  right: 10px;
+  padding: 12px;
+  max-height: 120px;
+}
+.rsCard {
+  max-height: 30vh;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  padding: 10px 16px;
+}
+.rsCard button {
+  float: right;
+}
+.rs .rsImage {
+  text-align: center;
+  max-height: 36vh;
+  overflow: auto;
+  padding: 6px;
+}
+.rs .rsImage img {
+  max-height: 24vh;
+  max-width: 100%;
+  object-fit: contain;
+  margin: auto;
+}
+.rsEmpty,
+.rsShade {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  gap: 8px;
+}
+.rsEmpty,
+.rsStatus {
+  color: var(--muted);
+}
+.rsStatus {
+  font-size: 12px;
+}
+.rsNotice {
+  position: absolute;
+  z-index: 12;
+  bottom: 55px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 7px 12px;
+  max-width: 90%;
+  width: max-content;
+}
+.rsShade {
+  position: absolute;
+  inset: 0;
+  background: #10182850;
+  z-index: 10;
+}
+.rsDialog {
+  padding: 16px;
+}
+.rsDialog p,
+.rsError p {
+  margin: 8px 0 14px;
+  overflow-wrap: anywhere;
+}
+.rs .small {
+  display: none;
+}
+@media (min-width: 680px) {
+  .rs .both article {
+    grid-template-columns: 1fr 1fr;
+    gap: 20px;
+  }
+}
+@media (max-width: 409px) {
+  .rs header button span,
+  .rs .wide {
+    display: none;
+  }
+  .rs .small {
+    display: flex;
+  }
+  .rs footer {
+    gap: 1px;
+    padding-inline: 6px;
+  }
+  .rs footer button {
+    padding-inline: 6px;
+  }
+  .rs button.main {
+    min-width: 74px;
+  }
+}
+
+
+.rs .rsImage img {
+  cursor: zoom-in;
+}
+.rs .rsImage.zoom img {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+.rs footer .small .rsMenu {
+  right: auto;
+  left: -40px;
+}
+.rs button.rsWord {
+  overflow-wrap: anywhere;
+}
+.rs .rsBody article {
+  min-width: 0;
+}
+.rs .rsBody .rsPane {
+  min-width: 0;
+}
+.rs .rsMenu button {
+  min-height: 30px;
+}
+
+.rs .rsImageStage {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+}
+.rs .rsImage.zoom .rsImageStage {
+  max-width: none;
+}
+.rs .rsHotspots {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.rs button.rsHotspot {
+  position: absolute;
+  min-height: 0;
+  padding: 0;
+  border-radius: 4px;
+  pointer-events: auto;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(155, 222, 254, 0.35);
+  transition: background 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+.rs button.rsHotspot:hover,
+.rs button.rsHotspot.active {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(155, 222, 254, 0.55);
+}
+.rs article.spotlit {
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.10);
+  box-shadow: 0 0 0 1px rgba(155, 222, 254, 0.28);
+  padding: 4px 6px;
+  margin-inline: -6px;
+}
+.rs article.pulsed {
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.20);
+  box-shadow: 0 0 0 1px rgba(155, 222, 254, 0.55);
+  padding: 4px 6px;
+  margin-inline: -6px;
+}
+
+.rs .rsEditBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(14, 165, 233, 0.12);
+  font-size: 12px;
+  color: var(--accent);
+}
+.rs .rsEditBar > div {
+  display: flex;
+  gap: 6px;
+}
+.rs textarea.rsEditArea {
+  width: 100%;
+  min-height: 44px;
+  resize: vertical;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(15, 23, 42, 0.72);
+  color: var(--ink);
+  padding: 8px 10px;
+  font:
+    15px/1.6 "Segoe UI",
+    "Microsoft YaHei UI",
+    sans-serif;
+  outline: none;
+}
+.rs textarea.rsEditArea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(155, 222, 254, 0.35);
+}
+
+.rs .rsHead{display:none}
+.rs .rsPane.linked{border:none;background:rgba(56,189,248,.06);border-radius:8px}
+.rs .rsWord.related{background:rgba(56,189,248,.22);box-shadow:inset 0 0 0 1.5px rgba(125,211,252,.8);color:#f0f9ff;border-bottom:none}
+.rs .rsWord[aria-pressed=true]{background:#0ea5e9;color:white}
+@media(min-width:680px){
+.rs .both .rsHead,.rs .both article{display:grid;grid-template-columns:1fr 1fr;gap:0;margin:0}
+.rs .both .rsHead{height:28px;line-height:28px;font-size:11px;color:#aec3d8;border-bottom:1px solid var(--line)}
+.rs .both .original{padding-right:16px}
+.rs .both .translated,.rs .rsHead span+span{padding-left:16px;border-left:1px solid rgba(222,239,255,.14)}
+}
+
+@media(min-width:680px){.rs .both article + article{padding-top:0}.rs .both article .rsPane{padding-block:8px}}

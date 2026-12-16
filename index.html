@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <style>
+      html,body,#root{margin:0;min-height:100%;background:#070b14;color:#cbd5e1;color-scheme:dark}
+      #boot{height:100vh;display:grid;place-content:center;text-align:center;font:14px "Segoe UI","Microsoft YaHei UI",sans-serif}
+      #boot button{color:#7dd3fc;background:#16243a;border:1px solid #344760;margin:auto;padding:7px 18px;border-radius:10px}
+    </style>
+    <title>YeahShot — 截图翻译工具</title>
+  </head>
+  <body class="bg-slate-950 text-slate-100 antialiased selection:bg-sky-500/30">
+    <div id="root"><div id="boot" role="status"><p>正在打开 YeahShot…</p><button hidden onclick="location.reload()">重新加载</button></div></div>
+    <script>
+      setTimeout(function(){
+        const boot=document.getElementById("boot");
+        if(boot){boot.querySelector("p").textContent="界面加载超时";boot.querySelector("button").hidden=false}
+      },5000)
+    </script>
+    <script type="module" src="/src/windows/settings/main.tsx"></script>
+  </body>
+</html>

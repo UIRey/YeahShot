@@ -1,0 +1,95 @@
+// Run from the repository root with node tests/overlayPointer.cjs. Set CHROME_PATH if needed.
+// Instrument only this test bundle. Tauri calls stay local and no clipboard is touched.
+const fs=require('fs'),path=require('path'),esbuild=require(require.resolve('esbuild',{paths:[process.cwd()]}));
+const assert = require('node:assert/strict');
+const {spawnSync} = require('node:child_process');
+const {pathToFileURL} = require('node:url');
+const dir = path.resolve('src/windows/overlay');
+const d = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'PrismShot-pointer-'));
+
+let src=fs.readFileSync(process.argv[2] || path.join(dir,'OverlayApp.tsx'),'utf8')
+.replace('import { fetchFrame } from "./fetchFrame";',`const fetchFrame=async()=>{const data=new Uint8ClampedArray(1000*600*4);for(let j=0;j<data.length;j+=4){data[j]=j/4%1000>=500?255:0;data[j+3]=255;}return data.buffer;};`)
+.replace('import { invoke } from "@tauri-apps/api/core";',`class Channel{};let copied='';const invoke=async(cmd,arg)=>{if(cmd==='copy_text')copied=arg.text;return null;};`)
+.replace('import { listen } from "@tauri-apps/api/event";',`const callbacks={};const listen=async (name,fn)=>{callbacks[name]=fn;return ()=>{};};`)
+.replace('export const OverlayApp: React.FC = () => {','export const OverlayApp: React.FC = () => { renders++;')
+.replace('  const isFramePainted =','  view={regionsAt,selection,mode,isDragging,cursorCss,cursorMonitorRect,showMagnifier,toast,session,setSelection,setMode,setNestDepth,setStagedClips,setToast}; const isFramePainted =');
+src+=`
+import {createRoot} from 'react-dom/client';
+import {flushSync} from 'react-dom';
+let renders=0, view;
+const result={};
+const tick=()=>new Promise(r=>setTimeout(r,30));
+const move=(x,y,buttons=0)=>window.dispatchEvent(new MouseEvent('mousemove',{clientX:x,clientY:y,buttons}));
+const frames=new window.Map();let seq=0;
+window.requestAnimationFrame=fn=>{frames.set(++seq,fn);return seq};
+window.cancelAnimationFrame=id=>frames.delete(id);
+function flush(){const active=[...frames.values()];frames.clear();flushSync(()=>active.forEach(fn=>fn(performance.now())))}
+const root=createRoot(document.querySelector('main'));
+flushSync(()=>root.render(<OverlayApp/>));
+(async()=>{
+await tick();
+const payload={id:1,width:1000,height:600,cursorX:20,cursorY:20,nestDepth:1,glassTier:'L1',adaptiveGlass:false,colorFormat:'HEX',mode:'screenshot',detectedWindows:[{x:40,y:40,width:120,height:110,source:'visual',kind:'card'},{x:180,y:40,width:120,height:110,source:'visual',kind:'card'},{x:60,y:50,width:90,height:60,source:'uia',kind:'card'}],monitors:[{x:0,y:0,width:500,height:600,isPrimary:true},{x:500,y:0,width:500,height:600}]};
+callbacks['capture-ready']({payload});await tick();flush();await tick();
+if(!view.session)throw Error('missing frame '+Object.keys(callbacks));
+result.card=view.regionsAt(70,60).map(c=>c.width);const W=innerWidth,H=innerHeight;
+const box={x:60,y:50,width:230,height:130};
+flushSync(()=>view.setSelection(box));flush();await tick();
+const base=renders, start=seq;
+for(let i=0;i<120;i++){for(let k=0;k<8;k++)move(i%2?W*.25:W*.75,120+k);flush();}
+result.renders=renders-base;result.raf=seq-start;
+move(W*.75,130);
+window.dispatchEvent(new KeyboardEvent('keydown',{key:'c',code:'KeyC',bubbles:true}));
+await tick();flush();await tick();result.color=copied;result.toastRight=!!view.toast&&view.cursorMonitorRect.x===W/2;
+flushSync(()=>{view.setToast(null);view.setNestDepth(2)});
+move(W*.25,100);flush();result.nestedLeft=view.cursorMonitorRect.x===0;
+move(W*.75,100);flush();result.nestedRight=view.cursorMonitorRect.x===W/2;
+flushSync(()=>{view.setNestDepth(1);view.setSelection(null);view.setMode('color_picker')});
+move(W*.25,77);flush();result.picker=view.showMagnifier&&view.cursorCss.y===77;
+flushSync(()=>view.setMode('screenshot'));
+document.querySelector('main>div').dispatchEvent(new MouseEvent('mousedown',{bubbles:true,clientX:20,clientY:20,buttons:1}));
+move(320,190,1);flush();window.dispatchEvent(new MouseEvent('mouseup',{clientX:320,clientY:190}));await tick();
+result.drag=view.selection?.width===300&&view.selection?.height===170;
+root.unmount();
+const rgba=new Uint8ClampedArray(400*200*4).fill(255);
+for(let y=0;y<200;y++)for(let x=160;x<400;x++)rgba.fill(0,(y*400+x)*4+1,(y*400+x)*4+3);
+const selection={x:0,y:0,width:160,height:200};
+const shape={id:1,tool:'loupe',x1:130,y1:60,x2:190,y2:120,loupeZoom:2,calloutX:300,calloutY:100,color:'#0088ff',strokeWidth:2};
+const sample=async shapes=>{
+ const img=new Image(); img.src=compositeExportWithBackdrop(rgba,400,200,400,200,selection,{x:0,y:0,width:400,height:200},true,false,0.6,shapes);
+ await img.decode();const c=document.createElement('canvas');c.width=400;c.height=200;
+ const ctx=c.getContext('2d');ctx.drawImage(img,0,0);return (x,y)=>ctx.getImageData(x,y,1,1).data[0]
+}
+const [loupe,spot,mixed]=await Promise.all([
+ sample([shape]),
+ sample([{...shape,tool:'spotlight',x1:20,x2:100},{...shape,tool:'spotlight',x1:70,x2:140}]),
+ sample([{...shape,tool:'ellipse',spotlight:true,x1:10,x2:100,y1:20,y2:110},{...shape,tool:'rect',spotlight:true,x1:70,x2:140}])
+]);
+result.masked=loupe(270,85)>240&&loupe(330,85)<60;
+result.spotlight=spot(10,15)<150&&spot(45,90)>240&&spot(85,90)>240&&spot(120,90)>240;
+if(mixed(12,22)>150||mixed(50,70)<240||mixed(80,70)<240||mixed(120,90)<240)throw Error('mixed spotlights');
+document.title=JSON.stringify(result);
+})().catch(e=>document.title='error '+e.message);
+`;
+esbuild.buildSync({stdin:{contents:src,loader:'tsx',resolveDir:dir},bundle:true,define:{'process.env.NODE_ENV':'"production"'},outfile:path.join(d,'probe.js')});
+fs.writeFileSync(path.join(d,'probe.html'),'<html><head><title>pending</title></head><body><main></main><script>window.onerror=m=>document.title=m</script><script>'+fs.readFileSync(path.join(d,'probe.js'),'utf8')+'</script></body></html>');
+
+
+const chrome = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+const run = spawnSync(chrome, [
+  '--headless', '--disable-background-networking', '--no-first-run', '--disable-extensions',
+  '--user-data-dir='+path.join(d,'chrome'), '--window-size=1000,700',
+  '--virtual-time-budget=5000', '--dump-dom', pathToFileURL(path.join(d,'probe.html')).href
+], {windowsHide:true, encoding:'utf8', maxBuffer:16*1024*1024, timeout:30000});
+try {
+  if(run.error) throw run.error;
+  assert.equal(run.status,0,run.stderr);
+  const report = JSON.parse(run.stdout.match(/<title>([^<]+)<\/title>/)[1]);
+  console.log(JSON.stringify(report));
+  assert.deepEqual(report, {
+    renders:0, raf:0, color:'#FF0000', toastRight:true, nestedLeft:true,
+    nestedRight:true, picker:true, drag:true,card:[120,90],masked:true,spotlight:true
+  });
+} finally {
+  fs.rmSync(d,{recursive:true,force:true,maxRetries:4,retryDelay:200});
+}
+

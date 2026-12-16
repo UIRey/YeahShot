@@ -1,0 +1,391 @@
+export type CaptureMode = "screenshot" | "translate" | "color_picker" | "ocr";
+export type GlassTier = "L2" | "L1" | "L0";
+export type ColorFormat = "HEX" | "RGB" | "HSL" | "OKLCH";
+export type ColorSampleSize = 1 | 3 | 5;
+export type PinKind = "image" | "translate" | "color";
+export type HistoryKind = "translate" | "screenshot" | "gif" | "color";
+
+export interface HotkeySettings {
+  translateCapture: string;
+  screenshotCapture: string;
+  nestedCapture: string;
+  colorPicker: string;
+  repeatTranslate: string;
+  clipboardTranslate: string; clipboardHistory:string;
+}
+
+export interface ModelProfileDto {
+  id: string;
+  name: string;
+  providerId: string;
+  apiBaseUrl: string;
+  apiModel: string;
+  hasApiKey: boolean;
+}
+
+export type ExportImageFormat = "png" | "jpeg" | "webp";
+export type ExportScaleMode = "physical" | "logical";
+
+export interface SettingsDto {
+  hotkeys: HotkeySettings;
+  screenshotDir: string;
+  glassTier: GlassTier;
+  adaptiveGlass: boolean;
+  colorFormat: ColorFormat;
+  ocrIdleUnloadSecs: number;
+  targetLang: string;
+  providerId: string;
+  apiBaseUrl: string;
+  apiModel: string;
+  hasApiKey: boolean;
+  proxyUrl: string;
+  autostart: boolean;
+  promptTemplateId: string;
+  customPrompt: string;
+  aiPhraseAlign: boolean;
+  activeProfileId: string;
+  modelProfiles: ModelProfileDto[];
+  vlmEnabled: boolean;
+  vlmProviderId: string;
+  vlmBaseUrl: string;
+  vlmModel: string;
+  hasVlmApiKey: boolean;
+  vlmMaxEdgePx: number;
+  incognitoMode: boolean; clipboardHistoryEnabled:boolean; clipboardLimit:number; clipboardMb:number;
+  historyMaxMb: number;
+  historyRetentionDays: number;
+  strictHotkeyHook: boolean;
+  imageFormat: ExportImageFormat;
+  imageQuality: number;
+  exportScaleMode: ExportScaleMode;
+  isPortable: boolean;
+  appVersion: string;
+}
+
+export interface UpdateSettingsPayload {
+  hotkeys: HotkeySettings;
+  screenshotDir: string;
+  glassTier: GlassTier;
+  adaptiveGlass: boolean;
+  colorFormat: ColorFormat;
+  ocrIdleUnloadSecs: number;
+  targetLang: string;
+  providerId: string;
+  apiBaseUrl: string;
+  apiModel: string;
+  apiKeyPlain?: string;
+  clearApiKey?: boolean;
+  proxyUrl: string;
+  autostart: boolean;
+  promptTemplateId: string;
+  customPrompt: string;
+  aiPhraseAlign: boolean;
+  vlmEnabled: boolean;
+  vlmProviderId: string;
+  vlmBaseUrl: string;
+  vlmModel: string;
+  vlmApiKeyPlain?: string;
+  clearVlmApiKey?: boolean;
+  vlmMaxEdgePx: number;
+  incognitoMode: boolean; clipboardHistoryEnabled:boolean; clipboardLimit:number; clipboardMb:number;
+  historyMaxMb: number;
+  historyRetentionDays: number;
+  strictHotkeyHook: boolean;
+  imageFormat: ExportImageFormat;
+  imageQuality: number;
+  exportScaleMode: ExportScaleMode;
+}
+
+export interface RuntimeGlassStatus {
+  activeTier: GlassTier;
+  configuredTier: GlassTier;
+  adaptiveEnabled: boolean;
+  lastFps: number;
+}
+
+export interface MonitorInfo {
+  id: number;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+}
+
+export interface MonitorRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+}
+
+export type DetectedRegionKind =
+  | "viewport"
+  | "panel"
+  | "card"
+  | "window"
+  | "taskbar"
+  | "monitor";
+
+export interface DetectedWindow {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  title: string;
+  kind?: DetectedRegionKind | string;
+  zOrder?: number;
+  source?: string;
+}
+
+export interface CaptureRegionsUpdatedPayload {
+  sessionId: number;
+  regions: DetectedWindow[];
+}
+
+export interface PhysicalRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CaptureReadyPayload {
+  id: number;
+  mode: CaptureMode;
+  width: number;
+  height: number;
+  originX: number;
+  originY: number;
+  scaleFactor: number;
+  cursorX: number;
+  cursorY: number;
+  glassTier: GlassTier;
+  adaptiveGlass: boolean;
+  vlmEnabled: boolean;
+  aiPhraseAlign: boolean;
+  nestDepth: number;
+  nestedHotkey: string;
+  promptTemplateId: string;
+  colorFormat: ColorFormat;
+  targetLang: string;
+  monitors: MonitorRegion[];
+  detectedWindows: DetectedWindow[];
+  gifRecording?: boolean;
+  autoSelectRect: PhysicalRect | null;
+}
+
+export interface ParagraphBlock {
+  id: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  avgLineHeightPx: number;
+  fontSizePx?: number;
+  fontWeight?: number;
+  lineCount: number;
+  rawText: string;
+  bgColor: string;
+  textColor: string;
+  isComplexBg: boolean;
+}
+
+export interface OcrSelectionResultDto {
+  blocks: ParagraphBlock[];
+  elapsedMs: number;
+  engineName: string;
+}
+
+export type TranslateEvent =
+  | { type: "ocrStarted" }
+  | {
+      type: "ocrCompleted";
+      blocks: ParagraphBlock[];
+      elapsedMs: number;
+      engineName: string;
+      detectedTargetLang: string;
+      providerLabel: string;
+    }
+  | {
+      type: "blockDelta";
+      blockId: number;
+      delta: string;
+    }
+  | {
+      type: "blockDone";
+      blockId: number;
+    }
+  | {
+      type: "finished";
+      totalMs: number;
+      providerLabel: string;
+    }
+  | {
+      type: "error";
+      message: string;
+    };
+
+export interface ApiTestResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface ColorPinInfo {
+  hex: string;
+  rgb: string;
+  hsl: string;
+  oklch: string;
+  textColor: string;
+  contrastWhite: string;
+  contrastBlack: string;
+}
+
+export interface PinMetaDto {
+  id: string;
+  kind: PinKind;
+  width: number;
+  height: number;
+  blocks: ParagraphBlock[];
+  translations: Record<number, string>;
+  colorInfo: ColorPinInfo | null;
+}
+
+export interface HistoryItem {
+  id: string;
+  kind: HistoryKind;
+  createdAt: number;
+  createdLabel: string;
+  favorite: boolean;
+  sourceText: string;
+  translatedText: string;
+  targetLang: string;
+  engineLabel: string;
+  width: number;
+  height: number;
+  savedPath: string;
+  thumbFile: string;
+  colorHex: string;
+  colorRgb: string;
+  colorHsl: string;
+  colorOklch: string;
+  contrastWhite: string;
+  contrastBlack: string;
+}
+
+export interface HistoryStats {
+  totalCount: number;
+  translateCount: number;
+  screenshotCount: number;
+  gifCount: number;
+  colorCount: number;
+  favoriteCount: number;
+  storageBytes: number;
+}
+
+export interface HistoryQueryResult {
+  items: HistoryItem[];
+  stats: HistoryStats;
+}
+
+export interface ClipboardSnapshotDto {
+  kind: "image" | "text" | "empty";
+  text: string;
+  imageDataUrl: string;
+  width: number;
+  height: number;
+}
+
+export interface WorkbenchTranslateResult {
+  sourceText: string;
+  translatedText: string;
+  targetLang: string;
+  engineLabel: string;
+  elapsedMs: number;
+  blocks: ParagraphBlock[];
+  translations: Record<number, string>;
+}
+
+/** Selection rectangle in CSS logical pixels relative to unified overlay viewport */
+export interface LogicalRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+
+export interface AlignedPhraseUnit {
+  orig: string;
+  trans: string;
+}
+
+export interface AlignedPairDto {
+  id: number;
+  units: AlignedPhraseUnit[];
+}
+
+export type StitchMode = "scroll1d" | "pan2d";
+
+export type GifRecPhase = "ready" | "recording" | "paused" | "encoding" | "done";
+
+export interface GifRecStatusDto {
+  streamSupported: boolean;
+  streamEnabled: boolean;
+  frameDelaysMs:number[];
+  stripCount:number;
+  phase: GifRecPhase;
+  fps: number;
+  scalePreset: string;
+  showCursor: boolean;
+  width: number;
+  height: number;
+  rawWidth: number;
+  rawHeight: number;
+  frameCount: number;
+  elapsedMs: number;
+  maxDurationSecs: number;
+  estimatedKb: number;
+  finalBytes: number;
+  encodeProgress: number;
+  previewVersion: number;
+  savedPath: string;
+  error: string | null;
+}
+
+export interface HoleMarkerDto {
+  normX: number;
+  normY: number;
+  normW: number;
+  normH: number;
+  repairable: boolean;
+}
+
+export interface StitchStatusDto {
+  active: boolean;
+  mode: StitchMode;
+  paused: boolean;
+  frameCount: number;
+  canvasWidth: number;
+  canvasHeight: number;
+  previewVersion: number;
+  vpNormX: number;
+  vpNormY: number;
+  vpNormW: number;
+  vpNormH: number;
+  cropNormX: number;
+  cropNormY: number;
+  cropNormW: number;
+  cropNormH: number;
+  cropWidth: number;
+  cropHeight: number;
+  cropAreaPct: number;
+  badRatioPct: number;
+  holeMarkers: HoleMarkerDto[];
+  hint: string;
+}

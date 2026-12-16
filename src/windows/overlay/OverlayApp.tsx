@@ -1,0 +1,3182 @@
+import {ColorPickerPopover,MosaicIcon,TaperedArrowIcon,LoupeCalloutIcon} from "@/components/capture/ColorPickerPopover";
+import { fetchFrame } from "./fetchFrame";
+
+import { formatKeyEventToShortcut } from "@/lib/shortcut";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import {
+
+  Check,
+  Circle,
+  CornerUpLeft,
+  Download,
+  Eraser,
+  Film,
+
+  Languages,
+  Layers,
+  Loader2,
+  Map,
+  Move,
+  PackagePlus,
+  Pencil,
+  Pin,
+  Redo2,
+  ScanText,
+  ScrollText,
+  ShieldCheck,
+  Smile,
+  Square,
+  Stamp,
+  Type,
+  Undo2,
+  X,
+  ChevronDown,
+} from "lucide-react";
+import {
+  buildColorPinInfo,
+  formatColor,
+  nextColorFormat,
+  nextSampleSize,
+  readSampledRgb,
+  readableTextColor,
+  rgbToHex,
+} from "@/lib/color";
+import type {
+  CaptureMode,
+  CaptureReadyPayload,
+  CaptureRegionsUpdatedPayload,
+  ColorFormat,
+  ColorSampleSize,
+  DetectedWindow,
+  GlassTier,
+  LogicalRect,
+  MonitorRegion,
+
+} from "@/lib/types";
+import { LiquidGlassSurface } from "@/components/glass/LiquidGlassSurface";
+import { useAdaptiveGlassTier } from "@/lib/fpsMonitor";
+import { PixelMagnifier } from "@/components/capture/PixelMagnifier";
+import {
+  AnnotationLayer,
+  clearInpaintPatchCache,
+  compositeExportWithBackdrop,
+  computeExportLogicalRect,
+  detectOutsideLuminance,
+  hasOutsideAnnotations,
+  preloadInpaintPatch,
+  type AnnotationShape,
+  type AnnotationTool,
+  type BackdropMode,
+  type LoupeShapeKind,
+} from "@/components/capture/AnnotationLayer";
+import {
+  loadWatermarkConfig,
+  saveWatermarkConfig,
+
+  type WatermarkConfig,
+  type WatermarkMode,
+} from "@/lib/watermark";
+
+type HandleDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se" | "move";
+
+interface DragState {
+  kind: "create" | HandleDir;
+  startX: number;
+  startY: number;
+  origRect: LogicalRect;
+  snapCandidate: DetectedWindow | null;
+  movedEnough: boolean;
+}
+
+interface FloatingToast {
+  text: string;
+  hex: string;
+  textColor: string;
+}
+
+const MIN_SELECTION_PX = 4;
+const ANNOTATION_COLORS = [
+  "#EF4444",
+  "#F59E0B",
+  "#22C55E",
+  "#38BDF8",
+  "#A855F7",
+  "#0F172A",
+  "#FFFFFF",
+];
+
+const EMOJI_STICKERS = [
+  "✅",
+  "❌",
+  "⚠️",
+  "💡",
+  "🔥",
+  "👀",
+  "👍",
+  "👇",
+  "👉",
+  "🎯",
+  "📌",
+  "😂",
+  "🤔",
+  "⭐",
+];
+
+const StepBadgeIcon: React.FC<{ className?: string; strokeWidth?: number }> = ({
+  className = "h-[19px] w-[19px]",
+  strokeWidth = 1.9,
+}) => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={strokeWidth}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+  >
+    <circle cx="12" cy="12" r="10" />
+    <path d="M9.5 9.5 12.1 7v10" />
+    <path d="M9.5 17h5" />
+  </svg>
+);
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+/**
+ * Matches the screenshot's ORIGINAL font size directly from pixel-measured glyph ink metrics (`fontSizePx`).
+ * Preserves authentic hierarchy (small grey timestamps vs regular body vs bold headings) and only
+ * shrinks gently if translated text would overflow its paragraph slot.
+ */
+function findMonitorRectForPoint(
+  monitors: MonitorRegion[],
+  frameW: number,
+  frameH: number,
+  viewportW: number,
+  viewportH: number,
+  cssX: number,
+  cssY: number
+): LogicalRect {
+  if (!monitors.length || frameW <= 0 || frameH <= 0) {
+    return { x: 0, y: 0, width: viewportW, height: viewportH };
+  }
+  const sx = viewportW / frameW;
+  const sy = viewportH / frameH;
+  for (const m of monitors) {
+    const lx = m.x * sx;
+    const ly = m.y * sy;
+    const lw = m.width * sx;
+    const lh = m.height * sy;
+    if (cssX >= lx && cssX <= lx + lw && cssY >= ly && cssY <= ly + lh) {
+      return { x: lx, y: ly, width: lw, height: lh };
+    }
+  }
+  const primary = monitors.find((m) => m.isPrimary) ?? monitors[0];
+  return {
+    x: primary.x * sx,
+    y: primary.y * sy,
+    width: primary.width * sx,
+    height: primary.height * sy,
+  };
+}
+
+interface LayerSnapshot {
+  session: CaptureReadyPayload;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
+  mode: CaptureMode;
+  selection: LogicalRect | null;
+  shapes: AnnotationShape[];
+  redoStack: AnnotationShape[];
+  backdropMode: BackdropMode;
+  backdropOpacity: number;
+
+}
+
+interface StagedClipItem {
+  id: string;
+  depth: number;
+  dataUrl: string;
+  sizeText: string;
+}
+
+export const OverlayApp: React.FC = () => {
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rgbaRef = useRef<Uint8ClampedArray<ArrayBuffer> | null>(null);
+  const layerStackRef = useRef<LayerSnapshot[]>([]);
+  const dragRef = useRef<DragState | null>(null);
+  const rafMoveRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{
+    x: number;
+    y: number;
+    buttons: number;
+    altKey: boolean;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  // A frame id can return after a nested capture. Work started on an
+  // earlier visit (or before a retry) must still be ignored.
+
+  const lastSessionIdRef = useRef<number>(0);
+  // The active id can move backwards on nested restore. The highest id
+  // cannot: it also rejects a stale response to get_pending_capture.
+  const newestIdRef = useRef(0);
+  const frameLoad = useRef<AbortController | null>(null);
+  const pendingReveal = useRef(0);
+
+  const [session, setSession] = useState<CaptureReadyPayload | null>(null);
+  const [frameReadyId, setFrameReadyId] = useState<number>(0);
+  const [mode, setMode] = useState<CaptureMode>("screenshot");
+  const [glassTier, setGlassTier] = useState<GlassTier>("L2");
+  const [adaptiveGlass, setAdaptiveGlass] = useState<boolean>(true);
+  const [nestDepth, setNestDepth] = useState<number>(1);
+  const [preparingNested, setPreparingNested] = useState<boolean>(false);
+  const [stagedClips, setStagedClips] = useState<StagedClipItem[]>([]);
+  const [colorFormat, setColorFormat] = useState<ColorFormat>("HEX");
+  const [sampleSize, setSampleSize] = useState<ColorSampleSize>(1);
+
+  const [viewport, setViewport] = useState<{ w: number; h: number }>({
+    w: window.innerWidth || 1,
+    h: window.innerHeight || 1,
+  });
+
+  const liveCursor = useRef({ x: 0, y: 0 });
+  const [cursorCss, setCursorCss] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [selection, setSelection] = useState<LogicalRect | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [snapStackIdx, setSnapStackIdx] = useState<number>(0);
+  const [activeSnapGuides, setActiveSnapGuides] = useState<{
+    x: number | null;
+    y: number | null;
+  }>({ x: null, y: null });
+  const [toast, setToast] = useState<FloatingToast | null>(null);
+
+  // V1.5+ Annotation + Loupe PiP + Step Numbering + Emoji Stickers + Out-of-Selection Smart Frosted Backdrop state
+  const [annotationTool, setAnnotationTool] = useState<AnnotationTool>("none");
+  const [annotationColor, setAnnotationColor] = useState<string>("#EF4444");
+  const [annotationStroke, setAnnotationStroke] = useState<number>(4);
+  const [textSize,setTextSize]=useState(4)
+  const [activeEmoji, setActiveEmoji] = useState<string>("✅");
+  const [loupeZoom, setLoupeZoom] = useState<number>(3);
+  const [loupeShape, setLoupeShape] = useState<LoupeShapeKind>("rect");
+  const [eraserRadius, setEraserRadius] = useState<number>(16);
+  const [redacted,setRedacted]=useState(false);
+  useEffect(()=>{if(redacted){const timer=setTimeout(()=>setRedacted(false),1400);return ()=>clearTimeout(timer)}},[redacted]);
+  const [redacting, setRedacting] = useState<boolean>(false);
+  const [redactCats, setRedactCats] = useState<string[]>([
+    "phone",
+    "email",
+    "idcard",
+    "ip",
+    "secret",
+  ]);
+  const [watermarkConfig, setWatermarkConfig] = useState<WatermarkConfig>(() =>
+    loadWatermarkConfig()
+  );
+  const [recording,setRecording]=useState(false)
+  const [menu,setMenu]=useState<"long"|"categories"|"color"|null>(null)
+  const [textBg,setTextBg]=useState(false),[radius,setRadius]=useState(.35),[spot,setSpot]=useState(false)
+  const [sampling,sample]=useState(false),[propWidth,setPropWidth]=useState(320)
+  const propRef=useRef<HTMLDivElement>(null)
+  const canSpot=annotationTool==="rect"||annotationTool==="ellipse";
+  const spotlight=canSpot&&spot;
+  function chooseColor(c:string){setAnnotationColor(c);if(canSpot)setSpot(false)}
+  const toolDefs={rect:[Square,"矩形"],ellipse:[Circle,"椭圆"],loupe:[LoupeCalloutIcon,"放大镜"],arrow:[TaperedArrowIcon,"箭头"],pen:[Pencil,"画笔"],text:[Type,"文字"],step:[StepBadgeIcon,"序号"],emoji:[Smile,"贴纸"],mosaic:[MosaicIcon,"马赛克"],eraser:[Eraser,"消除笔"],watermark:[Stamp,"水印"]} as const
+  type Drawing=keyof typeof toolDefs
+  const slots:Drawing[][]=[["rect","ellipse","loupe"],["arrow"],["pen"],["text","step","emoji"],["mosaic","eraser","watermark"]]
+  const [remembered,remember]=useState<Drawing[]>(()=>slots.map((group,i)=>{
+    const saved=localStorage.getItem("tool."+i);
+    return group.find(k=>k!=="watermark"&&k===saved)??group[0];
+  }))
+  const lastTool=useRef<Exclude<Drawing,"watermark">>("rect")
+  const [draftOutside,setDraftOutside]=useState(false)
+  const barRoot=useRef<HTMLDivElement>(null),mainRef=useRef<HTMLDivElement>(null),subRef=useRef<HTMLDivElement>(null)
+  const [mainWidth,setMainWidth]=useState(664),[subWidth,setSubWidth]=useState(280),[buttonX,setButtonX]=useState(0)
+  const measureBars=useCallback(()=>{
+   const m=mainRef.current,b=subRef.current,btn=m?.querySelector('[data-anchor="true"]')?.getBoundingClientRect()
+   if(btn)setButtonX(btn.left+btn.width/2)
+   if(propRef.current)setPropWidth(propRef.current.offsetWidth);if(m)setMainWidth(m.offsetWidth)
+   if(b)setSubWidth(b.offsetWidth)
+  },[])
+  React.useLayoutEffect(()=>{measureBars();const ro=new ResizeObserver(measureBars);if(propRef.current)ro.observe(propRef.current);if(mainRef.current)ro.observe(mainRef.current);if(subRef.current)ro.observe(subRef.current);return()=>ro.disconnect()})
+  useEffect(()=>{
+    setMenu(null);setDraftOutside(false);setRecording(!!session?.gifRecording)
+    const listener=listen<{phase:string}>("gif-update",e=>setRecording(["recording","paused"].includes(e.payload.phase)))
+    const inactive=listen("gif-inactive",()=>setRecording(false))
+    return()=>{void listener.then(f=>f());void inactive.then(f=>f())}
+  },[session?.id])
+  useEffect(()=>{if(!menu)return;const dismiss=(e:MouseEvent)=>{if(!(e.target as Element).closest("[data-ys-tools]")){setMenu(null);e.stopPropagation()}}
+   window.addEventListener("mousedown",dismiss,true);return()=>window.removeEventListener("mousedown",dismiss,true)},[menu])
+  function toggleMark(e:React.MouseEvent){e.preventDefault();e.stopPropagation();if(watermarkConfig.enabled){setMenu(null);setWatermarkOpen(true)}}
+  function pickTool(i:number,k:Drawing,toggle:boolean){
+    const off=toggle&&!watermarkOpen&&annotationTool===k
+    setMenu(null);setDraftOutside(false);hideBtnTip()
+    if(k==="watermark"){
+      const enabled=!watermarkConfig.enabled;
+      updateWatermark({enabled});setWatermarkOpen(enabled);return
+    }
+    remember(prev=>prev.map((key,n)=>i===n?k:key));localStorage.setItem("tool."+i,k)
+    lastTool.current=k;
+    setAnnotationTool(off?"none":k);setWatermarkOpen(false)
+  }
+  const [watermarkOpen, setWatermarkOpen] = useState<boolean>(false);
+  const [stepBaseOffset, setStepBaseOffset] = useState<number>(0);
+  const [collectedCount, setCollectedCount] = useState<number>(0);
+  const [shapes, setShapes] = useState<AnnotationShape[]>([]);
+  const [redoStack, setRedoStack] = useState<AnnotationShape[]>([]);
+  const [backdropMode, setBackdropMode] = useState<BackdropMode>("auto");
+  const [backdropOpacity, setBackdropOpacity] = useState<number>(0.68);
+
+  // Instant floating toolbar tooltip (rendered outside overflow-hidden LiquidGlassSurface)
+  const [toolbarTip, setToolbarTip] = useState<{
+    text: string;
+    x: number;
+    y: number;
+    above: boolean;
+  } | null>(null);
+
+  const viewportW = viewport.w;
+  const viewportH = viewport.h;
+  const { effectiveTier: effectiveGlassTier } = useAdaptiveGlassTier(
+    glassTier,
+    adaptiveGlass,
+    Boolean(session && selection && !isDragging)
+  );
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewport({ w: window.innerWidth || 1, h: window.innerHeight || 1 });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const toPhysX = useCallback(
+    (cssX: number) => {
+      if (!session) return 0;
+      return clamp(
+        Math.round((cssX / Math.max(1, viewportW)) * session.width),
+        0,
+        session.width - 1
+      );
+    },
+    [session, viewportW]
+  );
+
+  const toPhysY = useCallback(
+    (cssY: number) => {
+      if (!session) return 0;
+      return clamp(
+        Math.round((cssY / Math.max(1, viewportH)) * session.height),
+        0,
+        session.height - 1
+      );
+    },
+    [session, viewportH]
+  );
+
+  const physRectToLogical = useCallback(
+    (r: { x: number; y: number; width: number; height: number }, s?: CaptureReadyPayload): LogicalRect => {
+      const target = s ?? session;
+      if (!target) return { x: 0, y: 0, width: 0, height: 0 };
+      const curW = window.innerWidth || viewportW || 1;
+      const curH = window.innerHeight || viewportH || 1;
+      const sx = curW / Math.max(1, target.width);
+      const sy = curH / Math.max(1, target.height);
+      return {
+        x: r.x * sx,
+        y: r.y * sy,
+        width: r.width * sx,
+        height: r.height * sy,
+      };
+    },
+    [session, viewportW, viewportH]
+  );
+
+  const selectionToPhysical = useCallback(
+    (rect: LogicalRect, s?: CaptureReadyPayload) => {
+      const target = s ?? session;
+      if (!target) return { x: 0, y: 0, width: 0, height: 0 };
+      const curW = window.innerWidth || viewportW || 1;
+      const curH = window.innerHeight || viewportH || 1;
+      const sx = target.width / Math.max(1, curW);
+      const sy = target.height / Math.max(1, curH);
+      const px = clamp(Math.round(rect.x * sx), 0, target.width - 1);
+      const py = clamp(Math.round(rect.y * sy), 0, target.height - 1);
+      const pw = clamp(Math.round(rect.width * sx), 1, target.width - px);
+      const ph = clamp(Math.round(rect.height * sy), 1, target.height - py);
+      return { x: px, y: py, width: pw, height: ph };
+    },
+    [session, viewportW, viewportH]
+  );
+
+  const updateWatermark = useCallback((patch: Partial<WatermarkConfig>) => {
+    setWatermarkConfig((prev) => {
+      const next = { ...prev, ...patch };
+      saveWatermarkConfig(next);
+      return next;
+    });
+  }, []);
+
+  const resetAnnotationState = useCallback(() => {
+    sample(false);setMenu(null);
+    setAnnotationTool("none");
+    setShapes([]);
+    setRedoStack([]);
+    setStepBaseOffset(0);
+    setBackdropMode("auto");
+    setBackdropOpacity(0.68);
+    setWatermarkOpen(false);
+    setRedacted(false);setRedacting(false);
+    clearInpaintPatchCache();
+  }, []);
+
+  const clearTransientWork = useCallback(() => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = null;
+    if (rafMoveRef.current !== null) window.cancelAnimationFrame(rafMoveRef.current);
+    rafMoveRef.current = null;
+    pendingPointerRef.current = null;
+    dragRef.current = null;
+    setIsDragging(false);
+    setPreparingNested(false);
+    setToast(null);
+    setToolbarTip(null);
+    setActiveSnapGuides({ x: null, y: null });
+  }, []);
+
+  const restorePreviousLayer = useCallback(
+    (toastAfter?: FloatingToast, newStaged?: StagedClipItem) => {
+      const prev = layerStackRef.current.pop();
+      if (!prev) return false;
+
+      clearTransientWork();
+
+      frameLoad.current?.abort();
+      frameLoad.current = null;
+      rgbaRef.current = prev.rgba;
+
+      const canvas = bgCanvasRef.current;
+      if (canvas) {
+        if (canvas.width !== prev.session.width) canvas.width = prev.session.width;
+        if (canvas.height !== prev.session.height) canvas.height = prev.session.height;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.putImageData(
+            new ImageData(prev.rgba, prev.session.width, prev.session.height),
+            0,
+            0
+          );
+        }
+      }
+
+      lastSessionIdRef.current = prev.session.id;
+      setSession(prev.session);
+      setNestDepth(prev.session.nestDepth || layerStackRef.current.length + 1);
+      setFrameReadyId(prev.session.id);
+      setMode(prev.mode);
+      setSelection(prev.selection);
+      setAnnotationTool("none");
+      setShapes(prev.shapes);
+      setRedoStack(prev.redoStack);
+      setBackdropMode(prev.backdropMode);
+      setBackdropOpacity(prev.backdropOpacity);
+
+      setToolbarTip(null);
+
+      if (newStaged) {
+        setStagedClips((list) => [newStaged, ...list].slice(0, 3));
+      }
+      if (toastAfter) {
+        if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+        setToast(toastAfter);
+        toastTimerRef.current = window.setTimeout(() => setToast(null), 1300);
+      }
+      return true;
+    },
+    [clearTransientWork]
+  );
+
+  const clearOverlayCanvas = useCallback(() => {
+    clearTransientWork();
+
+    resetAnnotationState();
+    setNestDepth(1);
+    setStagedClips([]);
+    setCollectedCount(0);
+    frameLoad.current?.abort();
+    frameLoad.current = null;
+    lastSessionIdRef.current = 0;
+    pendingReveal.current = 0;
+    layerStackRef.current = [];
+    const canvas = bgCanvasRef.current;
+    if (canvas) {
+      // Assigning width resets the entire bitmap, even for a 1px capture.
+      canvas.width = 1;
+      if (canvas.height !== 1) canvas.height = 1;
+    }
+    rgbaRef.current = null;
+    setSession(null);
+    setSelection(null);
+  }, [clearTransientWork, resetAnnotationState]);
+
+  // Commit the empty session first. The second, hidden commit also retires
+  // React's previous hook snapshot (large pen paths and staged PNGs).
+  React.useLayoutEffect(() => {
+    if (!session && frameReadyId) setFrameReadyId(0);
+  }, [session, frameReadyId]);
+
+  const closingId = useRef(0);
+  const closeOverlay = useCallback(async (failedFrame = false) => {
+    const sessionId = lastSessionIdRef.current;
+    if (!sessionId || closingId.current === sessionId) return;
+    closingId.current = sessionId;
+    const stack = layerStackRef.current;
+    const parent = stack[stack.length - 1];
+    try {
+      if (parent) {
+        const popped = await invoke<boolean>("pop_nested_capture", {
+          sessionId, parentId: parent.session.id,
+        });
+        if (!popped || sessionId !== lastSessionIdRef.current) return;
+        restorePreviousLayer({
+          text: failedFrame
+            ? "嵌套截图加载失败，已返回上一层"
+            : `已返回上层`,
+          hex: failedFrame ? "#EF4444" : "#6366F1",
+          textColor: "#F8FAFC",
+        });
+      } else {
+        const closed = await invoke<boolean>("cancel_capture", { sessionId });
+        if (closed && sessionId === lastSessionIdRef.current) clearOverlayCanvas();
+      }
+    } catch (err) {
+      console.error("Failed to close capture layer:", err);
+      if (sessionId === lastSessionIdRef.current) {
+        setToast({ text: "关闭截图失败，请按 Esc 重试", hex: "#EF4444", textColor: "#fff" });
+      }
+    } finally {
+      if (closingId.current === sessionId) closingId.current = 0;
+    }
+  }, [restorePreviousLayer, clearOverlayCanvas]);
+
+  const showToast = useCallback(
+    (nextToast: FloatingToast, closeAfterMs?: number) => {
+      if (!session || session.id !== lastSessionIdRef.current) return;
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      setToast(nextToast);
+      toastTimerRef.current = window.setTimeout(() => {
+        if (lastSessionIdRef.current !== session.id) return;
+        toastTimerRef.current = null;
+        setToast(null);
+        if (closeAfterMs !== undefined) {
+          void closeOverlay();
+        }
+      }, closeAfterMs ?? 1100);
+    },
+    [closeOverlay, session]
+  );
+
+  const handoffId = useRef(0);
+  const handoff = useCallback(async (rect: LogicalRect, translate:boolean, source=session)=>{
+    if(!source || source.id!==lastSessionIdRef.current || handoffId.current===source.id)return;
+    handoffId.current=source.id;
+    const parent=layerStackRef.current.at(-1)?.session.id ?? null;
+    const parentHasWork = parent !== null && (
+      stagedClips.length > 0 ||
+      layerStackRef.current.some(
+        (layer) => layer.shapes.length > 0 || layer.redoStack.length > 0 || layer.selection !== null
+      )
+    );
+    setToolbarTip(null);
+    try{
+      await invoke("start_text_task",{sessionId:source.id,parent,parentHasWork,rect:selectionToPhysical(rect,source),translate});
+      if(source.id!==lastSessionIdRef.current)return;
+      if(parent)restorePreviousLayer();
+      else clearOverlayCanvas();
+    } catch(error){
+      if(source.id===lastSessionIdRef.current)showToast({text:String(error),hex:"#dc2626",textColor:"#fff"});
+    } finally {if(handoffId.current===source.id)handoffId.current=0;}
+  },[session,selectionToPhysical,restorePreviousLayer,clearOverlayCanvas,showToast,stagedClips.length]);
+  const runOcrOnly=(rect:LogicalRect)=>handoff(rect,false);
+  const runTranslation=useCallback((rect:LogicalRect,_lang?:string,source?:CaptureReadyPayload)=>handoff(rect,true,source),[handoff]);
+
+  const applySessionPayload = useCallback(
+    async (payload: CaptureReadyPayload, opts?: { isNested?: boolean }) => {
+      if (payload.id <= newestIdRef.current) return;
+      clearTransientWork();
+      newestIdRef.current = payload.id;
+      pendingReveal.current = 0;
+      lastSessionIdRef.current = payload.id;
+      frameLoad.current?.abort();
+      const load = new AbortController();
+      frameLoad.current = load;
+
+      const curW = window.innerWidth || 1;
+      const curH = window.innerHeight || 1;
+      setViewport({ w: curW, h: curH });
+
+      if (!opts?.isNested) {
+        layerStackRef.current = [];
+        setStagedClips([]);
+        setCollectedCount(0);
+        // Wipe any stale pixels from the previous screenshot immediately before fetching the new frame
+        const oldCanvas = bgCanvasRef.current;
+        if (oldCanvas) {
+          const octx = oldCanvas.getContext("2d");
+          if (octx) octx.clearRect(0, 0, oldCanvas.width, oldCanvas.height);
+        }
+        setFrameReadyId(0);
+      }
+      // The parent pixels live in the snapshot. Do not sample them as
+      // child pixels while the new mapping is in flight.
+      rgbaRef.current = null;
+      setSession(payload);
+      setNestDepth(payload.nestDepth || 1);
+      setMode(payload.mode);
+      setGlassTier(payload.glassTier);
+      setAdaptiveGlass(payload.adaptiveGlass ?? true);
+      setColorFormat(payload.colorFormat);
+      setSelection(null);
+      resetAnnotationState();
+
+      const cssX = (payload.cursorX / Math.max(1, payload.width)) * curW;
+      const cssY = (payload.cursorY / Math.max(1, payload.height)) * curH;
+      liveCursor.current = { x: cssX, y: cssY };
+      setCursorCss(liveCursor.current);
+
+      try {
+        const buf = await fetchFrame(payload.id, payload.width * payload.height * 4, load.signal);
+        // Guard against superseded capture session
+        if (load.signal.aborted || lastSessionIdRef.current !== payload.id) return;
+        const rgba = new Uint8ClampedArray(buf);
+        if (rgba.length !== payload.width * payload.height * 4) {
+          throw new Error("Unexpected RGBA frame byte length");
+        }
+        const canvas = bgCanvasRef.current;
+        if (!canvas) throw new Error("Capture canvas unavailable");
+        if (canvas.width !== payload.width) canvas.width = payload.width;
+        if (canvas.height !== payload.height) canvas.height = payload.height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("Capture context unavailable");
+        ctx.imageSmoothingEnabled = false;
+        ctx.putImageData(new ImageData(rgba, payload.width, payload.height), 0, 0);
+        rgbaRef.current = rgba;
+        // L2 also acknowledges its commit so a new capture cannot replace
+        // the parent during its fetch. L3 cannot have children.
+        if (!opts?.isNested || payload.nestDepth === 2) pendingReveal.current = payload.id;
+        setFrameReadyId(payload.id);
+        frameLoad.current = null;
+
+        // V1.5 Fixed-Region Quick Repeat Translate (`Alt+R`)
+        if (payload.autoSelectRect && payload.mode === "translate") {
+          const autoLogical = physRectToLogical(payload.autoSelectRect, payload);
+          setSelection(autoLogical);
+          void runTranslation(autoLogical, payload.targetLang || "auto", payload);
+        }
+      } catch (err) {
+        if (load.signal.aborted || lastSessionIdRef.current !== payload.id) return;
+        console.error("Failed to fetch capture frame:", err);
+        frameLoad.current = null;
+        await closeOverlay(true);
+      }
+    },
+    [clearTransientWork, resetAnnotationState, physRectToLogical, runTranslation, closeOverlay]
+  );
+
+  // Hidden WebViews may throttle animation frames. Notify the host after
+  // React has committed the canvas and opacity for this specific capture.
+  React.useLayoutEffect(() => {
+    if (!frameReadyId || pendingReveal.current !== frameReadyId ||
+        lastSessionIdRef.current !== frameReadyId || session?.id !== frameReadyId) return;
+    pendingReveal.current = 0;
+    // DOM commit can precede the compositor. Keep one tick for the latter.
+    const timer = window.setTimeout(() => {
+      if (lastSessionIdRef.current === frameReadyId) {
+        void invoke("reveal_overlay", { sessionId: frameReadyId });
+      }
+    }, 16);
+    return () => window.clearTimeout(timer);
+  }, [frameReadyId, session?.id]);
+
+  // Snapshot ref so nested-capture-ready listener always reads fresh current layer state
+  const currentSnapshotRef = useRef<Omit<LayerSnapshot, "session" | "rgba"> | null>(null);
+  currentSnapshotRef.current = {
+    mode,
+    selection,
+    shapes,
+    redoStack,
+    backdropMode,
+    backdropOpacity,
+
+  };
+  const sessionRef = useRef<CaptureReadyPayload | null>(null);
+  sessionRef.current = session;
+
+  const applySessionPayloadRef = useRef(applySessionPayload);
+  applySessionPayloadRef.current = applySessionPayload;
+  const clearOverlayCanvasRef = useRef(clearOverlayCanvas);
+  clearOverlayCanvasRef.current = clearOverlayCanvas;
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+
+  const earlySelection = useRef<(data:number[])=>void>(()=>{});
+  // Register Tauri listeners ONCE on mount (never re-runs `get_pending_capture` when returning from L2 -> L1!)
+  useEffect(() => {
+    let active = true;
+    const unlistenReady = listen<CaptureReadyPayload>("capture-ready", (event) => {
+      if (active) {
+        void applySessionPayloadRef.current(event.payload);
+      }
+    });
+
+    const unlistenEarly=listen<number[]>("early-selection",({payload})=>{
+      if(active)earlySelection.current(payload);
+    });
+    const unlistenRegions = listen<CaptureRegionsUpdatedPayload>(
+      "capture-regions-updated",
+      (event) => {
+        if (!active) return;
+        const { sessionId, regions } = event.payload;
+        setSession((prev) => {
+          if (!prev || prev.id !== sessionId) return prev;
+          return { ...prev, detectedWindows: regions };
+        });
+      }
+    );
+
+    const unlistenHidden = listen<number | null>("overlay-hidden", ({ payload: id }) => {
+      if (!active) return;
+      if (id != null) {
+        newestIdRef.current = Math.max(newestIdRef.current, id);
+        if (id !== lastSessionIdRef.current) return;
+      } else if (frameLoad.current) {
+        return;
+      }
+      clearOverlayCanvasRef.current();
+    });
+
+    const unlistenPrep = listen("nested-capture-prepare", () => {
+      if (active) setPreparingNested(true);
+    });
+
+    const unlistenAbort = listen("nested-capture-aborted", () => {
+      if (active) setPreparingNested(false);
+    });
+
+    const unlistenLimit = listen<number>("nested-limit-reached", () => {
+      if (active) {
+        showToastRef.current({
+          text: "已达三层上限",
+          hex: "#F59E0B",
+          textColor: "#0F172A",
+        });
+      }
+    });
+
+    const unlistenNested = listen<CaptureReadyPayload>("nested-capture-ready", (event) => {
+      if (!active || event.payload.id <= newestIdRef.current) return;
+      const curSession = sessionRef.current;
+      const curRgba = rgbaRef.current;
+      const snap = currentSnapshotRef.current;
+      if (curSession && curRgba && snap) {
+        layerStackRef.current.push({
+          session: curSession,
+          rgba: curRgba,
+          ...snap,
+        });
+      }
+      void applySessionPayloadRef.current(event.payload, { isNested: true });
+    });
+
+    // Subscribe before querying the snapshot so there is no blind interval.
+    // The monotonic id guard deduplicates a concurrent event and snapshot.
+    void Promise.all([unlistenReady, unlistenHidden,unlistenEarly]).then(async () => {
+      if (!active) return;
+      const pending = await invoke<CaptureReadyPayload | null>("get_pending_capture");
+      if (active && pending) void applySessionPayloadRef.current(pending);
+    });
+
+    return () => {
+      active = false;
+      void unlistenReady.then((fn) => fn());
+      void unlistenEarly.then(fn=>fn());
+      void unlistenRegions.then((fn) => fn());
+      void unlistenHidden.then((fn) => fn());
+      void unlistenPrep.then((fn) => fn());
+      void unlistenAbort.then((fn) => fn());
+      void unlistenLimit.then((fn) => fn());
+      void unlistenNested.then((fn) => fn());
+    };
+  }, []);
+
+  const handlePickColor = useCallback(async () => {
+    if (!session || !rgbaRef.current) return;
+    const px = toPhysX(liveCursor.current.x);
+    const py = toPhysY(liveCursor.current.y);
+    const [r, g, b] = readSampledRgb(
+      rgbaRef.current,
+      session.width,
+      session.height,
+      px,
+      py,
+      sampleSize
+    );
+    const formatted = formatColor(r, g, b, colorFormat);
+    const hex = rgbToHex(r, g, b);
+    const colorInfo = buildColorPinInfo(r, g, b);
+    await invoke("copy_text", { text: formatted });
+    void invoke("record_color_history", {
+      hex: colorInfo.hex,
+      rgb: colorInfo.rgb,
+      hsl: colorInfo.hsl,
+      oklch: colorInfo.oklch,
+      contrastWhite: colorInfo.contrastWhite,
+      contrastBlack: colorInfo.contrastBlack,
+    }).catch(() => {});
+    showToast(
+      {
+        text: `${formatted} (${sampleSize}×${sampleSize}) 已复制`,
+        hex,
+        textColor: readableTextColor(r, g, b),
+      },
+      680
+    );
+  }, [session, toPhysX, toPhysY, sampleSize, colorFormat, showToast]);
+
+  const handlePinColorSwatch = useCallback(async () => {
+    if (!session || !rgbaRef.current) return;
+    const px = toPhysX(liveCursor.current.x);
+    const py = toPhysY(liveCursor.current.y);
+    const [r, g, b] = readSampledRgb(
+      rgbaRef.current,
+      session.width,
+      session.height,
+      px,
+      py,
+      sampleSize
+    );
+    const colorInfo = buildColorPinInfo(r, g, b);
+    await invoke("create_pin_window", {
+      sessionId: session?.id,
+      kind: "color",
+      x: 0,
+      y: 0,
+      width: 248,
+      height: 156,
+      annotatedPngBase64: null,
+      blocks: null,
+      translations: null,
+      colorInfo,
+    });
+    if (session.id === lastSessionIdRef.current) restorePreviousLayer();
+  }, [session, toPhysX, toPhysY, sampleSize, restorePreviousLayer]);
+
+  // Compute outside-annotation smart backdrop & union export bounds (WYSIWYG)
+  const physSel =
+    selection && selection.width >= MIN_SELECTION_PX ? selectionToPhysical(selection) : null;
+
+  const hasOutsideAnn = useMemo(
+    () => (selection ? hasOutsideAnnotations(shapes, selection) : false),
+    [selection, shapes]
+  );
+
+  useEffect(()=>{if(!hasOutsideAnn&&!draftOutside)setBackdropMode("auto")},[hasOutsideAnn,draftOutside])
+  const outsideMaskActive = Boolean(selection) && !isDragging && (hasOutsideAnn ||draftOutside|| backdropMode !== "auto");
+
+  const outsideLuminance = useMemo(() => {
+    if (!outsideMaskActive || !physSel || !session) return 0.2;
+    return detectOutsideLuminance(rgbaRef.current, session.width, session.height, physSel);
+  }, [outsideMaskActive, physSel?.x, physSel?.y, physSel?.width, physSel?.height, session?.id, frameReadyId]);
+
+  const backdropIsLight =
+    backdropMode === "light" || (backdropMode === "auto" && outsideLuminance > 0.48);
+
+  const exportInfo = useMemo(() => {
+    if (!selection) return null;
+    return computeExportLogicalRect(selection, shapes, backdropMode, viewportW, viewportH);
+  }, [selection, shapes, backdropMode, viewportW, viewportH]);
+
+  const buildCompositePngIfNeeded = useCallback((): {
+    pngBase64: string | null;
+    exportPhys: { x: number; y: number; width: number; height: number };
+  } | null => {
+    if (!selection || !session) return null;
+    const exportRect = exportInfo?.rect ?? selection;
+    const exportPhys = selectionToPhysical(exportRect);
+    const needsComposite = shapes.length > 0 || outsideMaskActive || watermarkConfig.enabled;
+    if (!needsComposite || !rgbaRef.current) {
+      return { pngBase64: null, exportPhys };
+    }
+    const pngBase64 = compositeExportWithBackdrop(
+      rgbaRef.current,
+      session.width,
+      session.height,
+      viewportW,
+      viewportH,
+      selection,
+      exportRect,
+      outsideMaskActive,
+      backdropIsLight,
+      backdropOpacity,
+      shapes,
+      watermarkConfig
+    );
+    return { pngBase64, exportPhys };
+  }, [
+    selection,
+    session,
+    exportInfo,
+    selectionToPhysical,
+    shapes,
+    outsideMaskActive,
+    viewportW,
+    viewportH,
+    backdropIsLight,
+    backdropOpacity,
+    watermarkConfig,
+  ]);
+
+  const handleCommitEraser = useCallback(
+    async (shape: AnnotationShape) => {
+      if (!session || !shape.points || shape.points.length === 0) return;
+      const sid = session.id;
+      const sx = session.width / Math.max(1, viewportW);
+      const sy = session.height / Math.max(1, viewportH);
+      const physPts: Array<[number, number]> = shape.points.map((p) => [p.x * sx, p.y * sy]);
+      const physRadius = Math.max(3, (shape.size ?? eraserRadius) * ((sx + sy) * 0.5));
+      try {
+        const res = await invoke<{
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+          pngDataUrl: string;
+        }>("inpaint_eraser_stroke", {
+          points: physPts,
+          radius: physRadius,
+        });
+        if (lastSessionIdRef.current !== sid) return;
+        preloadInpaintPatch(res.pngDataUrl);
+        setShapes((prev) =>
+          prev.map((item) =>
+            item.id === shape.id
+              ? {
+                  ...item,
+                  inpaintPatch: {
+                    x: res.x,
+                    y: res.y,
+                    width: res.width,
+                    height: res.height,
+                    dataUrl: res.pngDataUrl,
+                  },
+                }
+              : item
+          )
+        );
+      } catch (err) {
+        if (lastSessionIdRef.current !== sid) return;
+        setShapes((prev) => prev.filter((item) => item.id !== shape.id));
+        showToast({ text: `无痕消除失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+      }
+    },
+    [session, viewportW, viewportH, eraserRadius, showToast]
+  );
+
+  const handleAutoRedact = useCallback(async () => {
+    if (!selection || !session || redacting) return;
+    if (redactCats.length === 0) {
+      showToast({ text: "请先勾选至少一种需要脱敏的类型", hex: "#F59E0B", textColor: "#0F172A" });
+      return;
+    }
+    const sid = session.id;
+    const phys = selectionToPhysical(selection);
+    setRedacting(true);
+    try {
+      const res = await invoke<{
+        boxes: Array<{
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+          category: string;
+          label: string;
+          maskedText: string;
+        }>;
+        elapsedMs: number;
+        engineName: string;
+      }>("detect_sensitive_regions", {
+        x: phys.x,
+        y: phys.y,
+        width: phys.width,
+        height: phys.height,
+        categories: redactCats,
+      });
+      if (lastSessionIdRef.current !== sid) return;
+      if (res.boxes.length === 0) {
+        showToast({
+          text: `离线扫描完成 (${res.elapsedMs}ms)：未发现所选类型的敏感信息`,
+          hex: "#0EA5E9",
+          textColor: "#F8FAFC",
+        });
+        return;
+      }
+      const cssPerPhysX = viewportW / Math.max(1, session.width);
+      const cssPerPhysY = viewportH / Math.max(1, session.height);
+      const baseId = Date.now();
+      const newBoxes: AnnotationShape[] = res.boxes.map((b, idx) => {
+        const lx1 = (phys.x + b.x) * cssPerPhysX;
+        const ly1 = (phys.y + b.y) * cssPerPhysY;
+        const lx2 = (phys.x + b.x + b.width) * cssPerPhysX;
+        const ly2 = (phys.y + b.y + b.height) * cssPerPhysY;
+        return {
+          id: baseId + idx,
+          tool: "mosaic",
+          color: "#0F172A",
+          strokeWidth: 4,
+          x1: lx1,
+          y1: ly1,
+          x2: lx2,
+          y2: ly2,
+        };
+      });
+      setRedacted(true);setShapes((prev) => [...prev, ...newBoxes]);
+      setRedoStack([]);
+      showToast({
+        text: `离线脱敏完成 (${res.elapsedMs}ms)：已自动打码 ${newBoxes.length} 处（右键单个马赛克可取消）`,
+        hex: "#10B981",
+        textColor: "#FFFFFF",
+      });
+    } catch (err) {
+      if (lastSessionIdRef.current !== sid) return;
+      showToast({ text: `离线脱敏失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+    } finally {
+      if (lastSessionIdRef.current === sid) setRedacting(false);
+    }
+  }, [selection, session, redacting, redactCats, selectionToPhysical, viewportW, viewportH, showToast]);
+
+  const handleCopySelection = useCallback(async () => {
+    const built = buildCompositePngIfNeeded();
+    if (!built) return;
+    const isNested = layerStackRef.current.length > 0;
+    const curDepth = nestDepth;
+
+    let stagedDataUrl: string | null = null;
+    if (built.pngBase64) {
+      stagedDataUrl = await invoke<string | null>("copy_annotated_png", {
+        sessionId: session?.id,
+        pngBase64: built.pngBase64,
+        keepOverlayForNest: isNested,
+      });
+    } else {
+      stagedDataUrl = await invoke<string | null>("copy_selection_image", {
+        sessionId: session?.id,
+        ...built.exportPhys,
+        keepOverlayForNest: isNested,
+      });
+    }
+
+    if (session?.id !== lastSessionIdRef.current) return;
+    if (isNested) {
+      const stagedItem: StagedClipItem | undefined = stagedDataUrl
+        ? {
+            id: `stage-${Date.now()}`,
+            depth: curDepth,
+            dataUrl: stagedDataUrl,
+            sizeText: `${built.exportPhys.width}×${built.exportPhys.height}`,
+          }
+        : undefined;
+      restorePreviousLayer(
+        {
+          text: `第 ${curDepth} 层 已复制并收入待选框（退出后自动显示）· 返回上层`,
+          hex: "#8B5CF6",
+          textColor: "#F8FAFC",
+        },
+        stagedItem
+      );
+      return;
+    }
+
+    setSelection(null);
+    setStagedClips([]);
+    rgbaRef.current = null;
+  }, [buildCompositePngIfNeeded, nestDepth, restorePreviousLayer, session]);
+
+  const savingSession = useRef(0);
+  const saveSelection = useCallback(async (choosePath: boolean) => {
+    if (!session || session.id !== lastSessionIdRef.current || savingSession.current === session.id) return;
+    const sessionId = session.id;
+    savingSession.current = sessionId;
+    try {
+      const built = buildCompositePngIfNeeded();
+      if (!built) return;
+      let customPath: string | null = null;
+      if (choosePath) {
+        customPath = await saveDialog({
+          defaultPath: `YeahShot_${Date.now()}.png`,
+          filters: [{ name: "PNG 图像", extensions: ["png"] }],
+        });
+        if (!customPath || sessionId !== lastSessionIdRef.current) return;
+      }
+      const isNested = layerStackRef.current.length > 0;
+      if (built.pngBase64) {
+        await invoke("save_annotated_png", { sessionId, customPath, pngBase64: built.pngBase64 });
+      } else {
+        await invoke("save_selection_image", { sessionId, customPath, ...built.exportPhys });
+      }
+      if (sessionId !== lastSessionIdRef.current) return;
+      if (isNested) {
+        restorePreviousLayer({
+          text: `第 ${nestDepth} 层 ${choosePath ? "已另存" : "截图已保存"} · 已返回上层`,
+          hex: "#10B981",
+          textColor: "#F8FAFC",
+        });
+        return;
+      }
+      setSelection(null);
+      setStagedClips([]);
+      rgbaRef.current = null;
+    } catch (error) {
+      if (sessionId === lastSessionIdRef.current) {
+        showToast({ text: `保存失败，请重试：${String(error)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+      }
+    } finally {
+      if (savingSession.current === sessionId) savingSession.current = 0;
+    }
+  }, [session, buildCompositePngIfNeeded, nestDepth, restorePreviousLayer, showToast]);
+
+  const handleQuickSave = useCallback(() => saveSelection(false), [saveSelection]);
+  const handleSaveAs = useCallback(() => saveSelection(true), [saveSelection]);
+
+  const handlePinSelection = useCallback(async () => {
+    if (!selection || !session) return;
+
+    const built = buildCompositePngIfNeeded(); if(!built)return;
+    const targetPhys = built.exportPhys;
+    const isNested = layerStackRef.current.length > 0;
+    const curDepth = nestDepth;
+
+    await invoke("create_pin_window", {
+      sessionId: session?.id,
+      kind: "image",
+      x: targetPhys.x,
+      y: targetPhys.y,
+      width: targetPhys.width,
+      height: targetPhys.height,
+      annotatedPngBase64: built?.pngBase64 ?? null,
+      blocks: null,
+      translations: null,
+      colorInfo: null,
+    });
+
+    if (session?.id !== lastSessionIdRef.current) return;
+    if (isNested) {
+      restorePreviousLayer({
+        text: `第 ${curDepth} 层 已钉选至桌面（不占剪贴板）· 返回上层`,
+        hex: "#8B5CF6",
+        textColor: "#F8FAFC",
+      });
+      return;
+    }
+
+    setSelection(null);
+    setStagedClips([]);
+    rgbaRef.current = null;
+  }, [
+    selection,
+    session,
+    mode,
+
+    nestDepth,
+    restorePreviousLayer,
+    buildCompositePngIfNeeded,
+    selectionToPhysical,
+  ]);
+
+  // Direction C: 1-click export of the live in-place translated image (1:1 physical pixels!)
+
+  // Direction A: 0ms Multi-Region Collect (adds current selection to Staged Tray & lets you drag next region!)
+  const handleCollectClip = useCallback(async () => {
+    const built = buildCompositePngIfNeeded();
+    if (!built) return;
+    try {
+      const dto = await invoke<{ id: string; width: number; height: number }>(
+        "stage_selection_clip",
+        {
+          sessionId: session?.id,
+          ...built.exportPhys,
+          annotatedPngBase64: built.pngBase64,
+        }
+      );
+      if (session?.id !== lastSessionIdRef.current) return;
+      setCollectedCount((n) => n + 1);
+      setSelection(null);
+      resetAnnotationState();
+      setToolbarTip(null);
+      showToast({
+        text: `已收入收集箱 (${dto.width}×${dto.height}) · 继续框选或 Esc 拼图`,
+        hex: "#8B5CF6",
+        textColor: "#F8FAFC",
+      });
+    } catch (err) {
+      showToast({ text: `收集失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+    }
+  }, [buildCompositePngIfNeeded, resetAnnotationState, showToast, session]);
+
+  // Precomputed sorted logical magnetic guide edges (windows, viewports, panels, visual cards, monitors)
+  const magneticGuides = useMemo(() => {
+    if (!session || session.width <= 0 || session.height <= 0) {
+      return { xs: [] as number[], ys: [] as number[] };
+    }
+    const sx = viewportW / session.width;
+    const sy = viewportH / session.height;
+    const xSet = new Set<number>();
+    const ySet = new Set<number>();
+    for (const w of session.detectedWindows) {
+      xSet.add(Math.round(w.x * sx));
+      xSet.add(Math.round((w.x + w.width) * sx));
+      ySet.add(Math.round(w.y * sy));
+      ySet.add(Math.round((w.y + w.height) * sy));
+    }
+    for (const m of session.monitors) {
+      xSet.add(Math.round(m.x * sx));
+      xSet.add(Math.round((m.x + m.width) * sx));
+      ySet.add(Math.round(m.y * sy));
+      ySet.add(Math.round((m.y + m.height) * sy));
+    }
+    return {
+      xs: Array.from(xSet).sort((a, b) => a - b),
+      ys: Array.from(ySet).sort((a, b) => a - b),
+    };
+  }, [session, viewportW, viewportH]);
+
+  const snapEdgeToGuides = useCallback((val: number, guides: number[], threshold = 7): {
+    snapped: number;
+    guide: number | null;
+  } => {
+    let best = val;
+    let bestDist = threshold + 1;
+    let bestGuide: number | null = null;
+    for (let i = 0; i < guides.length; i++) {
+      const g = guides[i];
+      const d = Math.abs(g - val);
+      if (d < bestDist) {
+        bestDist = d;
+        best = g;
+        bestGuide = g;
+      }
+      if (g > val + threshold) break;
+    }
+    return { snapped: best, guide: bestGuide };
+  }, []);
+
+  // Global window mouse listeners for cross-monitor drag with zero sticky cursor + 7px magnetic edge snapping
+  const finalizeDrag = useCallback(() => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    setIsDragging(false);
+    setActiveSnapGuides({ x: null, y: null });
+
+    if (drag.kind === "create" && !drag.movedEnough) {
+      if (drag.snapCandidate) {
+        const snappedRect = physRectToLogical(drag.snapCandidate);
+        setSelection(snappedRect);
+        if(mode==="ocr")void runOcrOnly(snappedRect);else if (mode === "translate") {
+          void runTranslation(snappedRect);
+        }
+      } else {
+        setSelection(null);
+      }
+      return;
+    }
+
+    setSelection((prev) => {
+      if (!prev || prev.width < MIN_SELECTION_PX || prev.height < MIN_SELECTION_PX) {
+        return null;
+      }
+      if(mode==="ocr"&&drag.kind==="create")void runOcrOnly(prev);else if (mode === "translate" && drag.kind === "create") {
+        void runTranslation(prev);
+      }
+      return prev;
+    });
+  }, [mode, physRectToLogical, runTranslation]);
+
+  useEffect(() => {
+    const flushPointerFrame = () => {
+      rafMoveRef.current = null;
+      const pt = pendingPointerRef.current;
+      if (!pt) return;
+      pendingPointerRef.current = null;
+
+      if (!staticSelection.current || dragRef.current) {
+        setCursorCss(liveCursor.current);
+      }
+
+      const drag = dragRef.current;
+      if (!drag) return;
+
+      if ((pt.buttons & 1) === 0) {
+        finalizeDrag();
+        return;
+      }
+
+      const dx = pt.x - drag.startX;
+      const dy = pt.y - drag.startY;
+      const o = drag.origRect;
+
+      if (drag.kind === "create") {
+        if (!drag.movedEnough && Math.hypot(dx, dy) >= 5) {
+          drag.movedEnough = true;
+        }
+        if (!drag.movedEnough) return;
+
+        const x = Math.min(drag.startX, pt.x);
+        const y = Math.min(drag.startY, pt.y);
+        const width = Math.abs(pt.x - drag.startX);
+        const height = Math.abs(pt.y - drag.startY);
+        setSelection({ x, y, width, height });
+        return;
+      }
+
+      if (drag.kind === "move") {
+        let nx = clamp(o.x + dx, 0, Math.max(0, viewportW - o.width));
+        let ny = clamp(o.y + dy, 0, Math.max(0, viewportH - o.height));
+        let gx: number | null = null;
+        let gy: number | null = null;
+        if (!pt.altKey && magneticGuides.xs.length > 0) {
+          const sl = snapEdgeToGuides(nx, magneticGuides.xs, 7);
+          const sr = snapEdgeToGuides(nx + o.width, magneticGuides.xs, 7);
+          if (
+            sl.guide !== null &&
+            (sr.guide === null || Math.abs(sl.guide - nx) <= Math.abs(sr.guide - (nx + o.width)))
+          ) {
+            nx = clamp(sl.snapped, 0, Math.max(0, viewportW - o.width));
+            gx = sl.guide;
+          } else if (sr.guide !== null) {
+            nx = clamp(sr.snapped - o.width, 0, Math.max(0, viewportW - o.width));
+            gx = sr.guide;
+          }
+
+          const st = snapEdgeToGuides(ny, magneticGuides.ys, 7);
+          const sb = snapEdgeToGuides(ny + o.height, magneticGuides.ys, 7);
+          if (
+            st.guide !== null &&
+            (sb.guide === null || Math.abs(st.guide - ny) <= Math.abs(sb.guide - (ny + o.height)))
+          ) {
+            ny = clamp(st.snapped, 0, Math.max(0, viewportH - o.height));
+            gy = st.guide;
+          } else if (sb.guide !== null) {
+            ny = clamp(sb.snapped - o.height, 0, Math.max(0, viewportH - o.height));
+            gy = sb.guide;
+          }
+        }
+        setActiveSnapGuides((prev) => (prev.x === gx && prev.y === gy ? prev : { x: gx, y: gy }));
+        setSelection({ x: nx, y: ny, width: o.width, height: o.height });
+        return;
+      }
+
+      let left = o.x;
+      let top = o.y;
+      let right = o.x + o.width;
+      let bottom = o.y + o.height;
+      let gx: number | null = null;
+      let gy: number | null = null;
+
+      if (drag.kind.includes("w")) {
+        left = clamp(o.x + dx, 0, right - MIN_SELECTION_PX);
+        if (!pt.altKey) {
+          const s = snapEdgeToGuides(left, magneticGuides.xs, 7);
+          if (s.guide !== null && s.snapped <= right - MIN_SELECTION_PX) {
+            left = s.snapped;
+            gx = s.guide;
+          }
+        }
+      }
+      if (drag.kind.includes("e")) {
+        right = clamp(o.x + o.width + dx, left + MIN_SELECTION_PX, viewportW);
+        if (!pt.altKey) {
+          const s = snapEdgeToGuides(right, magneticGuides.xs, 7);
+          if (s.guide !== null && s.snapped >= left + MIN_SELECTION_PX) {
+            right = s.snapped;
+            gx = s.guide;
+          }
+        }
+      }
+      if (drag.kind.includes("n")) {
+        top = clamp(o.y + dy, 0, bottom - MIN_SELECTION_PX);
+        if (!pt.altKey) {
+          const s = snapEdgeToGuides(top, magneticGuides.ys, 7);
+          if (s.guide !== null && s.snapped <= bottom - MIN_SELECTION_PX) {
+            top = s.snapped;
+            gy = s.guide;
+          }
+        }
+      }
+      if (drag.kind.includes("s")) {
+        bottom = clamp(o.y + o.height + dy, top + MIN_SELECTION_PX, viewportH);
+        if (!pt.altKey) {
+          const s = snapEdgeToGuides(bottom, magneticGuides.ys, 7);
+          if (s.guide !== null && s.snapped >= top + MIN_SELECTION_PX) {
+            bottom = s.snapped;
+            gy = s.guide;
+          }
+        }
+      }
+
+      setActiveSnapGuides((prev) => (prev.x === gx && prev.y === gy ? prev : { x: gx, y: gy }));
+      setSelection({ x: left, y: top, width: right - left, height: bottom - top });
+    };
+
+    const onWinMouseMove = (e: MouseEvent) => {
+      // C/T can run before the next animation frame. Keep sampling current
+      // even when a completed selection has no pointer-following UI.
+      const point = {
+        x: e.clientX,
+        y: e.clientY,
+        buttons: e.buttons,
+        altKey: e.altKey,
+      };
+      liveCursor.current = point;
+      if (staticSelection.current && !dragRef.current) return;
+      pendingPointerRef.current = point;
+      if (rafMoveRef.current === null) {
+        rafMoveRef.current = window.requestAnimationFrame(flushPointerFrame);
+      }
+    };
+
+    const onWinMouseUp = () => {
+      if (rafMoveRef.current !== null) {
+        window.cancelAnimationFrame(rafMoveRef.current);
+        flushPointerFrame();
+      }
+      finalizeDrag();
+    };
+    const onWinBlur = () => {
+      if (dragRef.current) finalizeDrag();
+    };
+
+    window.addEventListener("mousemove", onWinMouseMove);
+    window.addEventListener("mouseup", onWinMouseUp);
+    window.addEventListener("blur", onWinBlur);
+    return () => {
+      if (rafMoveRef.current !== null) {
+        window.cancelAnimationFrame(rafMoveRef.current);
+        rafMoveRef.current = null;
+      }
+      window.removeEventListener("mousemove", onWinMouseMove);
+      window.removeEventListener("mouseup", onWinMouseUp);
+      window.removeEventListener("blur", onWinBlur);
+    };
+  }, [finalizeDrag, viewportW, viewportH, magneticGuides, snapEdgeToGuides]);
+
+  // Selection controls follow the selection, even across displays. Resume
+  // cursor rendering before paint when monitor-relative UI becomes visible.
+  const staticSelection = useRef(false);
+  React.useLayoutEffect(() => {
+    const freeze = !sampling&&!!selection && mode !== "color_picker" && !isDragging &&
+      !toast && nestDepth === 1 && !stagedClips.length && !!session;
+    if (staticSelection.current && !freeze) setCursorCss(liveCursor.current);
+    staticSelection.current = freeze;
+  }, [sampling,selection, mode, isDragging, toast, nestDepth, stagedClips.length, session]);
+
+  const cursorPxX = toPhysX(cursorCss.x);
+  const cursorPxY = toPhysY(cursorCss.y);
+
+  // Build Z-order-aware parent-child region stack at cursor (innermost card/viewport -> window -> monitor)
+  const regionsAt = useCallback((cursorPxX:number, cursorPxY:number):DetectedWindow[] => {
+    if (!session) return [];
+
+    const covering = session.detectedWindows.filter(
+      (w) =>
+        cursorPxX >= w.x &&
+        cursorPxX < w.x + w.width &&
+        cursorPxY >= w.y &&
+        cursorPxY < w.y + w.height
+    );
+    if (covering.length === 0) return [];
+
+    // Restrict non-monitor candidates to the topmost foreground window Z-order so covered apps never bleed through
+    let minZ = Infinity;
+    for (const w of covering) {
+      if (w.kind !== "monitor") {
+        const z = w.zOrder ?? 0;
+        if (z < minZ) minZ = z;
+      }
+    }
+
+    const filtered = covering.filter(
+      (w) => w.kind === "monitor" || (w.zOrder ?? 0) === minZ
+    );
+
+    const kindRank = (k?: string) => {
+      switch (k) {
+        case "viewport":
+          return 60;
+        case "panel":
+          return 45;
+        case "card":
+          return 35;
+        case "window":
+          return 25;
+        case "taskbar":
+          return 20;
+        case "monitor":
+          return 10;
+        default:
+          return 5;
+      }
+    };
+
+    const deduped: DetectedWindow[] = [];
+    for (const cand of filtered) {
+      const idx = deduped.findIndex(
+        (ex) =>
+          Math.abs(ex.x - cand.x) <= 6 &&
+          Math.abs(ex.y - cand.y) <= 6 &&
+          Math.abs(ex.x + ex.width - (cand.x + cand.width)) <= 6 &&
+          Math.abs(ex.y + ex.height - (cand.y + cand.height)) <= 6
+      );
+      if (idx === -1) {
+        deduped.push(cand);
+      } else if (kindRank(cand.kind) > kindRank(deduped[idx].kind)) {
+        deduped[idx] = cand;
+      }
+    }
+
+    // Sort strictly from smallest (innermost card/viewport) to largest (enclosing window -> monitor)
+    deduped.sort((a, b) => a.width * a.height - b.width * b.height);
+    // Prefer a confirmed card over a smaller child control. Tab/wheel
+    // can still reach the child and all enclosing windows.
+    const cardIndex = deduped.findIndex(c=>c.source==="visual" && c.kind==="card" &&
+      session.detectedWindows.some(peer=>peer.kind==="card" && peer.source==="visual" &&
+        peer.zOrder===c.zOrder && Math.abs(c.y-peer.y)<=3 && Math.abs(c.height-peer.height)<=4 &&
+        (peer.x+peer.width<=c.x || c.x+c.width<=peer.x)));
+    if(cardIndex>0) deduped.unshift(...deduped.splice(cardIndex,1));
+    return deduped;
+  }, [session]);
+  earlySelection.current=([id,x,y,width,height])=>{
+    if(id!==session?.id||frameReadyId!==id||lastSessionIdRef.current!==id||selection||dragRef.current)return;
+    const rect=width<4&&height<4?regionsAt(x,y)[0]:{x,y,width,height};
+    if(!rect)return;
+    const logical=physRectToLogical(rect,session);
+    if(logical.width<MIN_SELECTION_PX||logical.height<MIN_SELECTION_PX)return;
+    setSelection(logical);
+    if(mode==="ocr")void runOcrOnly(logical);
+    if(mode==="translate")void runTranslation(logical);
+  };
+  const hoveredStack = useMemo(()=>selection || mode==="color_picker" ? [] : regionsAt(cursorPxX,cursorPxY),
+    [selection,mode,regionsAt,cursorPxX,cursorPxY]);
+
+  const hoveredStackKey = useMemo(
+    () => hoveredStack.map((w) => `${w.x},${w.y},${w.width},${w.height}`).join("|"),
+    [hoveredStack]
+  );
+
+  useEffect(() => {
+    setSnapStackIdx(0);
+  }, [hoveredStackKey]);
+
+  const activeSnapIdx = hoveredStack.length > 0 ? clamp(snapStackIdx, 0, hoveredStack.length - 1) : 0;
+  const hoveredWindow = hoveredStack[activeSnapIdx] ?? null;
+
+  const handleUndo = useCallback(() => {
+    setShapes((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setRedoStack((r) => [...r, last]);
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setShapes((s) => [...s, last]);
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  const handleTriggerNested = useCallback(() => {
+    void invoke("trigger_nested_capture_cmd").catch((err) => {
+      showToast({ text: `嵌套截屏失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+    });
+  }, [showToast]);
+
+  const handleStartStitch = useCallback(
+    async (stitchMode: "scroll1d" | "pan2d") => {
+      if (!selection || !session) return;
+      const phys = selectionToPhysical(selection);
+      if (phys.width < 80 || phys.height < 80) {
+        showToast({
+          text: "选区过小，请框选至少 80×80 px 的滚动或地图区域",
+          hex: "#F59E0B",
+          textColor: "#0F172A",
+        });
+        return;
+      }
+      try {
+        await invoke("start_stitch_session", {
+          mode: stitchMode,
+          x: phys.x,
+          y: phys.y,
+          width: phys.width,
+          height: phys.height,
+        });
+        if (session.id !== lastSessionIdRef.current) return;
+        setSelection(null);
+        setStagedClips([]);
+        layerStackRef.current = [];
+        rgbaRef.current = null;
+      } catch (err) {
+        showToast({ text: `启动拼接失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+      }
+    },
+    [selection, session, selectionToPhysical, showToast]
+  );
+
+  const handleStartGif = useCallback(async () => {
+    if (!selection || !session) return;
+    const phys = selectionToPhysical(selection);
+    if (phys.width < 60 || phys.height < 60) {
+      showToast({
+        text: "选区过小，请框选至少 60×60 px 的 GIF 录屏区域",
+        hex: "#F59E0B",
+        textColor: "#0F172A",
+      });
+      return;
+    }
+    try {
+      await invoke("start_gif_session", {
+        x: phys.x,
+        y: phys.y,
+        width: phys.width,
+        height: phys.height,
+      });
+      if (session.id !== lastSessionIdRef.current) return;
+      setSelection(null);
+      setStagedClips([]);
+      layerStackRef.current = [];
+      rgbaRef.current = null;
+    } catch (err) {
+      showToast({ text: `启动 GIF 录屏失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+    }
+  }, [selection, session, selectionToPhysical, showToast]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!session) return;
+      if(sampling){if(e.key==="Escape")sample(false);return}
+      if(e.key==="Escape"&&(watermarkOpen||menu)){e.preventDefault();setWatermarkOpen(false);setMenu(null);return}
+      if (frameLoad.current && e.key !== "Escape") return;
+      // Do not hijack typing inside annotation text box
+      if (
+        document.activeElement instanceof HTMLSelectElement ||
+        document.activeElement instanceof HTMLInputElement ||
+        document.activeElement instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+
+      if (session.nestedHotkey && formatKeyEventToShortcut(e)?.toLowerCase() === session.nestedHotkey.toLowerCase()) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) handleTriggerNested();
+        return;
+      }
+
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (e.repeat) return;
+        if(menu){setMenu(null);return}
+        if (watermarkOpen) {
+          setWatermarkOpen(false);
+          return;
+        }
+
+        if (annotationTool !== "none") {
+          setAnnotationTool("none");
+          return;
+        }
+        void closeOverlay();
+        return;
+      }
+
+      if (e.key === "Tab" && (!selection || mode === "color_picker")) {
+        e.preventDefault();
+        if (mode !== "color_picker" && !selection && hoveredStack.length > 1) {
+          setSnapStackIdx((prev) =>
+            e.shiftKey
+              ? (prev - 1 + hoveredStack.length) % hoveredStack.length
+              : (prev + 1) % hoveredStack.length
+          );
+          return;
+        }
+        setSampleSize((prev) => nextSampleSize(prev));
+        return;
+      }
+
+      if (e.key === "Shift" && !e.repeat && (!selection||mode==="color_picker")) {
+        setColorFormat((prev) => {
+          const next = nextColorFormat(prev);
+          void invoke("update_color_format", { format: next });
+          return next;
+        });
+        return;
+      }
+
+      if ((e.key === "b" || e.key === "B") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (selection && mode !== "color_picker" && mode !== "translate") {
+          e.preventDefault();
+          void handleCollectClip();
+        }
+        return;
+      }
+
+      if ((e.key === "t" || e.key === "T") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (mode === "color_picker") {
+          e.preventDefault();
+          void handlePinColorSwatch();
+          return;
+        }
+        if (selection) {
+          e.preventDefault();
+          void handlePinSelection();
+          return;
+        }
+      }
+
+      if ((e.key === "c" || e.key === "C") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        void handlePickColor();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && (e.key === "z" || e.key === "Z") && !e.shiftKey) {
+        if (shapes.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
+        return;
+      }
+
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key === "y" || e.key === "Y" || (e.shiftKey && (e.key === "z" || e.key === "Z")))
+      ) {
+        if (redoStack.length > 0) {
+          e.preventDefault();
+          handleRedo();
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C")) {
+
+        if (selection) {
+          e.preventDefault();
+          void handleCopySelection();
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) {
+        if (selection) {
+          e.preventDefault();
+          if (e.shiftKey) {
+            void handleSaveAs();
+          } else {
+            void handleQuickSave();
+          }
+        }
+        return;
+      }
+
+      if (e.key === "Enter" && selection) {
+        e.preventDefault();
+        if (mode === "translate") {
+
+            void runTranslation(selection);
+
+        } else {
+          void handleCopySelection();
+        }
+        return;
+      }
+
+      if (
+        selection &&
+
+        annotationTool === "none" &&
+        ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        setSelection((prev) => {
+          if (!prev) return prev;
+          let { x, y, width, height } = prev;
+          if (e.key === "ArrowUp") y -= step;
+          if (e.key === "ArrowDown") y += step;
+          if (e.key === "ArrowLeft") x -= step;
+          if (e.key === "ArrowRight") x += step;
+          x = clamp(x, 0, Math.max(0, viewportW - width));
+          y = clamp(y, 0, Math.max(0, viewportH - height));
+          return { x, y, width, height };
+        });
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [
+    session,
+    selection,
+    mode,
+
+    hoveredStack.length,
+
+    annotationTool,
+    sampling,watermarkOpen,menu,
+    shapes.length,
+    redoStack.length,
+    viewportW,
+    viewportH,
+    closeOverlay,
+
+    showToast,
+    handleCollectClip,
+    handlePickColor,
+    handlePinColorSwatch,
+    handlePinSelection,
+    handleCopySelection,
+
+    handleQuickSave,
+    handleSaveAs,
+    handleUndo,
+    handleRedo,
+    handleTriggerNested,
+    runTranslation,
+  ]);
+
+  const onBackdropMouseDown = (e: React.MouseEvent) => {
+    // Right clicks are handled once by onContextMenu, after child controls.
+    if (e.button !== 0 || toast || frameLoad.current) return;
+
+    if (mode === "color_picker") {
+      void handlePickColor();
+      return;
+    }
+
+    resetAnnotationState();
+
+    const rect: LogicalRect = { x: e.clientX, y: e.clientY, width: 0, height: 0 };
+    dragRef.current = {
+      kind: "create",
+      startX: e.clientX,
+      startY: e.clientY,
+      origRect: rect,
+      snapCandidate: hoveredWindow,
+      movedEnough: false,
+    };
+    setIsDragging(true);
+  };
+
+  const startHandleDrag = (dir: HandleDir, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (e.button !== 0 || !selection || annotationTool !== "none") return;
+
+    dragRef.current = {
+      kind: dir,
+      startX: e.clientX,
+      startY: e.clientY,
+      origRect: { ...selection },
+      snapCandidate: null,
+      movedEnough: true,
+    };
+    setIsDragging(true);
+  };
+
+  const onOverlayWheel = (e: React.WheelEvent) => {
+    if (mode === "color_picker") {
+      setSampleSize((prev) => nextSampleSize(prev));
+      e.stopPropagation();
+      return;
+    }
+    if (!selection) {
+      if (e.altKey) {
+        setSampleSize((prev) => nextSampleSize(prev));
+        e.stopPropagation();
+        return;
+      }
+      if (hoveredStack.length > 1) {
+        // Scroll UP expands outward (card -> web viewport -> browser window -> monitor); Scroll DOWN drills inward
+        setSnapStackIdx((prev) =>
+          e.deltaY < 0
+            ? Math.min(hoveredStack.length - 1, prev + 1)
+            : Math.max(0, prev - 1)
+        );
+        e.stopPropagation();
+      }
+    }
+  };
+
+  const cursorMonitorRect = useMemo(
+    () =>
+      findMonitorRectForPoint(
+        session?.monitors ?? [],
+        session?.width ?? 1,
+        session?.height ?? 1,
+        viewportW,
+        viewportH,
+        cursorCss.x,
+        cursorCss.y
+      ),
+    [session, viewportW, viewportH, cursorCss.x, cursorCss.y]
+  );
+
+  const selectionMonitorRect = useMemo(() => {
+    if (!selection) return cursorMonitorRect;
+    return findMonitorRectForPoint(
+      session?.monitors ?? [],
+      session?.width ?? 1,
+      session?.height ?? 1,
+      viewportW,
+      viewportH,
+      selection.x + selection.width * 0.5,
+      selection.y + selection.height
+    );
+  }, [selection, session, viewportW, viewportH, cursorMonitorRect]);
+
+  // True when selection's monitor is on the right side of a multi-monitor setup (so panel prefers Left > Right)
+
+  const nextStepNumber = useMemo(() => {
+    let maxStep = stepBaseOffset;
+    for (const s of shapes) {
+      if (s.tool === "step" && (s.stepNumber ?? 0) > maxStep) {
+        maxStep = s.stepNumber ?? 0;
+      }
+    }
+    return maxStep + 1;
+  }, [shapes, stepBaseOffset]);
+
+  const MAIN_BAR_H = 52;
+  const SEC_BAR_H = 44;
+  const BAR_GAP = 8;
+  const hasSecondaryBar=annotationTool!=="none"||watermarkOpen||menu==="long"
+  const maxBar=Math.max(240,selectionMonitorRect.width-24)
+  const capsuleEstW=Math.min(mainWidth,maxBar)
+  const currentTool=watermarkOpen?remembered[4]:annotationTool==="select"?lastTool.current:annotationTool==="none"||annotationTool==="spotlight"?"rect":annotationTool
+  const activeGroup=menu==="long"||!hasSecondaryBar?-1:slots.findIndex(group=>group.some(key=>key===currentTool))
+  const anchorX=buttonX
+  let subLeft=clamp(anchorX-subWidth/2,selectionMonitorRect.x+12,Math.max(selectionMonitorRect.x+12,selectionMonitorRect.x+selectionMonitorRect.width-subWidth-12))
+  const showSub=hasSecondaryBar&&(menu==="long"||slots[activeGroup]?.length>1||shapes.length>0||redoStack.length>0)
+  const hasProperties=watermarkOpen||(annotationTool!=="none"&&annotationTool!=="select"&&menu!=="long")
+  const totalBarH=MAIN_BAR_H+(Number(showSub)+Number(hasProperties))*(BAR_GAP+SEC_BAR_H)
+  let propLeft=clamp(showSub?subLeft:anchorX-36,selectionMonitorRect.x+12,selectionMonitorRect.x+selectionMonitorRect.width-propWidth-12)
+
+  const anchorRect = exportInfo?.expanded ? exportInfo.rect : selection;
+  let capsuleLeft = 0;
+  let capsuleTop = 0;
+  let capsuleBelow = true;
+  if (anchorRect && physSel) {
+    capsuleLeft = clamp(
+      anchorRect.x + anchorRect.width - capsuleEstW,
+      selectionMonitorRect.x + 12,
+      Math.max(
+        selectionMonitorRect.x + 12,
+        selectionMonitorRect.x + selectionMonitorRect.width - capsuleEstW - 12
+      )
+    );
+    const monTop = selectionMonitorRect.y + 12;
+    const monBottom = selectionMonitorRect.y + selectionMonitorRect.height - 12;
+    const belowAnchorY = anchorRect.y + anchorRect.height + 10;
+    const spaceBelow = monBottom - belowAnchorY;
+    const spaceAbove = anchorRect.y - 10 - monTop;
+
+    // Outward-growing secondary bar:
+    if(spaceBelow>=totalBarH){
+      capsuleTop=belowAnchorY
+    }else if(spaceAbove>=totalBarH){
+      capsuleBelow=false
+      capsuleTop=anchorRect.y-10-totalBarH
+    }else{
+      const left=selectionMonitorRect.x+12,right=left+maxBar;
+      const stackWidth=Math.max(capsuleEstW,showSub?subWidth:0,hasProperties?propWidth:0)
+      const after=anchorRect.x+anchorRect.width+10,before=anchorRect.x-10-stackWidth
+      const side=after+stackWidth<=right?after:before>=left?before:null
+      if(side!==null){
+        capsuleLeft=side
+        capsuleTop=clamp(anchorRect.y,monTop,Math.max(monTop,monBottom-totalBarH))
+        subLeft=clamp(subLeft,side,side+stackWidth-subWidth)
+        propLeft=clamp(propLeft,side,side+stackWidth-propWidth)
+      }else{
+        capsuleBelow=spaceBelow>=spaceAbove
+        capsuleTop=capsuleBelow?Math.max(monTop,monBottom-totalBarH):monTop
+      }
+    }
+  }
+
+  const showBtnTip = (text: string, e: React.MouseEvent<HTMLElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const above = !capsuleBelow || r.top > selectionMonitorRect.y + 48;
+    setToolbarTip({
+      text,
+      x: clamp(r.left + r.width * 0.5, selectionMonitorRect.x + 84, selectionMonitorRect.x + selectionMonitorRect.width - 84),
+      y: above ? r.top - 8 : r.bottom + 8,
+      above,
+    });
+  };
+  const hideBtnTip = () => setToolbarTip(null);
+
+  const nestTheme={surfaceRing:"",tintBg:"",divider:"bg-white/18",activeBtn:"bg-sky-500 text-white",activePill:"bg-sky-500/85 text-white",swatchRing:"ring-sky-400",sliderAccent:"accent-sky-400",badgeBg:"bg-white/10 text-white border-white/20",badgeLabel:"第 "+nestDepth+" 层"};
+
+  const badgeAbove = selection ? selection.y - selectionMonitorRect.y >= 34 : true;
+  const showMagnifier =
+    Boolean(session) &&
+    !toast &&
+    (sampling || mode === "color_picker" || !selection || isDragging);
+
+  const snappedLogical = hoveredWindow ? physRectToLogical(hoveredWindow) : null;
+
+  const handles: { dir: HandleDir; style: React.CSSProperties; cursor: string }[] = [
+    { dir: "nw", style: { left: -5, top: -5 }, cursor: "nwse-resize" },
+    { dir: "n", style: { left: "50%", top: -5, transform: "translateX(-50%)" }, cursor: "ns-resize" },
+    { dir: "ne", style: { right: -5, top: -5 }, cursor: "nesw-resize" },
+    { dir: "e", style: { right: -5, top: "50%", transform: "translateY(-50%)" }, cursor: "ew-resize" },
+    { dir: "se", style: { right: -5, bottom: -5 }, cursor: "nwse-resize" },
+    { dir: "s", style: { left: "50%", bottom: -5, transform: "translateX(-50%)" }, cursor: "ns-resize" },
+    { dir: "sw", style: { left: -5, bottom: -5 }, cursor: "nesw-resize" },
+    { dir: "w", style: { left: -5, top: "50%", transform: "translateY(-50%)" }, cursor: "ew-resize" },
+  ];
+
+  const isFramePainted =
+    nestDepth > 1 ? frameReadyId > 0 : Boolean(session) && frameReadyId === session?.id;
+
+  return (
+    <div
+      className={`relative h-screen w-screen overflow-hidden select-none cursor-crosshair ${
+        isFramePainted ? "opacity-100" : "opacity-0"
+      }`}
+      onMouseDownCapture={e=>{
+        if(!sampling)return;
+        e.preventDefault();e.stopPropagation()
+        if(e.button===0&&session&&rgbaRef.current){
+          const i=4*(toPhysY(e.clientY)*session.width+toPhysX(e.clientX))
+          const hex="#"+Array.from(rgbaRef.current.slice(i,i+3),v=>v.toString(16).padStart(2,"0")).join("")
+          chooseColor(hex)
+          localStorage.setItem("ys.colors",[...new Set([hex,...(localStorage.getItem("ys.colors")?.split(",")??[])])].slice(0,5).join(","))
+          sample(false)
+        }
+      }}
+      onContextMenuCapture={e=>{if(sampling){e.preventDefault();e.stopPropagation();sample(false)}}}
+      onMouseDown={onBackdropMouseDown}
+      onWheel={onOverlayWheel}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        void closeOverlay();
+      }}
+    >
+      {/* 1:1 physical-pixel unified virtual-desktop frozen backdrop */}
+      <canvas
+        ref={bgCanvasRef}
+        className="pointer-events-none fixed inset-0 h-screen w-screen"
+        style={{ imageRendering: "-webkit-optimize-contrast" }}
+        data-frame-id={frameReadyId}
+      />
+
+      {mode !== "color_picker" && !selection && !snappedLogical && (
+        <div className="pointer-events-none fixed inset-0 bg-slate-950/36" />
+      )}
+
+      {/* Tri-Engine Smart Region Snap Highlight (Viewport / Card / Panel / Window / Monitor + Wheel Hierarchy) */}
+      {mode !== "color_picker" && !selection && snappedLogical && hoveredWindow && (() => {
+        const kindMeta =
+          hoveredWindow.kind === "viewport"
+            ? {
+                border: "border-emerald-400 shadow-[0_0_26px_rgba(52,211,153,0.48)]",
+                tagBg: "bg-emerald-500/88 text-slate-950",
+                tagLabel: "网页内容区",
+                dimText: "text-emerald-300",
+              }
+            : hoveredWindow.kind === "card"
+              ? {
+                  border: "border-cyan-400 shadow-[0_0_24px_rgba(34,211,238,0.45)]",
+                  tagBg: "bg-cyan-400/90 text-slate-950",
+                  tagLabel: "视觉卡片",
+                  dimText: "text-cyan-300",
+                }
+              : hoveredWindow.kind === "panel"
+                ? {
+                    border: "border-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]",
+                    tagBg: "bg-sky-400/90 text-slate-950",
+                    tagLabel: "界面分栏",
+                    dimText: "text-sky-300",
+                  }
+                : hoveredWindow.kind === "monitor"
+                  ? {
+                      border: "border-indigo-400 shadow-[0_0_24px_rgba(129,140,248,0.42)]",
+                      tagBg: "bg-indigo-400/90 text-slate-950",
+                      tagLabel: "全屏区域",
+                      dimText: "text-indigo-300",
+                    }
+                  : {
+                      border: "border-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]",
+                      tagBg: "bg-sky-500/85 text-white",
+                      tagLabel: hoveredWindow.kind === "taskbar" ? "任务栏" : "应用窗口",
+                      dimText: "text-sky-300",
+                    };
+        const showTitle =
+          hoveredWindow.title &&
+          hoveredWindow.title !== kindMeta.tagLabel &&
+          hoveredWindow.title !== "视觉卡片";
+
+        return (
+          <>
+            <div
+              className="pointer-events-none fixed inset-x-0 top-0 bg-slate-950/40"
+              style={{ height: snappedLogical.y }}
+            />
+            <div
+              className="pointer-events-none fixed inset-x-0 bottom-0 bg-slate-950/40"
+              style={{ top: snappedLogical.y + snappedLogical.height }}
+            />
+            <div
+              className="pointer-events-none fixed left-0 bg-slate-950/40"
+              style={{
+                top: snappedLogical.y,
+                height: snappedLogical.height,
+                width: snappedLogical.x,
+              }}
+            />
+            <div
+              className="pointer-events-none fixed right-0 bg-slate-950/40"
+              style={{
+                top: snappedLogical.y,
+                height: snappedLogical.height,
+                left: snappedLogical.x + snappedLogical.width,
+              }}
+            />
+            <div
+              className={`pointer-events-none fixed z-20 border-2 transition-all duration-75 ${kindMeta.border}`}
+              style={{
+                left: snappedLogical.x,
+                top: snappedLogical.y,
+                width: snappedLogical.width,
+                height: snappedLogical.height,
+              }}
+            >
+              <div className="absolute left-2 top-2 flex max-w-[92%] items-center gap-2 whitespace-nowrap rounded-lg border border-white/25 bg-slate-950/86 px-2.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
+                <span
+                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${kindMeta.tagBg}`}
+                >
+                  {kindMeta.tagLabel}
+                </span>
+                {showTitle && <span className="truncate font-medium">{hoveredWindow.title}</span>}
+                <span className={`shrink-0 font-mono ${kindMeta.dimText}`}>
+                  {hoveredWindow.width}×{hoveredWindow.height}
+                </span>
+                {hoveredStack.length > 1 && (
+                  <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                    层级 {activeSnapIdx + 1}/{hoveredStack.length} · 滚轮/Tab 切换
+                  </span>
+                )}
+                <span className="shrink-0 text-slate-400">单击锁定 · 拖拽框选</span>
+              </div>
+            </div>
+          </>
+        );
+      })()}
+
+      {/* 7px Magnetic Edge Snap Alignment Guide Lines (active while moving/resizing selection) */}
+      {isDragging && activeSnapGuides.x !== null && (
+        <div
+          className="pointer-events-none fixed inset-y-0 z-35 w-px border-l border-dashed border-cyan-300 shadow-[0_0_8px_rgba(34,211,238,0.8)]"
+          style={{ left: activeSnapGuides.x }}
+        />
+      )}
+      {isDragging && activeSnapGuides.y !== null && (
+        <div
+          className="pointer-events-none fixed inset-x-0 z-35 h-px border-t border-dashed border-cyan-300 shadow-[0_0_8px_rgba(34,211,238,0.8)]"
+          style={{ top: activeSnapGuides.y }}
+        />
+      )}
+
+      {/* Active Selection Frame + Smart Auto-Luminance Outside Frosted Mask */}
+      {mode !== "color_picker" && selection && (
+        <>
+          {(() => {
+            const maskStyle: React.CSSProperties =
+              outsideMaskActive
+                ? {
+                    backgroundColor: backdropIsLight
+                      ? `rgba(255, 255, 255, ${backdropOpacity})`
+                      : `rgba(8, 12, 22, ${backdropOpacity})`,
+                    backdropFilter: "blur(10px)",
+                    WebkitBackdropFilter: "blur(10px)",
+                  }
+                : {
+                    backgroundColor:
+
+                        "rgba(2, 6, 23, 0.46)",
+                  };
+            return (
+              <>
+                <div
+                  className="pointer-events-none fixed inset-x-0 top-0"
+                  style={{ height: selection.y, ...maskStyle }}
+                />
+                <div
+                  className="pointer-events-none fixed inset-x-0 bottom-0"
+                  style={{ top: selection.y + selection.height, ...maskStyle }}
+                />
+                <div
+                  className="pointer-events-none fixed left-0"
+                  style={{
+                    top: selection.y,
+                    height: selection.height,
+                    width: selection.x,
+                    ...maskStyle,
+                  }}
+                />
+                <div
+                  className="pointer-events-none fixed right-0"
+                  style={{
+                    top: selection.y,
+                    height: selection.height,
+                    left: selection.x + selection.width,
+                    ...maskStyle,
+                  }}
+                />
+              </>
+            );
+          })()}
+
+          {/* WYSIWYG Expanded Export Boundary Preview Frame when outside annotations/border active */}
+          {exportInfo?.expanded && (
+            <div
+              className={`pointer-events-none fixed z-18 rounded-lg border border-dashed ${
+                backdropIsLight ? "border-slate-900/45" : "border-sky-300/60"
+              }`}
+              style={{
+                left: exportInfo.rect.x,
+                top: exportInfo.rect.y,
+                width: exportInfo.rect.width,
+                height: exportInfo.rect.height,
+              }}
+            >
+              <div className="absolute -top-6 left-0 whitespace-nowrap rounded-md bg-slate-950/85 px-2 py-0.5 font-mono text-[10px] text-sky-300 shadow backdrop-blur-md">
+                扩展导出 {selectionToPhysical(exportInfo.rect).width} ×{" "}
+                {selectionToPhysical(exportInfo.rect).height} px（
+                {backdropMode === "auto"
+                  ? backdropIsLight
+                    ? "自动浅白柔焦"
+                    : "自动深暗柔焦"
+                  : backdropMode === "light"
+                    ? "纯白批注边"
+                    : "纯黑批注边"}
+                ）
+              </div>
+            </div>
+          )}
+
+          {/* ZERO geometry CSS transition so selection tracks mouse 1:1 with zero 200ms lag! */}
+          <div
+            className={`fixed z-20 ${
+
+                outsideMaskActive
+                  ? backdropIsLight
+                    ? "border border-slate-900/20 shadow-[0_12px_36px_rgba(15,23,42,0.28)]"
+                    : "border border-white/25 shadow-[0_12px_38px_rgba(0,0,0,0.62)]"
+                  : nestDepth === 2
+                    ? "border-2 border-violet-400 shadow-[0_0_0_1px_rgba(15,23,42,0.55),0_0_16px_rgba(167,139,250,0.45)]"
+                    : nestDepth >= 3
+                      ? "border-2 border-amber-400 shadow-[0_0_0_1px_rgba(15,23,42,0.55),0_0_16px_rgba(251,191,36,0.45)]"
+                      : "border-[1.5px] border-sky-400 shadow-[0_0_0_1px_rgba(15,23,42,0.55)]"
+            }`}
+            style={{
+              left: selection.x,
+              top: selection.y,
+              width: selection.width,
+              height: selection.height,
+              cursor:
+                annotationTool !== "none" ? "default" : "move",
+            }}
+            onMouseDown={(e) => {
+              if (annotationTool === "none")
+                startHandleDrag("move", e);
+              else e.stopPropagation();
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              if (annotationTool === "none")
+                void handleCopySelection();
+            }}
+          >
+            {/* Single-line HUD badge */}
+            {physSel && (
+              <div
+                className="pointer-events-none absolute left-0 z-30 flex w-max items-center gap-2 whitespace-nowrap rounded-lg border border-white/15 bg-slate-950/88 px-2.5 py-1 font-mono text-[11px] text-slate-100 shadow-lg backdrop-blur-md"
+                style={badgeAbove ? { bottom: "calc(100% + 6px)" } : { top: "calc(100% + 6px)" }}
+              >
+                <span>
+                  {physSel.width} × {physSel.height}
+                </span>
+
+              </div>
+            )}
+
+            {/* 8 Resize handles */}
+            {annotationTool === "none" &&
+              handles.map((h) => (
+                <div
+                  key={h.dir}
+                  className="absolute h-2.5 w-2.5 rounded-full border border-sky-300 bg-white shadow"
+                  style={{ ...h.style, cursor: h.cursor }}
+                  onMouseDown={(e) => startHandleDrag(h.dir, e)}
+                />
+              ))}
+          </div>
+
+          {/* Mount Full-Viewport Annotation Layer when annotating, shapes exist, or watermark is enabled */}
+          {(annotationTool !== "none" || shapes.length > 0 || watermarkConfig.enabled) && (
+              <AnnotationLayer
+                viewportWidth={viewportW}
+                viewportHeight={viewportH}
+                selection={selection}
+                onOutsideChange={setDraftOutside} activeTool={annotationTool}
+                color={annotationColor} textBgEnabled={textBg} textBgRadiusRatio={radius} spotlight={spotlight}
+                strokeWidth={annotationTool==="text"?textSize:annotationStroke}
+                nextStepNumber={nextStepNumber}
+                activeEmoji={activeEmoji}
+                cardAt={(x,y)=>{
+                  if(!session) return null;
+                  const card = regionsAt(x*session.width/viewportW,y*session.height/viewportH)
+                    .find(w=>w.kind==="card");
+                  return card ? physRectToLogical(card) : null;
+                }}
+                snapPoint={(x,y)=>({
+                  x:snapEdgeToGuides(x,magneticGuides.xs).snapped,
+                  y:snapEdgeToGuides(y,magneticGuides.ys).snapped
+                })}
+                loupeZoom={loupeZoom}
+                loupeShape={loupeShape}
+                eraserRadius={eraserRadius}
+                watermark={watermarkConfig}
+                shapes={shapes}
+                onAddShape={(s) => {
+                  setShapes((prev) => [...prev, s]);
+                  setRedoStack([]);
+                }}
+                onUpdateShape={(id, updater) => {
+                  setShapes((prev) => prev.map((s) => (s.id === id ? updater(s) : s)));
+                }}
+                onDeleteShape={(id) => {
+                  setShapes((prev) => {
+                    const target = prev.find((s) => s.id === id);
+                    if (target) setRedoStack((r) => [...r, target]);
+                    return prev.filter((s) => s.id !== id);
+                  });
+                }}
+                onCommitEraser={(s) => void handleCommitEraser(s)}
+                rgba={rgbaRef.current}
+                frameWidth={session?.width ?? 0}
+                frameHeight={session?.height ?? 0}
+              />
+            )}
+        </>
+      )}
+
+      {/* Nested Layer Visual Frame & Top Depth Indicator (L2 Violet / L3 Amber) */}
+      {session && nestDepth > 1 && !preparingNested && (
+        <>
+          <div
+            className={`pointer-events-none fixed inset-0 z-35 ${
+              nestDepth === 2
+                ? "ring-[3px] ring-inset ring-violet-400/80 shadow-[inset_0_0_28px_rgba(139,92,246,0.35)]"
+                : "ring-[3px] ring-inset ring-amber-400/85 shadow-[inset_0_0_28px_rgba(245,158,11,0.35)]"
+            }`}
+          />
+          <div
+            className="fixed z-50 -translate-x-1/2"
+            style={{
+              left: cursorMonitorRect.x + cursorMonitorRect.width / 2,
+              top: cursorMonitorRect.y + 14,
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div
+              className={`flex items-center gap-2.5 whitespace-nowrap rounded-full border px-3.5 py-1.5 text-xs font-medium shadow-2xl backdrop-blur-md ${
+                nestDepth === 2
+                  ? "border-violet-300/60 bg-violet-950/88 text-violet-100"
+                  : "border-amber-300/65 bg-amber-950/90 text-amber-100"
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span>
+                嵌套截图 · 第 {nestDepth} 层{nestDepth >= 3 ? "（已达上限）" : ""}
+              </span>
+              <span className="opacity-50">|</span>
+              <span className="text-[11px] opacity-85">复制/保存/钉选后自动返回上层</span>
+              <button
+                type="button"
+                onClick={() => void closeOverlay()}
+                className="ml-1 flex items-center gap-1 rounded-full bg-white/15 px-2 py-0.5 text-[11px] hover:bg-white/25"
+              >
+                <CornerUpLeft className="h-3 w-3" />
+                <span>返回上层</span>
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Nested Clipboard Staging Strip (resolves clipboard conflict when returning from L2/L3 to L1) */}
+      {session && stagedClips.length > 0 && !preparingNested && (
+        <div
+          className="fixed z-50 flex items-center gap-2 rounded-2xl border border-violet-300/35 bg-slate-950/85 p-2 text-xs text-slate-100 shadow-2xl backdrop-blur-md"
+          style={{
+            left: cursorMonitorRect.x + 16,
+            top: cursorMonitorRect.y + 16,
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="flex flex-col px-1">
+            <span className="text-[10px] font-semibold text-violet-300">嵌套剪贴板暂存</span>
+            <span className="text-[10px] text-slate-400">点缩略图随时重复制</span>
+          </div>
+          {stagedClips.map((clip) => (
+            <button
+              key={clip.id}
+              type="button"
+              onClick={async () => {
+                await invoke("copy_staged_png", { pngBase64: clip.dataUrl });
+                showToast({
+                  text: `已重新复制 第 ${clip.depth} 层 暂存图 (${clip.sizeText})`,
+                  hex: "#8B5CF6",
+                  textColor: "#F8FAFC",
+                });
+              }}
+              className="group relative overflow-hidden rounded-lg border border-white/20 bg-black/50 transition hover:border-violet-400"
+              title={`点击重新复制 第 ${clip.depth} 层 截图 (${clip.sizeText}) 到剪贴板`}
+            >
+              <img src={clip.dataUrl} alt="" className="h-10 w-16 object-cover" />
+              <span className="absolute bottom-0.5 left-0.5 rounded bg-violet-600/90 px-1 font-mono text-[9px] text-white">
+                L{clip.depth}
+              </span>
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setStagedClips([])}
+            className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+            title="清空暂存槽"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Top mode hint pill */}
+      {session && !selection && !toast && !preparingNested && nestDepth === 1 && (
+        <div
+          className="pointer-events-none fixed z-30 -translate-x-1/2"
+          style={{
+            left: cursorMonitorRect.x + cursorMonitorRect.width / 2,
+            top: cursorMonitorRect.y + 20,
+          }}
+        >
+          <div className="flex items-center gap-2.5 whitespace-nowrap rounded-full border border-white/25 bg-slate-950/76 px-4 py-1.5 text-xs text-slate-100 shadow-xl backdrop-blur-md">
+            <span className="inline-block h-2 w-2 rounded-full bg-sky-400" />
+            <span className="font-medium">
+              {mode === "translate"
+                ? "截图翻译：单击吸附窗口或拖拽框选（支持跨屏）"
+                : mode === "color_picker"
+                  ? "精准取色：单击/C 复制 · T 钉选色卡 · Tab/滚轮切 1×1/3×3/5×5"
+                  : "普通截图：单击吸附窗口或拖拽框选（支持跨屏）"}
+            </span>
+            <span className="text-slate-500">|</span>
+            <span className="text-slate-300">
+              滚轮/Tab 切区域层级 · 拖动自动磁吸 (按 Alt 自由微调){session.nestedHotkey && ` · ${session.nestedHotkey} 嵌套`} · C 取色 · Esc 取消
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Screenshot Capsule Toolbar (only shown in non-translate, non-OCR screenshot mode) */}
+      {selection &&
+        physSel &&
+        !isDragging &&
+        !toast &&
+        !sampling&&mode !== "color_picker" && (() => {
+          const barTop=capsuleBelow?capsuleTop:capsuleTop+totalBarH-MAIN_BAR_H
+          const subTop=barTop+(capsuleBelow?60:-52),propTop=subTop+(showSub?(capsuleBelow?52:-52):0)
+          const above=capsuleTop-selectionMonitorRect.y-16,below=selectionMonitorRect.y+selectionMonitorRect.height-capsuleTop-totalBarH-16
+          const desired=menu==="color"?280:110
+          const down=below>=desired&&(capsuleBelow||above<desired)||above<desired&&below>above
+          const menuHeight=Math.max(0,Math.min(desired,down?below:above))
+          const menuTop=down?capsuleTop+totalBarH+8:capsuleTop-menuHeight-8
+          const secondaryBarEl = hasSecondaryBar ? (
+            <LiquidGlassSurface
+              tier={effectiveGlassTier}
+              cropTexture bgRgba={rgbaRef.current}
+              bgWidth={session?.width}
+              bgHeight={session?.height}
+              rect={{
+                x: subLeft,
+                y: subTop,
+                width: subWidth,
+                height: SEC_BAR_H,
+              }}
+              viewportWidth={viewportW}
+              viewportHeight={viewportH}
+              className={`rounded-2xl ${nestTheme.surfaceRing}`}
+            >
+              <div
+                className={`flex h-[44px] max-w-full overflow-x-auto items-center gap-1.5 whitespace-nowrap px-3 text-xs text-slate-100 ${nestTheme.tintBg}`}
+              >
+{menu==="long"?<>
+ <button className="flex items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15" onClick={()=>{setMenu(null);void handleStartStitch("scroll1d")}}><ScrollText size={16}/>滚动截图</button>
+ <button className="flex items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15" onClick={()=>{setMenu(null);void handleStartStitch("pan2d")}}><Map size={16}/>全景截图</button>
+ </>:<>
+ {activeGroup>=0&&slots[activeGroup].length>1&&slots[activeGroup].map(key=>{
+   const [Icon,label]=toolDefs[key]
+   return <button key={key} aria-label={label} aria-pressed={key==="watermark"?watermarkConfig.enabled:currentTool===key} title={label} className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[10px] hover:bg-white/15 aria-pressed:bg-sky-500"
+   onClick={()=>pickTool(activeGroup,key,false)} onContextMenu={key==="watermark"?toggleMark:undefined}><Icon className="size-[17px]"/>{key==="watermark"&&watermarkConfig.enabled&&<i className="absolute right-0 top-0 h-2 w-2 animate-pulse rounded-full bg-emerald-400"/>}</button>
+ })}
+ {(shapes.length>0||redoStack.length>0)&&<>{activeGroup>=0&&slots[activeGroup].length>1&&<span className="h-4 w-px bg-white/20"/>}
+                 {/* Move / Adjust existing annotations (moved from main bar into secondary bar) */}
+                <button
+                  type="button"
+                  aria-label="拖移标注"
+                  onClick={() =>
+                    (setWatermarkOpen(false),setAnnotationTool((prev) => (prev === "select" ? lastTool.current : "select")))
+                  }
+                  onMouseEnter={(e) =>
+                    showBtnTip("拖移微调已有标注（右键标注可单删）", e)
+                  }
+                  onMouseLeave={hideBtnTip}
+                  className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                    annotationTool === "select"
+                      ? nestTheme.activeBtn
+                      : "text-slate-100 hover:bg-white/15"
+                  }`}
+                >
+                  <Move className="h-4 w-4" strokeWidth={2} />
+                </button>
+                 <div className={`h-4 w-px ${nestTheme.divider}`} />
+
+                {/* Undo / Redo (kept inside secondary bar as requested) */}
+                <button
+                  type="button"
+                  aria-label="撤销标注"
+                  onClick={handleUndo}
+                  disabled={shapes.length === 0}
+                  onMouseEnter={(e) => showBtnTip("撤销标注 (Ctrl+Z)", e)}
+                  onMouseLeave={hideBtnTip}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-100 transition hover:bg-white/15 disabled:opacity-35"
+                >
+                  <Undo2 className="h-4 w-4" strokeWidth={2} />
+                </button>
+                <button
+                  type="button"
+                  aria-label="重做标注"
+                  onClick={handleRedo}
+                  disabled={redoStack.length === 0}
+                  onMouseEnter={(e) => showBtnTip("重做标注 (Ctrl+Y)", e)}
+                  onMouseLeave={hideBtnTip}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-100 transition hover:bg-white/15 disabled:opacity-35"
+                >
+                  <Redo2 className="h-4 w-4" strokeWidth={2} />
+                </button>
+ </>}
+ </>}
+              </div>
+            </LiquidGlassSurface>
+          ) : null;
+const propertyBar=hasProperties?(
+            <LiquidGlassSurface
+              tier={effectiveGlassTier}
+              cropTexture bgRgba={rgbaRef.current}
+              bgWidth={session?.width}
+              bgHeight={session?.height}
+              rect={{
+                x: propLeft,
+                y: propTop,
+                width: propWidth,
+                height: SEC_BAR_H,
+              }}
+              viewportWidth={viewportW}
+              viewportHeight={viewportH}
+              className={`rounded-2xl ${nestTheme.surfaceRing}`}
+            >
+              <div
+                className={`flex h-[44px] max-w-full overflow-x-auto items-center gap-1.5 whitespace-nowrap px-3 text-xs text-slate-100 ${nestTheme.tintBg}`}
+>
+{watermarkOpen?<WatermarkStrip config={watermarkConfig} update={updateWatermark} close={()=>setWatermarkOpen(false)}/>:<>
+                 {annotationTool === "emoji" ? (
+                  <div className="flex items-center gap-0.5">
+                    {EMOJI_STICKERS.map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        aria-label={`贴纸 ${em}`}
+                        onClick={() => setActiveEmoji(em)}
+                        className={`flex h-7 w-7 items-center justify-center rounded-lg text-[15px] transition ${
+                          activeEmoji === em
+                            ? nestTheme.activeBtn
+                            : "hover:scale-110 hover:bg-white/15"
+                        }`}
+                        title={`点击画布放置 ${em}（拖移模式下滚轮可缩放）`}
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                ) : annotationTool==="mosaic"||annotationTool==="eraser"?null: (
+                  <div className="flex items-center gap-1.5">
+{canSpot&&<><button type="button" title="聚光" aria-label="聚光" aria-pressed={spotlight} onClick={()=>setSpot(true)} className="rounded-md p-0.5 hover:bg-white/10 aria-pressed:ring-2 ring-sky-400">
+<svg width="19" height="19" viewBox="0 0 20 20"><rect x="1" y="2" width="18" height="16" rx="4" fill="#0f172a" stroke="#94a3b8"/><circle cx="10" cy="10" r="5" fill="#e0f2fe"/></svg>
+</button><span className="h-4 w-px bg-white/20"/></>}
+                    {ANNOTATION_COLORS.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        aria-label={`标注颜色 ${c}`}
+                        onClick={() => chooseColor(c)}
+                        className={`h-4 w-4 rounded-full border transition ${
+                          annotationColor === c&&!spotlight
+                            ? `scale-125 border-white ring-2 ${nestTheme.swatchRing}`
+                            : "border-white/40 hover:scale-110"
+                        }`}
+                        style={{ backgroundColor: c }}
+                      />
+                    ))}
+<button title="自定义颜色" style={{background:"conic-gradient(red,yellow,lime,cyan,blue,magenta,red)"}} className={"w-[18px] h-[18px] rounded-full p-[3px] "+(spotlight||ANNOTATION_COLORS.some(v=>v===annotationColor)?"":"ring-2 ring-sky-400")} onClick={()=>setMenu(menu==="color"?null:"color")}><i className="block rounded-full h-full" style={{background:annotationColor}}/></button>
+                  </div>
+                )}
+                 {annotationTool === "loupe" && (
+                  <>
+                    <div className={`h-4 w-px ${nestTheme.divider}`} />
+                    <div className="flex items-center gap-1 rounded-full bg-slate-950/55 p-0.5 text-[10px]">
+                      {([2, 3, 4] as const).map((z) => (
+                        <button
+                          key={z}
+                          type="button"
+                          aria-label={`放大 ${z} 倍`}
+                          onClick={() => setLoupeZoom(z)}
+                          className={`rounded-full px-2 py-0.5 font-mono transition ${
+                            Math.round(loupeZoom) === z
+                              ? nestTheme.activePill
+                              : "text-slate-300 hover:text-white"
+                          }`}
+                        >
+                          {z}×
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1 rounded-full bg-slate-950/55 p-0.5 text-[10px]">
+                      {(
+                        [
+                          ["rect", "方框"],
+                          ["circle", "圆形"],
+                        ] as const
+                      ).map(([sh, lbl]) => (
+                        <button
+                          key={sh}
+                          type="button"
+                          aria-label={lbl}
+                          onClick={() => setLoupeShape(sh)}
+                          className={`rounded-full px-2 py-0.5 transition ${
+                            loupeShape === sh
+                              ? nestTheme.activePill
+                              : "text-slate-300 hover:text-white"
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+
+                {annotationTool === "step" && (
+                  <>
+                    <div className={`h-4 w-px ${nestTheme.divider}`} />
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-md bg-white/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-sky-200">
+                        #{nextStepNumber}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="重置标注序号"
+                        onClick={() => {
+                          setStepBaseOffset(0);
+                          setShapes((prev) => prev.filter((s) => s.tool !== "step"));
+                        }}
+                        onMouseEnter={(e) => showBtnTip("清空序号并重置从 1 开始", e)}
+                        onMouseLeave={hideBtnTip}
+                        className="rounded-md bg-white/8 px-1.5 py-0.5 text-[10px] text-slate-200 transition hover:bg-white/18"
+                      >
+                        重置1
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {annotationTool === "eraser" && (
+                  <>
+
+                    <div className="flex items-center gap-1 rounded-full bg-slate-950/55 p-0.5 text-[10px]">
+                      {(
+                        [
+                          [10, "细笔"],
+                          [16, "中笔"],
+                          [26, "粗笔"],
+                        ] as const
+                      ).map(([rad, lbl]) => (
+                        <button
+                          key={rad}
+                          type="button"
+                          onClick={() => setEraserRadius(rad)}
+                          className={`rounded-full px-2 py-0.5 transition ${
+                            eraserRadius === rad
+                              ? nestTheme.activePill
+                              : "text-slate-300 hover:text-white"
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+
+                {annotationTool === "mosaic" && (
+                  <>
+<div className="flex h-7 items-center rounded-[10px] bg-white/10 ring-1 ring-inset ring-white/15">
+                    <button
+                      type="button"
+                      disabled={redacting}
+                      onClick={() => {setMenu(null);void handleAutoRedact()}}
+                      onMouseEnter={(e) =>
+                        showBtnTip("完全离线本地 OCR 识别并自动打码敏感信息（手机/邮箱/证件/IP/密钥）", e)
+                      }
+                      onMouseLeave={hideBtnTip}
+                      className="flex h-full items-center gap-1.5 rounded-l-[10px] px-2.5 text-xs hover:bg-white/10 disabled:text-sky-300"
+                    >
+                      {redacting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        redacted?<Check className="size-[15px] text-sky-300"/>:<ShieldCheck className="size-[15px] text-slate-100" />
+                      )}
+                      <span>{redacting ? "脱敏中…" : "自动脱敏"}</span>
+                    </button>
+ <button aria-label="脱敏类别" aria-expanded={menu==="categories"} className="h-7 rounded-r-[10px] px-1.5 hover:bg-white/10" onClick={()=>setMenu(menu==="categories"?null:"categories")}><ChevronDown size={14}/></button></div>
+                   </>
+                )}
+ {!spotlight&&["rect","ellipse","spotlight","arrow","pen","mosaic"].includes(annotationTool)&&<>                <div className={`h-4 w-px ${nestTheme.divider}`} />
+
+                {/* Stroke Width */}
+                <div className="flex items-center gap-1">
+                  {[2, 4, 6].map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      aria-label={`线宽 ${w} 像素`}
+                      onClick={() => setAnnotationStroke(w)}
+                      className={`flex h-6 w-6 items-center justify-center rounded-full transition ${
+                        annotationStroke === w ? nestTheme.activePill : "hover:bg-white/15"
+                      }`}
+                    >
+                      <span
+                        className="rounded-full bg-current"
+                        style={{ width: w + 2.5, height: w + 2.5 }}
+                      />
+                    </button>
+                  ))}
+                </div></>}
+ {annotationTool==="text"&&<><span className="h-4 w-px bg-white/20"/>{[2,4,6].map((v,i)=><button key={v} aria-label={"字号"+v} className="rounded-lg px-2 py-1 hover:bg-white/15 aria-pressed:bg-sky-500" aria-pressed={textSize===v} onClick={()=>setTextSize(v)}>{["小","中","大"][i]}</button>)}</>}
+{annotationTool==="text"&&<><span className="h-4 w-px bg-white/20"/><button aria-pressed={textBg} className="p-1 rounded-lg aria-pressed:bg-sky-500" onClick={()=>setTextBg(!textBg)}>背景</button>
+{textBg&&<>{[0,1].map(v=><React.Fragment key={v}>
+{v===1&&<input data-text-radius aria-label="圆角比例" className="w-[90px] cursor-pointer accent-sky-400" type="range" min="0" max="1" step=".05" value={radius} onChange={e=>setRadius(+e.target.value)} onPointerUp={()=>document.querySelector<HTMLInputElement>("[data-annotation-input]")?.focus()} />}
+<button title={v?"胶囊":"直角"} className="p-1 rounded hover:bg-white/10" onClick={()=>setRadius(v)}>
+<svg width="24" height="18" viewBox="0 0 24 18" stroke="currentColor" strokeWidth="1.5" fill="none"><rect x="1" y="1" width="22" height="16" rx={8*v}/><path d="M9 13l3-8 3 8m-5-2h4"/></svg>
+</button></React.Fragment>)}<span className="w-8 tabular-nums">{Math.round(radius*100)}%</span></>}</>}
+ {outsideMaskActive&&<>                <div className={`h-4 w-px ${nestTheme.divider}`} />
+
+                {/* Outside-Selection Smart Frosted Backdrop Switcher + Opacity Slider */}
+                <div className="flex items-center gap-1 rounded-full bg-slate-950/55 p-0.5 text-[10px]">
+                  {(
+                    [
+                      ["auto", "柔焦"],
+                      ["light", "白边"],
+                      ["dark", "黑边"],
+                    ] as const
+                  ).map(([m, lbl]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      aria-label={lbl}
+                      onClick={() => setBackdropMode(m)}
+                      onMouseEnter={(e) => showBtnTip("框外批注背景蒙版模式", e)}
+                      onMouseLeave={hideBtnTip}
+                      className={`rounded-full px-2 py-0.5 transition ${
+                        backdropMode === m
+                          ? nestTheme.activePill
+                          : "text-slate-300 hover:text-white"
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+
+                <input
+                  type="range"
+                  min={0.3}
+                  max={0.96}
+                  step={0.04}
+                  aria-label="框外蒙版浓度"
+                  value={backdropOpacity}
+                  onChange={(e) => setBackdropOpacity(Number(e.target.value))}
+                  onMouseEnter={(e) =>
+                    showBtnTip(`框外蒙版浓度 ${Math.round(backdropOpacity * 100)}%`, e)
+                  }
+                  onMouseLeave={hideBtnTip}
+                  className={`h-1 w-14 ${nestTheme.sliderAccent}`}
+                /></>}
+ </>}
+              </div>
+            </LiquidGlassSurface>
+          ) : null;
+
+          const mainBarEl = (
+            <LiquidGlassSurface
+              tier={effectiveGlassTier}
+              cropTexture bgRgba={rgbaRef.current}
+              bgWidth={session?.width}
+              bgHeight={session?.height}
+              rect={{
+                x: capsuleLeft,
+                y: barTop,
+                width: capsuleEstW,
+                height: MAIN_BAR_H,
+              }}
+              viewportWidth={viewportW}
+              viewportHeight={viewportH}
+              className={`rounded-2xl ${nestTheme.surfaceRing}`}
+            >
+              <div
+                className={`flex h-[52px] max-w-full overflow-x-auto items-center gap-1 whitespace-nowrap px-2.5 text-slate-100 ${nestTheme.tintBg}`}
+              >
+                {/* Compact L2 / L3 Nest Depth Indicator Badge */}
+                {nestDepth > 1 && (
+                  <>
+                    <span
+                      onMouseEnter={(e) =>
+                        showBtnTip(`当前处于第 ${nestDepth} 层嵌套截图 (共 3 层上限)`, e)
+                      }
+                      onMouseLeave={hideBtnTip}
+                      className={`mr-0.5 inline-flex h-6 items-center rounded-lg border px-2 font-mono text-[11px] font-bold tracking-wide shadow-sm ${nestTheme.badgeBg}`}
+                    >
+                      {nestTheme.badgeLabel}
+                    </span>
+                    <div className={`mx-1 h-6 w-px ${nestTheme.divider}`} />
+                  </>
+                )}
+
+{slots.map((group,index)=>{
+ const item=activeGroup===index?currentTool:remembered[index]
+ const [Icon,label]=toolDefs[item]
+ return <button type="button" key={index} data-anchor={activeGroup===index||undefined} aria-pressed={activeGroup===index} aria-label={label}
+ className={`relative flex h-9 ${group.length>1?"w-11":"w-9"} shrink-0 items-center justify-center rounded-xl hover:bg-white/15 aria-pressed:bg-sky-500`}
+ onClick={()=>pickTool(index,item,true)} onContextMenu={index===4?toggleMark:undefined}
+ onMouseEnter={e=>showBtnTip(label,e)} onMouseLeave={hideBtnTip}>
+ <Icon className="h-[19px] w-[19px]"/>{group.length>1&&<ChevronDown aria-hidden size={13} strokeWidth={2.4} className="ml-0.5"/>}
+ {index===4&&watermarkConfig.enabled&&<i className="absolute right-0.5 top-0.5 h-2 w-2 animate-pulse rounded-full bg-emerald-400"/>}</button>
+})}
+
+                <div className={`mx-1.5 h-6 w-px ${nestTheme.divider}`} />
+
+                {/* Group 2: AI & Extended Capture — Exact Order: Translate, OCR, Scroll, Panorama, Nested */}
+                <button
+                  type="button"
+                  aria-label="翻译选区"
+                  onClick={() => void runTranslation(selection)}
+                  onMouseEnter={(e) => showBtnTip("翻译", e)}
+                  onMouseLeave={hideBtnTip}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-100 transition hover:bg-sky-500/28 hover:text-sky-200"
+                >
+                  <Languages className="h-[19px] w-[19px]" strokeWidth={1.9} />
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="识别文字"
+                  onClick={() => void runOcrOnly(selection)}
+                  onMouseEnter={(e) => showBtnTip("提取文字", e)}
+                  onMouseLeave={hideBtnTip}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-100 transition hover:bg-sky-500/28 hover:text-sky-200"
+                >
+                  <ScanText className="h-[19px] w-[19px]" strokeWidth={1.9} />
+                </button>
+
+<button aria-label="长图" aria-expanded={menu==="long"} disabled={nestDepth>1} data-anchor={menu==="long"||undefined}
+ className="relative flex h-9 w-11 shrink-0 items-center justify-center rounded-xl hover:bg-white/15 aria-expanded:bg-sky-500 disabled:opacity-35"
+ onClick={()=>{setWatermarkOpen(false);setAnnotationTool("none");setMenu(menu==="long"?null:"long")}} onMouseEnter={e=>showBtnTip(nestDepth>1?"请返回首层使用":"滚动 / 全景",e)} onMouseLeave={hideBtnTip}><ScrollText size={19}/><ChevronDown aria-hidden size={13} strokeWidth={2.4} className="ml-0.5"/></button>
+
+<button type="button" aria-label={recording?"停止录制":"录制 GIF"} disabled={nestDepth>1&&!recording}
+ onClick={()=>recording?void invoke("stop_gif_recording").then(()=>closeOverlay()).catch(e=>showToast({text:String(e),hex:"#ef4444",textColor:"#fff"})):void handleStartGif()}
+ onMouseEnter={e=>showBtnTip(recording?"正在录制 GIF（点击停止）":nestDepth>1?"请返回首层录制":"录制 GIF",e)}
+ onMouseLeave={hideBtnTip} className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl hover:bg-white/15 disabled:opacity-35">
+ <Film size={19}/>{recording&&<i className="absolute right-0.5 top-0.5 h-2 w-2 animate-pulse rounded-full bg-rose-400"/>}</button>
+
+                <button
+                  type="button"
+                  aria-label="嵌套截图"
+                  disabled={nestDepth >= 3}
+                  onClick={handleTriggerNested}
+                  onMouseEnter={(e) =>
+                    showBtnTip(
+                      nestDepth >= 3
+                        ? "已达嵌套上限"
+                        : `嵌套截图 (${session?.nestedHotkey ? session.nestedHotkey + " · " : ""}进入第 ${nestDepth + 1} 层)`,
+                      e
+                    )
+                  }
+                  onMouseLeave={hideBtnTip}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-100 transition hover:bg-violet-500/28 hover:text-violet-200 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <Layers className="h-[19px] w-[19px]" strokeWidth={1.9} />
+                </button>
+
+                <div className={`mx-1.5 h-6 w-px ${nestTheme.divider}`} />
+
+                {/* Group 3: Actions & Output — Collect to Tray, Save, Pin, Close (Red X), Copy/Done (Green Check) */}
+                <button
+                  type="button"
+                  aria-label="连截收集入箱"
+                  onClick={() => void handleCollectClip()}
+                  onMouseEnter={(e) =>
+                    showBtnTip(
+                      collectedCount > 0
+                        ? `连截收集入箱 (B · 已收 ${collectedCount} 张 · 完成后自动弹出拼图)`
+                        : "连截收集 (B · 多区域拼图)",
+                      e
+                    )
+                  }
+                  onMouseLeave={hideBtnTip}
+                  className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-100 transition hover:bg-violet-500/28 hover:text-violet-200"
+                >
+                  <PackagePlus className="h-[19px] w-[19px]" strokeWidth={1.9} />
+                  {collectedCount > 0 && (
+                    <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-violet-500 px-1 font-mono text-[9px] font-bold text-white shadow">
+                      {collectedCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="保存截图"
+                  onClick={() => void handleQuickSave()}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void handleSaveAs();
+                  }}
+                  onMouseEnter={(e) =>
+                    showBtnTip("保存截图 (Ctrl+S · 右键另存为)", e)
+                  }
+                  onMouseLeave={hideBtnTip}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-100 transition hover:bg-white/15 hover:text-white"
+                >
+                  <Download className="h-[19px] w-[19px]" strokeWidth={1.9} />
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="钉选贴图到桌面"
+                  onClick={() => void handlePinSelection()}
+                  onMouseEnter={(e) => showBtnTip("钉选贴图到桌面 (T)", e)}
+                  onMouseLeave={hideBtnTip}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-100 transition hover:bg-white/15 hover:text-white"
+                >
+                  <Pin className="h-[19px] w-[19px]" strokeWidth={1.9} />
+                </button>
+
+                <button
+                  type="button"
+                  aria-label={nestDepth > 1 ? "取消并返回上层" : "取消截图"}
+                  onClick={() => void closeOverlay()}
+                  onMouseEnter={(e) =>
+                    showBtnTip(
+                      nestDepth > 1 ? `取消并返回上层 (Esc)` : "取消截图 (Esc)",
+                      e
+                    )
+                  }
+                  onMouseLeave={hideBtnTip}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-rose-400 transition hover:bg-rose-500/22 hover:text-rose-300"
+                >
+                  <X className="h-[21px] w-[21px]" strokeWidth={2.2} />
+                </button>
+
+                <button
+                  type="button"
+                  aria-label={nestDepth > 1 ? "复制到暂存槽并返回上层" : "复制截图到剪贴板"}
+                  onClick={() => void handleCopySelection()}
+                  onMouseEnter={(e) =>
+                    showBtnTip(
+                      nestDepth > 1
+                        ? `复制并存至 第 ${nestDepth} 层 暂存槽 · 返回上层 (Ctrl+C)`
+                        : "复制截图到剪贴板 (Ctrl+C / 双击选区)",
+                      e
+                    )
+                  }
+                  onMouseLeave={hideBtnTip}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-emerald-400 transition hover:bg-emerald-500/22 hover:text-emerald-300"
+                >
+                  <Check className="h-[22px] w-[22px]" strokeWidth={2.4} />
+                </button>
+              </div>
+            </LiquidGlassSurface>
+          );
+
+
+
+          const dir=capsuleBelow?'top':'bottom'
+
+          return <div ref={barRoot} data-ys-tools className="fixed z-40 cursor-default" style={{left:capsuleLeft,top:barTop}} onMouseDown={e=>e.stopPropagation()} onMouseLeave={hideBtnTip}>
+             <div ref={mainRef} className="w-max" style={{maxWidth:maxBar}} onScrollCapture={()=>measureBars()}>{mainBarEl}</div>
+             {hasProperties&&<div ref={propRef} onMouseDown={e=>{if(!(e.target as Element).closest("input,select"))e.preventDefault()}} className="fixed w-max" style={{left:propLeft,top:propTop,maxWidth:maxBar}}>{propertyBar}</div>}
+             {showSub&&<div ref={subRef} className="fixed w-max" style={{left:subLeft,top:subTop,maxWidth:maxBar}}>
+              <i className="absolute z-10 h-2 w-2 rotate-45 bg-slate-800 border-white/30" style={{left:clamp(anchorX-subLeft-4,12,subWidth-20),[dir]:-3,...(capsuleBelow?{borderTopWidth:1,borderLeftWidth:1}:{borderRightWidth:1,borderBottomWidth:1})}}/>
+              {secondaryBarEl}
+             </div>}
+             {(menu==="color"||menu==='categories')&&<div className="fixed z-20 overflow-auto rounded-2xl" style={{left:clamp(subLeft,selectionMonitorRect.x+10,selectionMonitorRect.x+selectionMonitorRect.width-390),top:menuTop,maxHeight:Math.min(menuHeight,selectionMonitorRect.height-16),maxWidth:maxBar}}>
+              {menu==="color"&&<ColorPickerPopover color={annotationColor} choose={chooseColor} sample={()=>{setMenu(null);sample(true)}}/>}
+              {menu==='categories'&&<div className="ys-hud-shell grid grid-cols-3 gap-2 p-3 text-xs text-white">
+                                    {(
+                        [
+                          ["phone", "手机"],
+                          ["email", "邮箱"],
+                          ["idcard", "证件"],
+                          ["ip", "IP"],
+                          ["secret", "密钥"],
+                          ["amount", "金额"],
+                        ] as const
+                      ).map(([cat, lbl]) => {
+                        const on = redactCats.includes(cat);
+                        return (
+                          <button
+                            key={cat}
+                            type="button" aria-pressed={on}
+                            onClick={() =>
+                              setRedactCats((prev) =>
+                                prev.includes(cat)
+                                  ? prev.filter((c) => c !== cat)
+                                  : [...prev, cat]
+                              )
+                            }
+                            className={`rounded-md px-1.5 py-0.5 transition ${
+                              on
+                                ? "bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40"
+                                : "bg-white/[0.04] text-slate-400 hover:bg-white/[0.1] hover:text-slate-200"
+                            }`}
+                          >
+                            {on?"✓ ":""}{lbl}
+                          </button>
+                        );
+                      })}
+              </div>}
+             </div>}
+          </div>
+
+        })()}
+
+      {/* Instant Unclipped Floating Tooltip for Pure-Icon Toolbar */}
+      {toolbarTip && !isDragging && !toast && (
+        <div
+          className="pointer-events-none fixed z-50 whitespace-nowrap rounded-lg border border-white/18 bg-slate-950/92 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-xl backdrop-blur-md"
+          style={{
+            left: toolbarTip.x,
+            top: toolbarTip.y,
+            transform: toolbarTip.above ? "translate(-50%, -100%)" : "translate(-50%, 0)",
+          }}
+        >
+          {toolbarTip.text}
+        </div>
+      )}
+
+      {/* Pixel Magnifier with 1x1 / 3x3 / 5x5 average sampling & single-blit GPU zoom */}
+      {showMagnifier && session && (
+        <PixelMagnifier
+          bgCanvas={bgCanvasRef.current}
+          rgba={rgbaRef.current}
+          frameWidth={session.width}
+          frameHeight={session.height}
+          cursorCssX={cursorCss.x}
+          cursorCssY={cursorCss.y}
+          cursorPxX={cursorPxX}
+          cursorPxY={cursorPxY}
+          viewportWidth={viewportW}
+          viewportHeight={viewportH}
+          colorFormat={colorFormat}
+          sampleSize={sampleSize}
+          selectionPhysSize={
+            physSel ? { width: physSel.width, height: physSel.height } : null
+          }
+          isColorPickerMode={sampling||mode === "color_picker"}
+        />
+      )}
+
+      {/* Floating Liquid Glass Toast */}
+      {toast && (
+        <div
+          className="pointer-events-none fixed z-60 -translate-x-1/2 -translate-y-1/2"
+          style={{
+            left: cursorMonitorRect.x + cursorMonitorRect.width / 2,
+            top: cursorMonitorRect.y + cursorMonitorRect.height / 2,
+          }}
+        >
+          <div
+            className="flex items-center gap-2.5 rounded-full border border-white/40 px-5 py-2.5 font-mono text-sm font-semibold shadow-2xl"
+            style={{
+              backgroundColor: toast.hex,
+              color: toast.textColor,
+              boxShadow: `0 14px 40px -6px ${toast.hex}88`,
+            }}
+          >
+            <Check className="h-4 w-4" />
+            <span>{toast.text}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+
+function WatermarkStrip({config,update,close}:{config:WatermarkConfig;update:(patch:Partial<WatermarkConfig>)=>void;close:()=>void}){
+  const sizes=Array.from(new Set([12,14,16,18,22,26,32,config.fontSize])).sort((a,b)=>a-b)
+  return <div data-watermark-strip className="flex h-11 items-center gap-2 [color-scheme:dark]">
+    <Stamp size={16}/>
+    <input aria-label="水印文案" className="h-7 w-44 rounded-lg bg-black/30 px-2 outline-sky-400" value={config.text} placeholder="水印文案" onChange={e=>update({text:e.target.value})}/>
+    <select aria-label="水印位置" className="h-7 rounded-lg bg-white/10 px-1" value={config.mode} onChange={e=>update({mode:e.target.value as WatermarkMode})}>
+      {Object.entries({tile:"平铺","corner-br":"右下","corner-bl":"左下","corner-tr":"右上","corner-tl":"左上"}).map(([key,name])=><option key={key} value={key}>{name}</option>)}
+    </select>
+    <span className="h-4 w-px bg-white/20"/>
+    <label className="flex items-center gap-1.5">透明度<input className="w-[74px] accent-sky-400" type="range" min=".06" max=".70" step=".01" value={config.opacity} onChange={e=>update({opacity:+e.target.value})}/><span className="w-7 tabular-nums">{Math.round(config.opacity*100)}%</span></label>
+    <select aria-label="水印字号" className="h-7 rounded-lg bg-white/10 px-1" value={config.fontSize} onChange={e=>update({fontSize:+e.target.value})}>
+      {sizes.map(size=><option key={size} value={size}>{size}px</option>)}
+    </select>
+    <button title="收起水印参数" onClick={close} className="p-1 rounded-lg hover:bg-white/10"><X size={15}/></button>
+  </div>
+}
