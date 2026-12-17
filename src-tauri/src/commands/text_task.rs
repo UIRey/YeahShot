@@ -330,6 +330,10 @@ impl Tasks {
             .clone()
     }
 
+    pub(super) fn remember_area(&self, x: i32, y: i32, width: u32, height: u32) {
+        *self.last.write() = Some(Area(x, y, width, height, layout()));
+    }
+
     pub(super) fn destroyed(&self) {
         self.destroyed_handle(None);
     }
@@ -496,7 +500,10 @@ pub(super) fn defer_capture(app: &AppHandle, mode: CaptureMode) -> bool {
     let Some((pid, has_work)) = suspended else {
         return false;
     };
-    if !has_work {
+    if !has_work
+        || export_frame(&state, pid).is_err()
+        || app.get_webview_window("text-float").is_none()
+    {
         discard_suspended_parent(app, &state, pid);
         return false;
     }
@@ -583,6 +590,9 @@ pub async fn start_text_task(
     parent_has_work: Option<bool>,
     rect: PhysicalRect,
     translate: bool,
+    initial_blocks: Option<Vec<ParagraphBlock>>,
+    initial_translations: Option<HashMap<usize, String>>,
+    initial_visual: Option<bool>,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     let f = export_frame(&state, session_id)?;
@@ -606,6 +616,9 @@ pub async fn start_text_task(
         return Err("选区越界，请重新框选".into());
     }
     drop(f);
+    let preloaded = initial_blocks
+        .filter(|b| !b.is_empty())
+        .map(|b| (b, initial_translations.unwrap_or_default(), initial_visual.unwrap_or(false)));
     handoff(
         &app,
         id,
@@ -615,6 +628,7 @@ pub async fn start_text_task(
         translate,
         area,
         pixels,
+        preloaded,
     )
     .await
 }
@@ -628,11 +642,19 @@ async fn handoff(
     translate: bool,
     area: Area,
     rgba: Vec<u8>,
+    preloaded: Option<(Vec<ParagraphBlock>, HashMap<usize, String>, bool)>,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     let tasks = &state.text;
     let _lock = tasks.gate.lock().await;
     let Area(x, y, width, height, _) = area;
+    let (init_blocks, init_tr, init_done, init_visual, init_rev) = match preloaded {
+        Some((blocks, tr, visual)) => {
+            let done = !tr.is_empty();
+            (blocks, tr, done, visual, 1u64)
+        }
+        None => (Vec::new(), HashMap::new(), false, false, 0u64),
+    };
     let meta = {
         let s = state.settings.read();
         Meta {
@@ -649,11 +671,11 @@ async fn handoff(
             align: s.ai_phrase_align,
             ai: s.provider_id != "builtin_free",
             committed: false,
-            revision: 0,
-            blocks: Vec::new(),
-            translations: HashMap::new(),
-            done: false,
-            visual: false,
+            revision: init_rev,
+            blocks: init_blocks.clone(),
+            translations: init_tr.clone(),
+            done: init_done,
+            visual: init_visual,
         }
     };
     let frame = Arc::new(CapturedFrame {
@@ -782,11 +804,15 @@ async fn handoff(
         frame,
         area,
         meta: committed_meta.clone(),
-        recognized: None,
-        translations: HashMap::new(),
-        done: false,
-        visual: false,
-        revision: 0,
+        recognized: if init_blocks.is_empty() || init_visual {
+            None
+        } else {
+            Some(("PP-OCR".to_string(), init_blocks))
+        },
+        translations: init_tr,
+        done: init_done,
+        visual: init_visual,
+        revision: init_rev,
         cancel: CancellationToken::new(),
     };
     if let Some(old_task) = tasks.active.write().replace(task) {
@@ -910,7 +936,7 @@ pub(super) fn repeat(app: &AppHandle) -> Result<(), String> {
             }
             let pixels = grab(&app, &a)?;
             drop(lock);
-            handoff(&app, id, None, None, false, true, a, pixels).await
+            handoff(&app, id, None, None, false, true, a, pixels, None).await
         }
         .await;
         if let Err(e) = result {

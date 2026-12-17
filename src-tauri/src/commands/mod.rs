@@ -131,6 +131,8 @@ pub struct AppState {
     pub frame_stack: RwLock<Vec<Arc<CapturedFrame>>>,
     /// Debounce timestamp (450ms) to prevent accidental double-tap on Alt+F1
     pub last_nested_trigger: RwLock<Option<Instant>>,
+    /// Debounce timestamp (220ms) to prevent double-firing when both Win32 hook and window fallback see a hotkey
+    pub last_capture_trigger: RwLock<Option<Instant>>,
     pub pending_payload: RwLock<Option<CaptureReadyPayload>>,
     pub hotkey_warnings: RwLock<Vec<String>>,
     pub active_cancel: RwLock<Option<CancellationToken>>,
@@ -153,6 +155,8 @@ pub struct AppState {
     pub staged_clips: RwLock<Vec<Arc<StagedClipEntry>>>,
     /// Detached text task and pending handoff.
     pub text: text_task::Tasks,
+    /// Active OCR tier model download cancellation token.
+    pub ocr_download_cancel: RwLock<Option<CancellationToken>>,
     /// Session id that has finished painting and called `reveal_overlay` (prevents stale-frame flash)
     pub revealed_session_id: std::sync::atomic::AtomicU64,
 }
@@ -161,6 +165,7 @@ impl AppState {
     pub fn new() -> Self {
         let settings = storage::load_settings();
         let initial_tier = settings.glass_tier.clone();
+        ocr::set_active_tier(ocr::OcrTier::from_str_lossy(&settings.ocr_tier));
         let history = Arc::new(HistoryStore::open());
         history.prune(settings.history_max_mb, settings.history_retention_days);
 
@@ -174,6 +179,7 @@ impl AppState {
             active_frame: RwLock::new(None),
             frame_stack: RwLock::new(Vec::new()),
             last_nested_trigger: RwLock::new(None),
+            last_capture_trigger: RwLock::new(None),
             pending_payload: RwLock::new(None),
             hotkey_warnings: RwLock::new(Vec::new()),
             active_cancel: RwLock::new(None),
@@ -189,6 +195,7 @@ impl AppState {
             gif_cancel: RwLock::new(None),
             staged_clips: RwLock::new(Vec::new()),
             text: Default::default(),
+            ocr_download_cancel: RwLock::new(None),
             revealed_session_id: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -327,18 +334,33 @@ fn show_spanning_overlay(
     height: u32,
 ) -> Result<(), String> {
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
-        SWP_SHOWWINDOW,
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        SetWindowPos, HWND_TOPMOST, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_SHOWWINDOW,
     };
 
     if let Ok(hwnd_raw) = window.hwnd() {
         let hwnd = HWND(hwnd_raw.0);
         let flags = SWP_SHOWWINDOW | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER;
         unsafe {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width as i32, height as i32, flags);
+            let _ = BringWindowToTop(hwnd);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width as i32, height as i32, flags);
             let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
         }
     }
 
@@ -398,6 +420,14 @@ pub fn trigger_capture_with_rect(
     mode: CaptureMode,
     auto_select_rect: Option<PhysicalRect>,
 ) -> Result<(), String> {
+    if auto_select_rect.is_none() {
+        let state = app.state::<AppState>();
+        let mut last = state.last_capture_trigger.write();
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(220)) {
+            return Ok(());
+        }
+        *last = Some(Instant::now());
+    }
     if text_task::defer_capture(app,mode) {return Ok(())}
     if app.state::<AppState>().idle.defer_capture(mode, auto_select_rect) { return Ok(()); }
     // Creating a WebView synchronously in a tray callback can deadlock the
@@ -897,10 +927,16 @@ pub fn register_all_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<Stri
                 warnings.push(format!("{label} 热键 ({trimmed}) 格式暂不支持强力拦截，请检查按键名"));
             }
         }
-        hotkey_hook::update_bindings(true, hook_bindings);
-        let state = app.state::<AppState>();
-        *state.hotkey_warnings.write() = warnings.clone();
-        return warnings;
+        if hotkey_hook::is_installed() {
+            hotkey_hook::update_bindings(true, hook_bindings);
+            let state = app.state::<AppState>();
+            *state.hotkey_warnings.write() = warnings.clone();
+            return warnings;
+        }
+        diagnostics::append_log(
+            "WARN",
+            "WH_KEYBOARD_LL hook failed to install; falling back to global_shortcut registration",
+        );
     }
 
     hotkey_hook::update_bindings(false, Vec::new());
@@ -1116,14 +1152,28 @@ pub fn hide_settings_for_capture(app: &AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn start_capture(app: AppHandle, mode: String) -> Result<(), String> {
-    let result = hide_settings_for_capture(&app).and_then(|_| {
+    let settings_was_visible = app
+        .get_webview_window("settings")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let hide_res = if settings_was_visible {
+        hide_settings_for_capture(&app)
+    } else {
+        Ok(())
+    };
+    let result = hide_res.and_then(|_| {
         if mode == "repeat_translate" {
             trigger_repeat_translate(&app)
+        } else if mode == "clipboard_translate" {
+            trigger_clipboard_workbench(&app);
+            Ok(())
+        } else if mode == "clipboard_history" {
+            crate::popup::open(&app, false);
+            Ok(())
         } else {
             trigger_capture(&app, CaptureMode::from_str(&mode))
         }
     });
-    if result.is_err() {
+    if result.is_err() && settings_was_visible {
         present_settings(&app);
     }
     result
@@ -2446,16 +2496,33 @@ fn partial_retry_uses_dense_provider_ids_and_preserves_completed_blocks(){
 pub async fn translate_selection(
     state: State<'_, AppState>,
     session_id: u64,
-    revision:u64,
-    completed: Option<HashMap<String,String>>,
+    revision: u64,
+    rect: Option<PhysicalRect>,
+    completed: Option<HashMap<String, String>>,
     target_lang: Option<String>,
     use_vlm: Option<bool>,
     use_llm: Option<bool>,
     prompt_template_id: Option<String>,
     on_event: Channel<TranslateEvent>,
 ) -> Result<(), String> {
-    let (frame,cancel)=state.text.translate(session_id,revision)?;
-    let (x,y,width,height)=(0,0,frame.width,frame.height);
+    let (frame, cancel, x, y, width, height) = if let Some(r) = rect {
+        let frame = export_frame(&state, session_id)?;
+        let cancel = CancellationToken::new();
+        if let Some(prev) = state.active_cancel.write().replace(cancel.clone()) {
+            prev.cancel();
+        }
+        state.text.remember_area(
+            frame.origin_x + r.x as i32,
+            frame.origin_y + r.y as i32,
+            r.width,
+            r.height,
+        );
+        (frame, cancel, r.x, r.y, r.width, r.height)
+    } else {
+        let (frame, cancel) = state.text.translate(session_id, revision)?;
+        let (w, h) = (frame.width, frame.height);
+        (frame, cancel, 0, 0, w, h)
+    };
 
     let settings = state.settings.read().clone();
     let req_lang = target_lang.unwrap_or_else(|| settings.target_lang.clone());
@@ -3520,6 +3587,7 @@ pub fn save_settings(
     };
 
     translate::clear_http_client();
+    ocr::set_active_tier(ocr::OcrTier::from_str_lossy(&updated_settings.ocr_tier));
     *state.runtime_glass_tier.write() = updated_settings.glass_tier.clone();
     state
         .history
@@ -3552,6 +3620,163 @@ pub fn update_color_format(state: State<'_, AppState>, format: String) -> Result
 #[tauri::command]
 pub fn get_monitors_info() -> Result<Vec<MonitorInfo>, String> {
     capture::list_monitors()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrModelsStatusDto {
+    pub active_tier: String,
+    pub engine_loaded: bool,
+    pub models_dir: String,
+    pub tiers: Vec<ocr::OcrTierStatusDto>,
+}
+
+fn build_ocr_models_status(state: &AppState) -> OcrModelsStatusDto {
+    let configured = ocr::OcrTier::from_str_lossy(&state.settings.read().ocr_tier);
+    OcrModelsStatusDto {
+        active_tier: configured.as_str().to_string(),
+        engine_loaded: ocr::is_engine_loaded(),
+        models_dir: ocr::downloaded_models_dir().to_string_lossy().into_owned(),
+        tiers: ocr::list_tier_statuses(configured),
+    }
+}
+
+#[tauri::command]
+pub fn get_ocr_models_status(state: State<'_, AppState>) -> OcrModelsStatusDto {
+    build_ocr_models_status(&state)
+}
+
+#[tauri::command]
+pub fn set_ocr_tier(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tier: String,
+) -> Result<OcrModelsStatusDto, String> {
+    let parsed = ocr::OcrTier::from_str_lossy(&tier);
+    if !ocr::is_tier_installed(parsed) {
+        return Err(format!("{} 模型尚未下载完成，请先点击下载", parsed.title()));
+    }
+    {
+        let mut guard = state.settings.write();
+        let mut updated = guard.clone();
+        updated.ocr_tier = parsed.as_str().to_string();
+        storage::save_settings(&updated)?;
+        *guard = updated;
+    }
+    ocr::set_active_tier(parsed);
+    diagnostics::append_log(
+        "INFO",
+        &format!("OCR tier switched to {} ({})", parsed.as_str(), parsed.engine_label()),
+    );
+    let _ = app.emit("settings-updated", ());
+    Ok(build_ocr_models_status(&state))
+}
+
+#[tauri::command]
+pub async fn download_ocr_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tier: String,
+) -> Result<OcrModelsStatusDto, String> {
+    let parsed = ocr::OcrTier::from_str_lossy(&tier);
+    if parsed.is_bundled() {
+        return set_ocr_tier(app, state, parsed.as_str().to_string());
+    }
+    let cancel = CancellationToken::new();
+    {
+        let mut slot = state.ocr_download_cancel.write();
+        if let Some(prev) = slot.replace(cancel.clone()) {
+            prev.cancel();
+        }
+    }
+    let proxy_url = state.settings.read().proxy_url.clone();
+    let emit_app = app.clone();
+    let res = ocr::download_tier_models(parsed, &proxy_url, cancel.clone(), move |progress| {
+        let _ = emit_app.emit("ocr-model-download-progress", &progress);
+    })
+    .await;
+
+    {
+        let mut slot = state.ocr_download_cancel.write();
+        if slot.as_ref().is_some_and(|tok| tok.is_cancelled() == cancel.is_cancelled()) {
+            *slot = None;
+        }
+    }
+
+    match res {
+        Ok(()) => {
+            diagnostics::append_log(
+                "INFO",
+                &format!("Downloaded & verified OCR model tier: {}", parsed.as_str()),
+            );
+            set_ocr_tier(app, state, parsed.as_str().to_string())
+        }
+        Err(err) => {
+            let phase = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            let _ = app.emit(
+                "ocr-model-download-progress",
+                &ocr::OcrModelDownloadProgress {
+                    tier: parsed.as_str().to_string(),
+                    file_name: String::new(),
+                    file_index: 0,
+                    file_count: parsed.downloadable_files().len(),
+                    downloaded_bytes: 0,
+                    total_bytes: parsed.total_bytes(),
+                    percent: 0,
+                    phase: phase.into(),
+                    message: Some(err.clone()),
+                },
+            );
+            diagnostics::append_log(
+                "WARN",
+                &format!("OCR model download ({}) ended ({phase}): {err}", parsed.as_str()),
+            );
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_ocr_model_download(state: State<'_, AppState>) {
+    if let Some(tok) = state.ocr_download_cancel.write().take() {
+        tok.cancel();
+    }
+}
+
+#[tauri::command]
+pub fn delete_ocr_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tier: String,
+) -> Result<OcrModelsStatusDto, String> {
+    let parsed = ocr::OcrTier::from_str_lossy(&tier);
+    // Stop worker before deleting files on Windows so file handles are released.
+    ocr::reset_engine();
+    ocr::delete_downloaded_tier(parsed)?;
+    let switched_to_fast = {
+        let mut guard = state.settings.write();
+        if ocr::OcrTier::from_str_lossy(&guard.ocr_tier) == parsed {
+            let mut updated = guard.clone();
+            updated.ocr_tier = ocr::OcrTier::Fast.as_str().to_string();
+            storage::save_settings(&updated)?;
+            *guard = updated;
+            true
+        } else {
+            false
+        }
+    };
+    if switched_to_fast {
+        ocr::set_active_tier(ocr::OcrTier::Fast);
+        let _ = app.emit("settings-updated", ());
+    }
+    diagnostics::append_log("INFO", &format!("Deleted OCR model tier: {}", parsed.as_str()));
+    Ok(build_ocr_models_status(&state))
+}
+
+#[tauri::command]
+pub fn unload_ocr_engine(state: State<'_, AppState>) -> OcrModelsStatusDto {
+    ocr::reset_engine();
+    build_ocr_models_status(&state)
 }
 
 #[tauri::command]

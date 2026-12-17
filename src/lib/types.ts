@@ -25,6 +25,38 @@ export interface ModelProfileDto {
 
 export type ExportImageFormat = "png" | "jpeg" | "webp";
 export type ExportScaleMode = "physical" | "logical";
+export type OcrTier = "fast" | "balanced" | "ultra";
+
+export interface OcrTierStatusDto {
+  tier: OcrTier;
+  title: string;
+  summary: string;
+  memoryHint: string;
+  bundled: boolean;
+  installed: boolean;
+  active: boolean;
+  totalBytes: number;
+  diskBytes: number;
+}
+
+export interface OcrModelsStatusDto {
+  activeTier: OcrTier;
+  engineLoaded: boolean;
+  modelsDir: string;
+  tiers: OcrTierStatusDto[];
+}
+
+export interface OcrModelDownloadProgress {
+  tier: OcrTier;
+  fileName: string;
+  fileIndex: number;
+  fileCount: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  phase: "downloading" | "verifying" | "done" | "cancelled" | "error";
+  message?: string | null;
+}
 
 export interface SettingsDto {
   hotkeys: HotkeySettings;
@@ -33,6 +65,7 @@ export interface SettingsDto {
   adaptiveGlass: boolean;
   colorFormat: ColorFormat;
   ocrIdleUnloadSecs: number;
+  ocrTier: OcrTier;
   targetLang: string;
   providerId: string;
   apiBaseUrl: string;
@@ -69,6 +102,7 @@ export interface UpdateSettingsPayload {
   adaptiveGlass: boolean;
   colorFormat: ColorFormat;
   ocrIdleUnloadSecs: number;
+  ocrTier: OcrTier;
   targetLang: string;
   providerId: string;
   apiBaseUrl: string;

@@ -213,15 +213,16 @@ pub(super) fn start(app: &AppHandle, frame: Arc<CapturedFrame>, activate: bool) 
         if let Some(prev) = current() {
             prev.close()
         }
+        let (ox, oy, fw, fh) = (frame.origin_x, frame.origin_y, frame.width as i32, frame.height as i32);
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("YeahShotEarlyFrame"),
             w!("YeahShot"),
             WS_POPUP,
-            frame.origin_x,
-            frame.origin_y,
-            frame.width as i32,
-            frame.height as i32,
+            ox,
+            oy,
+            fw,
+            fh,
             None,
             None,
             None,
@@ -249,7 +250,31 @@ pub(super) fn start(app: &AppHandle, frame: Arc<CapturedFrame>, activate: bool) 
         }
         let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
         if activate {
+            let fg = GetForegroundWindow();
+            let cur_tid = windows::Win32::System::Threading::GetCurrentThreadId();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, true)
+                    .as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                ox,
+                oy,
+                fw,
+                fh,
+                SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
+            );
             let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, false);
+            }
         }
         let _ = UpdateWindow(hwnd);
     });

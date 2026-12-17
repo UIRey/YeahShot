@@ -102,6 +102,7 @@ struct HookShared {
     vk_mask: [std::sync::atomic::AtomicU64; 4],
     enabled: AtomicBool,
     paused_for_recording: AtomicBool,
+    hook_installed: AtomicBool,
     /// Monotonic ms timestamp (1-based; 0 = released) when a VK was swallowed.
     /// Auto-expires after 1800ms so a missed WM_KEYUP (e.g. UAC/VMware/focus switch) can NEVER wedge F1!
     swallowed_at_ms: [std::sync::atomic::AtomicU64; 256],
@@ -157,6 +158,12 @@ pub fn update_bindings(enabled: bool, bindings: Vec<HookBinding>) {
     }
 }
 
+pub fn is_installed() -> bool {
+    HOOK_SHARED
+        .get()
+        .is_some_and(|s| s.hook_installed.load(Ordering::Acquire))
+}
+
 /// Installs the non-blocking Win32 `WH_KEYBOARD_LL` hook ONCE on a dedicated Win32 message thread,
 /// dispatching matched actions asynchronously on a non-blocking dispatcher so the hook callback
 /// ALWAYS completes in < 1us and completely swallows F1/Alt+F1 before foreground apps see them.
@@ -175,6 +182,7 @@ where
         vk_mask: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
         enabled: AtomicBool::new(false),
         paused_for_recording: AtomicBool::new(false),
+        hook_installed: AtomicBool::new(false),
         swallowed_at_ms: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
         epoch: std::time::Instant::now(),
         tx,
@@ -184,8 +192,15 @@ where
         return;
     }
 
+    struct BusyGuard(Arc<AtomicBool>);
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
     // Non-blocking action dispatcher: spawns each capture action off-thread with a concurrency guard
-    // so a slow screen/UIA call can NEVER wedge future hotkey triggers!
+    // so a slow screen/UIA call or panic can NEVER wedge future hotkey triggers!
     let handler = Arc::new(on_action);
     std::thread::spawn(move || {
         let busy = Arc::new(AtomicBool::new(false));
@@ -194,19 +209,23 @@ where
                 continue;
             }
             let h = Arc::clone(&handler);
-            let b = Arc::clone(&busy);
+            let guard = BusyGuard(Arc::clone(&busy));
             std::thread::spawn(move || {
+                let _guard = guard;
                 h(action);
-                b.store(false, Ordering::Release);
             });
         }
     });
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+    let hook_shared = Arc::clone(&shared);
 
     // Dedicated Win32 message-pump thread for WH_KEYBOARD_LL
     std::thread::spawn(move || {
         use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+            VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
@@ -232,12 +251,14 @@ where
                         if !is_injected && vk < 256 && shared.has_vk(vk) {
                             let msg = wparam.0 as u32;
                             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                                let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                                let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                                let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
+                                let down = |v: u16| (GetAsyncKeyState(v as i32) as u16 & 0x8000) != 0;
+                                let ctrl = down(VK_CONTROL.0) || down(VK_LCONTROL.0) || down(VK_RCONTROL.0);
+                                let shift = down(VK_SHIFT.0) || down(VK_LSHIFT.0) || down(VK_RSHIFT.0);
+                                let alt = down(VK_MENU.0)
+                                    || down(VK_LMENU.0)
+                                    || down(VK_RMENU.0)
                                     || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
-                                let win = ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
-                                    || ((GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0);
+                                let win = down(VK_LWIN.0) || down(VK_RWIN.0);
 
                                 if let Some(guard) = shared.bindings.try_read() {
                                     if let Some(b) = guard.iter().find(|b| {
@@ -276,16 +297,22 @@ where
                 HINSTANCE(std::ptr::null_mut()),
                 0,
             ) else {
+                let _ = ready_tx.send(false);
                 return;
             };
+            hook_shared.hook_installed.store(true, Ordering::Release);
+            let _ = ready_tx.send(true);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            hook_shared.hook_installed.store(false, Ordering::Release);
             let _ = UnhookWindowsHookEx(hook);
         }
     });
+
+    let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(500));
 }
 
 #[cfg(not(windows))]

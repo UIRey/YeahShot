@@ -44,6 +44,14 @@ export function ScreenshotPreview({
   const canLocate =
     !visual && blocks.length > 0 && taskWidth > 0 && taskHeight > 0;
 
+  React.useEffect(() => {
+    if (!done || visual || !src) return;
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0 && !paint) {
+      onRenderTranslated(translatedImage(el, blocks, translations));
+    }
+  }, [done, visual, src, paint, blocks, translations, imgRef, onRenderTranslated]);
+
   return (
     <section className={zoom ? "rsImage zoom" : "rsImage"}>
       {src && (

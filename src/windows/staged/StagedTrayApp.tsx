@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { ImageLightbox } from "@/components/common/ImageLightbox";
+import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
 
 interface StagedClipDto {
   isCollage: boolean;
@@ -41,6 +42,7 @@ function getStagedUrl(id: string): string {
 }
 
 export const StagedTrayApp: React.FC = () => {
+  useCaptureHotkeys();
   const [clips, setClips] = useState<StagedClipDto[]>([]);
   const saving = useRef(false);
   const [batch, setBatch] = useState<"save" | "view" | null>(null);

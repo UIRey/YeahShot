@@ -1,6 +1,7 @@
 import {ClipboardList} from "lucide-react";
 import {ClipboardPanel} from "@/components/clipboard/ClipboardPanel";
 import { formatKeyEventToShortcut } from "@/lib/shortcut";
+import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -15,6 +16,7 @@ import {
   ChevronUp,
   Clock,
   Cpu,
+  Download,
   EyeOff,
   FileDown,
   FolderOpen,
@@ -33,6 +35,7 @@ import {
   ShieldCheck,
 
   Trash2,
+  X,
   Zap,
 } from "lucide-react";
 import {
@@ -51,6 +54,9 @@ import type {
   ExportScaleMode,
   GlassTier,
   MonitorInfo,
+  OcrModelDownloadProgress,
+  OcrModelsStatusDto,
+  OcrTier,
   RuntimeGlassStatus,
   SettingsDto,
   UpdateSettingsPayload,
@@ -80,6 +86,10 @@ export const SettingsApp: React.FC = () => {
   const [apiTestResult, setApiTestResult] = useState<ApiTestResult | null>(null);
   const [testingVlm, setTestingVlm] = useState(false);
   const [vlmTestResult, setVlmTestResult] = useState<ApiTestResult | null>(null);
+  const [ocrModels, setOcrModels] = useState<OcrModelsStatusDto | null>(null);
+  const [ocrDownload, setOcrDownload] = useState<OcrModelDownloadProgress | null>(null);
+  const [downloadingTier, setDownloadingTier] = useState<OcrTier | null>(null);
+  const [ocrBusyTier, setOcrBusyTier] = useState<OcrTier | null>(null);
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const handledClipboardSeq = useRef(0);
@@ -102,7 +112,7 @@ export const SettingsApp: React.FC = () => {
     cleanTab.current =
       !!settings && settings === persisted.current &&
       !apiKeyInput && !clearApiKey && !vlmApiKeyInput && !clearVlmApiKey &&
-      !newProfileName && !saving && !testingApi && !testingVlm &&
+      !newProfileName && !saving && !testingApi && !testingVlm && !downloadingTier && !ocrBusyTier &&
       !apiTestResult && !vlmTestResult && !recordingField && !statusMsg ? activeTab : null;
     return () => { cleanTab.current = null; };
   });
@@ -120,10 +130,19 @@ export const SettingsApp: React.FC = () => {
     const hidden = listen("settings-hidden", () => {
       if (active) setRecordingField(null);
     });
+    const ocrProg = listen<OcrModelDownloadProgress>("ocr-model-download-progress", ({ payload }) => {
+      if (!active) return;
+      if (payload.phase === "done" || payload.phase === "cancelled") {
+        setOcrDownload(null);
+      } else {
+        setOcrDownload(payload);
+      }
+    });
     return () => {
       active = false;
       void check.then((off) => off());
       void hidden.then((off) => off());
+      void ocrProg.then((off) => off());
     };
   }, []);
 
@@ -142,6 +161,7 @@ export const SettingsApp: React.FC = () => {
     void invoke<MonitorInfo[]>("get_monitors_info").then(m => { if (current()) setMonitors(m) }).catch(() => {});
     void invoke<string[]>("get_hotkey_warnings").then(w => { if (current()) setWarnings(w) }).catch(() => {});
     void invoke<RuntimeGlassStatus>("get_runtime_glass_status").then(g => { if (current()) setGlassStatus(g) }).catch(() => {});
+    void invoke<OcrModelsStatusDto | null>("get_ocr_models_status").then(m => { if (current() && m && Array.isArray(m.tiers)) setOcrModels(m) }).catch(() => {});
     let timeout = 0;
     try {
       const s = await Promise.race([
@@ -188,6 +208,7 @@ export const SettingsApp: React.FC = () => {
   }, [activeTab]);
 
   // Pause Win32 low-level hotkey hook while recording a new shortcut so F1/Alt+F1 can be captured cleanly
+  useCaptureHotkeys(recordingField !== null);
   useEffect(() => {
     void invoke("set_hotkey_recording", { paused: recordingField !== null }).catch(() => {});
     return () => {
@@ -240,6 +261,7 @@ export const SettingsApp: React.FC = () => {
         adaptiveGlass: settings.adaptiveGlass,
         colorFormat: settings.colorFormat,
         ocrIdleUnloadSecs: settings.ocrIdleUnloadSecs,
+        ocrTier: settings.ocrTier || "fast",
         targetLang: settings.targetLang,
         providerId: settings.providerId,
         apiBaseUrl: settings.apiBaseUrl,
@@ -302,6 +324,99 @@ export const SettingsApp: React.FC = () => {
       setApiTestResult({ ok: false, latencyMs: 0, message: String(err) });
     } finally {
       setTestingApi(false);
+    }
+  };
+
+  const formatMb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(bytes >= 100 * 1024 * 1024 ? 0 : 1)} MB`;
+
+  const syncOcrStatus = useCallback((status: OcrModelsStatusDto) => {
+    setOcrModels(status);
+    setSettings((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, ocrTier: status.activeTier };
+      if (prev === persisted.current) persisted.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleSelectOcrTier = async (tier: OcrTier) => {
+    if (downloadingTier || ocrBusyTier) return;
+    setOcrBusyTier(tier);
+    try {
+      const status = await invoke<OcrModelsStatusDto>("set_ocr_tier", { tier });
+      syncOcrStatus(status);
+      flashStatus("离线 OCR 档位已切换并生效");
+    } catch (err) {
+      flashStatus(String(err), 4500);
+    } finally {
+      setOcrBusyTier(null);
+    }
+  };
+
+  const handleDownloadOcrTier = async (tier: OcrTier) => {
+    if (downloadingTier || ocrBusyTier) return;
+    setDownloadingTier(tier);
+    setOcrDownload({
+      tier,
+      fileName: "",
+      fileIndex: 0,
+      fileCount: 3,
+      downloadedBytes: 0,
+      totalBytes: ocrModels?.tiers.find((t) => t.tier === tier)?.totalBytes ?? 0,
+      percent: 0,
+      phase: "downloading",
+      message: null,
+    });
+    try {
+      const status = await invoke<OcrModelsStatusDto>("download_ocr_model", { tier });
+      syncOcrStatus(status);
+      setOcrDownload(null);
+      flashStatus("模型下载校验完成，已自动启用");
+    } catch (err) {
+      const msg = String(err);
+      if (!msg.includes("已取消")) {
+        flashStatus(`下载失败：${msg}`, 5000);
+      } else {
+        flashStatus("已取消模型下载");
+      }
+      setOcrDownload(null);
+      void invoke<OcrModelsStatusDto | null>("get_ocr_models_status")
+        .then((m) => { if (m && Array.isArray(m.tiers)) setOcrModels(m); })
+        .catch(() => {});
+    } finally {
+      setDownloadingTier(null);
+    }
+  };
+
+  const handleCancelOcrDownload = async () => {
+    try {
+      await invoke("cancel_ocr_model_download");
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteOcrTier = async (tier: OcrTier) => {
+    if (downloadingTier || ocrBusyTier) return;
+    setOcrBusyTier(tier);
+    try {
+      const status = await invoke<OcrModelsStatusDto>("delete_ocr_model", { tier });
+      syncOcrStatus(status);
+      flashStatus("已删除该档位模型并释放磁盘空间");
+    } catch (err) {
+      flashStatus(`删除失败：${String(err)}`, 4500);
+    } finally {
+      setOcrBusyTier(null);
+    }
+  };
+
+  const handleUnloadOcrEngine = async () => {
+    try {
+      const status = await invoke<OcrModelsStatusDto>("unload_ocr_engine");
+      setOcrModels(status);
+      flashStatus("已退出 OCR 独立推理进程，内存已归还系统");
+    } catch {
+      // ignore
     }
   };
 
@@ -715,6 +830,193 @@ export const SettingsApp: React.FC = () => {
           {/* TAB 3: TRANSLATION ENGINE, PROFILES, PROMPTS & VLM */}
           {activeTab === "model" && (
             <div className="max-w-3xl space-y-5">
+              {/* Local Offline OCR Engine & 3-Tier Model Switcher */}
+              <section className="space-y-3.5 rounded-2xl prism-glass-card p-5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex items-start gap-2.5">
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/15 text-sky-300">
+                      <Cpu className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <div className="text-xs font-semibold text-slate-100">
+                        本地离线 OCR 识别引擎（三档切换）
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-400">
+                        默认在独立子进程中运行，闲置 {settings.ocrIdleUnloadSecs > 0 ? `${settings.ocrIdleUnloadSecs} 秒` : "手动"} 后自动退出并 100% 归还内存；内置 PP-OCRv4 始终作为离线兜底。
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] ${
+                        ocrModels?.engineLoaded
+                          ? "border-emerald-400/30 bg-emerald-500/12 text-emerald-300"
+                          : "border-white/10 bg-white/[0.04] text-slate-400"
+                      }`}
+                    >
+                      {ocrModels?.engineLoaded ? "子进程就绪" : "待机休眠 (0 MB)"}
+                    </span>
+                    {ocrModels?.engineLoaded && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUnloadOcrEngine()}
+                        className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                      >
+                        立即释放内存
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  {(ocrModels?.tiers ?? [
+                    {
+                      tier: "fast" as OcrTier,
+                      title: "轻量极速 · PP-OCRv4",
+                      summary: "安装包内置 · 6,623 字词表 · 极速启动并作为离线兜底",
+                      memoryHint: "约 150 MB（闲置自动归 0）",
+                      bundled: true,
+                      installed: true,
+                      active: (settings.ocrTier || "fast") === "fast",
+                      totalBytes: 15_629_724,
+                      diskBytes: 15_629_724,
+                    },
+                    {
+                      tier: "balanced" as OcrTier,
+                      title: "均衡高精 · PP-OCRv6 Small",
+                      summary: "18,708 字大词表 · 暗色小字/生僻字/标点/中英混排全面跃升（推荐）",
+                      memoryHint: "约 260 MB（闲置自动归 0）",
+                      bundled: false,
+                      installed: false,
+                      active: settings.ocrTier === "balanced",
+                      totalBytes: 31_114_837,
+                      diskBytes: 0,
+                    },
+                    {
+                      tier: "ultra" as OcrTier,
+                      title: "旗舰天花板 · PP-OCRv6 Medium",
+                      summary: "18,708 字大词表 · 最高精度检测与识别，适合模糊小字与密集文档",
+                      memoryHint: "约 520 MB（闲置自动归 0）",
+                      bundled: false,
+                      installed: false,
+                      active: settings.ocrTier === "ultra",
+                      totalBytes: 138_662_763,
+                      diskBytes: 0,
+                    },
+                  ]).map((item) => {
+                    const isDownloading = downloadingTier === item.tier;
+                    const isBusy = ocrBusyTier === item.tier;
+                    const prog = isDownloading && ocrDownload?.tier === item.tier ? ocrDownload : null;
+                    return (
+                      <div
+                        key={item.tier}
+                        className={`flex flex-col justify-between rounded-xl border p-3.5 transition ${
+                          item.active
+                            ? "border-sky-400/55 bg-sky-500/[0.12] shadow-[0_0_20px_rgba(56,189,248,0.12)]"
+                            : "border-white/10 bg-white/[0.03] hover:border-white/20"
+                        }`}
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-xs font-semibold text-white">{item.title}</span>
+                            {item.active ? (
+                              <span className="shrink-0 rounded-md bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
+                                当前使用
+                              </span>
+                            ) : item.bundled ? (
+                              <span className="shrink-0 rounded-md bg-white/[0.07] px-1.5 py-0.5 text-[10px] text-slate-300">
+                                内置兜底
+                              </span>
+                            ) : item.installed ? (
+                              <span className="shrink-0 rounded-md bg-emerald-500/18 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                已下载
+                              </span>
+                            ) : (
+                              <span className="shrink-0 rounded-md bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-slate-400">
+                                {formatMb(item.totalBytes)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] leading-relaxed text-slate-400">{item.summary}</p>
+                          <div className="text-[10px] text-slate-500">
+                            峰值内存：{item.memoryHint}
+                          </div>
+                        </div>
+
+                        <div className="mt-3 pt-2.5 border-t border-white/[0.06]">
+                          {isDownloading ? (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between text-[10px] text-sky-200">
+                                <span className="truncate">
+                                  {prog?.phase === "verifying"
+                                    ? "正在校验 SHA-256..."
+                                    : `下载中 ${prog?.percent ?? 0}%`}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCancelOcrDownload()}
+                                  className="flex items-center gap-0.5 text-slate-400 hover:text-rose-300"
+                                >
+                                  <X className="h-3 w-3" />
+                                  <span>取消</span>
+                                </button>
+                              </div>
+                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/40">
+                                <div
+                                  className="h-full rounded-full bg-gradient-to-r from-sky-400 to-cyan-300 transition-all duration-150"
+                                  style={{ width: `${Math.max(4, prog?.percent ?? 0)}%` }}
+                                />
+                              </div>
+                              {prog && prog.totalBytes > 0 && (
+                                <div className="font-mono text-[10px] text-slate-500">
+                                  {formatMb(prog.downloadedBytes)} / {formatMb(prog.totalBytes)}
+                                </div>
+                              )}
+                            </div>
+                          ) : item.installed ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={item.active || Boolean(downloadingTier) || isBusy}
+                                onClick={() => void handleSelectOcrTier(item.tier)}
+                                className={`flex-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
+                                  item.active
+                                    ? "cursor-default bg-sky-500/20 text-sky-200"
+                                    : "bg-white/[0.07] text-slate-200 hover:bg-sky-500/25 hover:text-white disabled:opacity-50"
+                                }`}
+                              >
+                                {isBusy ? "切换中..." : item.active ? "已启用" : "切换到此档"}
+                              </button>
+                              {!item.bundled && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(downloadingTier) || isBusy}
+                                  onClick={() => void handleDeleteOcrTier(item.tier)}
+                                  title="删除模型文件释放磁盘空间"
+                                  className="rounded-lg border border-white/10 bg-white/[0.03] p-1.5 text-slate-400 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={Boolean(downloadingTier) || Boolean(ocrBusyTier)}
+                              onClick={() => void handleDownloadOcrTier(item.tier)}
+                              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-100 transition hover:bg-sky-500/28 disabled:opacity-40"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>下载并启用（{formatMb(item.totalBytes)}）</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
               {/* Saved Multi-Model Profiles (Collapsible when empty) */}
               <section className="space-y-3 rounded-2xl prism-glass-card p-4">
                 <button
@@ -1610,7 +1912,7 @@ export const SettingsApp: React.FC = () => {
                   </label>
 
                   <label className="space-y-1.5 text-xs">
-                    <span className="text-slate-300">OCR 空闲自动卸载内存（秒）</span>
+                    <span className="text-slate-300">OCR 独立进程闲置自动退出（秒，0=常驻）</span>
                     <input
                       type="number"
                       min={0}

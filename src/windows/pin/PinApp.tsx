@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import type { PinMetaDto } from "@/lib/types";
+import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
 
 const TOP_DOCK_PX = 42;
 const MIN_WIN_W_PX = 256;
@@ -42,6 +43,7 @@ function computePinFontSize(
 }
 
 export const PinApp: React.FC = () => {
+  useCaptureHotkeys();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imgContainerRef = useRef<HTMLDivElement | null>(null);
   const [pin, setPin] = useState<PinMetaDto | null>(null);

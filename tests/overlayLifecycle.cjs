@@ -16,7 +16,7 @@ let src = fs.readFileSync(process.argv[2] || path.join(dir,"OverlayApp.tsx"),"ut
      for(let i=3;i<size;i+=4)data[i]=255;
      return data.buffer;
    };`)
- .replace('import { invoke } from "@tauri-apps/api/core";',`
+  .replace(/import\s*\{[^}]*\}\s*from\s*"@tauri-apps\/api\/core";/, `
     class Channel {}
     const requests=[];
     let canceled=0, completeSave, cancelId;

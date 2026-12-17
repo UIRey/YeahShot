@@ -1,6 +1,8 @@
-//! Optional per-host PP-OCR process. Only inherited stdin/stdout carry
-//! image bytes and results. No capture data goes into paths or command lines.
-use super::{OcrLineBox, OcrOutput, PRIMARY_ENGINE};
+//! Isolated per-host PP-OCR worker process (enabled by default).
+//! Only inherited stdin/stdout carry image bytes and OCR results.
+//! Killing this child process on idle or tier switch returns 100% of ONNX Runtime arena memory to Windows.
+use super::models::OcrTier;
+use super::OcrOutput;
 use parking_lot::Mutex;
 use std::{
     io::{self, Read, Write},
@@ -10,9 +12,9 @@ use std::{
 };
 
 const ARG: &str = "--yeahshot-ocr-worker-v1";
-const MAGIC: [u8; 4] = *b"OCR1";
+const MAGIC: [u8; 4] = *b"OCR2";
 const MAX_RESULT: usize = 16 * 1024 * 1024;
-type Reply = Result<Vec<OcrLineBox>, String>;
+type Reply = Result<OcrOutput, String>;
 
 fn fits(w: u32, h: u32) -> bool {
     w > 0 && h > 0 && w <= 32767 && h <= 32767 && w as u64 * h as u64 <= 64 * 1024 * 1024
@@ -34,6 +36,10 @@ fn serve(input: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
         if magic != MAGIC {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let mut tier_byte = [0u8; 1];
+        input.read_exact(&mut tier_byte)?;
+        let tier = OcrTier::from_wire(tier_byte[0])
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
         let (w, h) = (number(input)?, number(input)?);
         if !fits(w, h) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -47,8 +53,7 @@ fn serve(input: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
             super::rgba_row(&row, dst);
             Ok(())
         })?;
-        let result =
-            super::infer(w, h, padded, &mut super::ppocr_slot().lock()).map(|out| out.lines);
+        let result = super::infer_with_fallback(tier, w, h, padded, &mut super::ppocr_slot().lock());
         let bytes = serde_json::to_vec(&result)?;
         if bytes.len() > MAX_RESULT {
             return Err(io::ErrorKind::InvalidData.into());
@@ -76,10 +81,12 @@ struct Worker {
     process: Arc<Mutex<Child>>,
     sender: ChildStdin,
     receiver: ChildStdout,
+    tier: OcrTier,
     last_used: Instant,
 }
+
 impl Worker {
-    fn start() -> io::Result<Self> {
+    fn start(tier: OcrTier) -> io::Result<Self> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg(ARG)
             .env("YEAHSHOT_OCR_PIPE", "1")
@@ -98,13 +105,15 @@ impl Worker {
             process: Arc::new(Mutex::new(child)),
             sender,
             receiver,
+            tier,
             last_used: Instant::now(),
         })
     }
 
-    fn exchange(&mut self, image: super::RgbaView<'_>) -> io::Result<Reply> {
+    fn exchange(&mut self, image: super::RgbaView<'_>, tier: OcrTier) -> io::Result<Reply> {
         let (w, h) = image.dimensions();
         self.sender.write_all(&MAGIC)?;
+        self.sender.write_all(&[tier.to_wire()])?;
         self.sender.write_all(&w.to_le_bytes())?;
         self.sender.write_all(&h.to_le_bytes())?;
         self.sender
@@ -117,17 +126,20 @@ impl Worker {
         }
         let mut bytes = vec![0; count];
         self.receiver.read_exact(&mut bytes)?;
+        self.tier = tier;
         Ok(serde_json::from_slice(&bytes)?)
     }
 }
+
 impl Drop for Worker {
     fn drop(&mut self) {
-        // This is a private stateless inference process with no persistent writes.
+        // Stateless inference process with no persistent writes; killing returns 100% of ORT RAM.
         let mut child = self.process.lock();
         let _ = child.kill();
         let _ = child.wait();
     }
 }
+
 static SLOT: OnceLock<Mutex<Option<Worker>>> = OnceLock::new();
 
 pub(super) fn unload(idle_secs: u64) {
@@ -136,32 +148,61 @@ pub(super) fn unload(idle_secs: u64) {
             .as_ref()
             .is_some_and(|w| w.last_used.elapsed().as_secs() >= idle_secs)
         {
+            crate::diagnostics::append_log(
+                "INFO",
+                &format!(
+                    "Unloading idle OCR worker subprocess ({}) after {}s inactivity",
+                    guard.as_ref().unwrap().tier.as_str(),
+                    idle_secs
+                ),
+            );
             guard.take();
         }
     }
 }
 
-pub(super) fn run(image: super::RgbaView<'_>) -> Result<OcrOutput, String> {
+/// Immediately terminate the worker subprocess (used on tier switch, model delete, or manual RAM release).
+pub(super) fn reset() {
+    if let Some(slot) = SLOT.get() {
+        let mut guard = slot.lock();
+        if guard.is_some() {
+            guard.take();
+        }
+    }
+}
+
+pub(super) fn is_running() -> bool {
+    SLOT.get()
+        .and_then(|s| s.try_lock())
+        .is_some_and(|g| g.is_some())
+}
+
+pub(super) fn run(image: super::RgbaView<'_>, tier: OcrTier) -> Result<OcrOutput, String> {
     let (w, h) = image.dimensions();
     if !fits(w, h) {
-        return super::recognize_ppocrv4(image);
+        return super::recognize_inproc(image, tier);
     }
     let mut slot = SLOT.get_or_init(|| Mutex::new(None)).lock();
-    if slot
-        .as_mut()
-        .is_some_and(|s| !matches!(s.process.lock().try_wait(), Ok(None)))
-    {
+    // Restart child if dead OR if switching to a different model tier (ensures old ORT arena is 100% freed).
+    if slot.as_mut().is_some_and(|s| {
+        s.tier != tier || !matches!(s.process.lock().try_wait(), Ok(None))
+    }) {
         slot.take();
     }
     if slot.is_none() {
-        match Worker::start() {
+        match Worker::start(tier) {
             Ok(s) => *slot = Some(s),
-            Err(_) => return super::recognize_ppocrv4(image),
+            Err(err) => {
+                crate::diagnostics::append_log(
+                    "WARN",
+                    &format!("Failed to start OCR worker subprocess ({err}), running in-process"),
+                );
+                return super::recognize_inproc(image, tier);
+            }
         }
     }
     let worker = slot.as_mut().unwrap();
-    // An app OCR command already runs on the blocking pool. A bounded
-    // watchdog on the existing runtime also covers a stalled pipe write.
+    // Bounded watchdog covers stalled inference or pipe writes.
     let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let timer = tokio::runtime::Handle::try_current().ok().map(|runtime| {
         let child = worker.process.clone();
@@ -174,7 +215,7 @@ pub(super) fn run(image: super::RgbaView<'_>) -> Result<OcrOutput, String> {
             }
         })
     });
-    let result = worker.exchange(image);
+    let result = worker.exchange(image, tier);
     if let Some(t) = timer {
         let _guard = worker.process.lock();
         active.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -182,18 +223,16 @@ pub(super) fn run(image: super::RgbaView<'_>) -> Result<OcrOutput, String> {
     }
     worker.last_used = Instant::now();
     match result {
-        Ok(Ok(lines)) => Ok(OcrOutput {
-            engine_name: PRIMARY_ENGINE.into(),
-            lines,
-        }),
+        Ok(Ok(out)) => Ok(out),
         Ok(Err(e)) => {
             slot.take();
             Err(e)
         }
-        Err(_) => {
+        Err(e) => {
             slot.take();
-            // Do not repeat a potentially crashing inference in the UI host.
-            Err("OCR worker unavailable".into())
+            let msg = format!("OCR 独立推理进程异常退出（{e}），请重试");
+            crate::diagnostics::append_log("ERROR", &msg);
+            Err(msg)
         }
     }
 }
@@ -206,9 +245,10 @@ mod tests {
         assert!(!fits(u32::MAX, u32::MAX));
         for input in [
             b"BAD!".as_slice(),
-            b"OCR1",
-            b"OCR1\0\0\0\0\x01\0\0\0",
-            b"OCR1\x01\0\0\0\x01\0\0\0abcxx",
+            b"OCR2",
+            b"OCR2\x99",
+            b"OCR2\x00\0\0\0\0\x01\0\0\0",
+            b"OCR2\x00\x01\0\0\0\x01\0\0\0abcxx",
         ] {
             let mut out = vec![];
             assert!(serve(&mut &input[..], &mut out).is_err());

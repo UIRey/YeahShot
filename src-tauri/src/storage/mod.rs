@@ -58,6 +58,10 @@ fn default_image_format() -> String {
     "png".to_string()
 }
 
+fn default_ocr_tier() -> String {
+    "fast".to_string()
+}
+
 fn default_image_quality() -> u8 {
     95
 }
@@ -141,6 +145,8 @@ pub struct AppSettings {
     pub adaptive_glass: bool,
     pub color_format: String,
     pub ocr_idle_unload_secs: u64,
+    #[serde(default = "default_ocr_tier")]
+    pub ocr_tier: String,
     pub target_lang: String,
     #[serde(default = "default_provider_id")]
     pub provider_id: String,
@@ -212,6 +218,7 @@ impl Default for AppSettings {
             adaptive_glass: true,
             color_format: "HEX".to_string(),
             ocr_idle_unload_secs: 90,
+            ocr_tier: default_ocr_tier(),
             target_lang: "auto".to_string(),
             provider_id: default_provider_id(),
             api_base_url: "https://api.deepseek.com/v1".to_string(),
@@ -252,6 +259,7 @@ pub struct SettingsDto {
     pub adaptive_glass: bool,
     pub color_format: String,
     pub ocr_idle_unload_secs: u64,
+    pub ocr_tier: String,
     pub target_lang: String,
     pub provider_id: String,
     pub api_base_url: String,
@@ -294,6 +302,8 @@ pub struct UpdateSettingsPayload {
     pub adaptive_glass: bool,
     pub color_format: String,
     pub ocr_idle_unload_secs: u64,
+    #[serde(default = "default_ocr_tier")]
+    pub ocr_tier: String,
     pub target_lang: String,
     pub provider_id: String,
     pub api_base_url: String,
@@ -350,6 +360,7 @@ impl AppSettings {
             adaptive_glass: self.adaptive_glass,
             color_format: self.color_format.clone(),
             ocr_idle_unload_secs: self.ocr_idle_unload_secs,
+            ocr_tier: self.ocr_tier.clone(),
             target_lang: self.target_lang.clone(),
             provider_id: self.provider_id.clone(),
             api_base_url: self.api_base_url.clone(),
@@ -387,6 +398,7 @@ impl AppSettings {
         self.adaptive_glass = payload.adaptive_glass;
         self.color_format = payload.color_format;
         self.ocr_idle_unload_secs = payload.ocr_idle_unload_secs;
+        self.ocr_tier = payload.ocr_tier;
         self.target_lang = payload.target_lang;
         self.provider_id = payload.provider_id;
         self.api_base_url = payload.api_base_url;

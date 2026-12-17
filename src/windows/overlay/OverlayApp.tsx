@@ -3,17 +3,21 @@ import { fetchFrame } from "./fetchFrame";
 
 import { formatKeyEventToShortcut } from "@/lib/shortcut";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
 
   Check,
   Circle,
+  Copy,
   CornerUpLeft,
   Download,
   Eraser,
+  Eye,
+  EyeOff,
   Film,
+  Image as ImageIcon,
 
   Languages,
   Layers,
@@ -25,9 +29,11 @@ import {
   Pin,
   Redo2,
   ScanText,
+  Scissors,
   ScrollText,
   ShieldCheck,
   Smile,
+  Sparkles,
   Square,
   Stamp,
   PaintBucket,
@@ -36,6 +42,7 @@ import {
   X,
   ChevronDown,
 } from "lucide-react";
+import { translatedImage } from "@/lib/translatedImage";
 import {
   buildColorPinInfo,
   formatColor,
@@ -55,6 +62,8 @@ import type {
   GlassTier,
   LogicalRect,
   MonitorRegion,
+  ParagraphBlock,
+  TranslateEvent,
 
 } from "@/lib/types";
 import { LiquidGlassSurface } from "@/components/glass/LiquidGlassSurface";
@@ -255,6 +264,24 @@ export const OverlayApp: React.FC = () => {
   }>({ x: null, y: null });
   const [toast, setToast] = useState<FloatingToast | null>(null);
 
+  // In-place overlay translation state (Alt+Q or F1 -> Translate on L1)
+  const [inPlaceActive, setInPlaceActive] = useState(false);
+  const [inPlacePhase, setInPlacePhase] = useState<"idle" | "ocr" | "translating" | "done" | "error">("idle");
+  const [inPlaceBlocks, setInPlaceBlocks] = useState<ParagraphBlock[]>([]);
+  const [inPlaceTr, setInPlaceTr] = useState<Record<number, string>>({});
+  const [inPlaceDoneIds, setInPlaceDoneIds] = useState<number[]>([]);
+  const [inPlaceError, setInPlaceError] = useState<string | null>(null);
+  const [inPlaceMeta, setInPlaceMeta] = useState<{
+    engine: string;
+    provider: string;
+    lang: string;
+    ms: number;
+    visual: boolean;
+  } | null>(null);
+  const [inPlaceShowOriginal, setInPlaceShowOriginal] = useState(false);
+  const [spacePeeking, setSpacePeeking] = useState(false);
+  const inPlaceRunRef = useRef(0);
+
   // V1.5+ Annotation + Loupe PiP + Step Numbering + Emoji Stickers + Out-of-Selection Smart Frosted Backdrop state
   const [annotationTool, setAnnotationTool] = useState<AnnotationTool>("none");
   const [annotationColor, setAnnotationColor] = useState<string>("#EF4444");
@@ -435,6 +462,19 @@ export const OverlayApp: React.FC = () => {
     clearInpaintPatchCache();
   }, []);
 
+  const clearInPlaceTranslation = useCallback(() => {
+    inPlaceRunRef.current += 1;
+    setInPlaceActive(false);
+    setInPlacePhase("idle");
+    setInPlaceBlocks([]);
+    setInPlaceTr({});
+    setInPlaceDoneIds([]);
+    setInPlaceError(null);
+    setInPlaceMeta(null);
+    setInPlaceShowOriginal(false);
+    setSpacePeeking(false);
+  }, []);
+
   const clearTransientWork = useCallback(() => {
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = null;
@@ -447,7 +487,8 @@ export const OverlayApp: React.FC = () => {
     setToast(null);
     setToolbarTip(null);
     setActiveSnapGuides({ x: null, y: null });
-  }, []);
+    clearInPlaceTranslation();
+  }, [clearInPlaceTranslation]);
 
   const restorePreviousLayer = useCallback(
     (toastAfter?: FloatingToast, newStaged?: StagedClipItem) => {
@@ -582,7 +623,12 @@ export const OverlayApp: React.FC = () => {
   );
 
   const handoffId = useRef(0);
-  const handoff = useCallback(async (rect: LogicalRect, translate:boolean, source=session)=>{
+  const handoff = useCallback(async (
+    rect: LogicalRect,
+    translate: boolean,
+    source = session,
+    preloaded?: { blocks: ParagraphBlock[]; translations: Record<number, string>; visual?: boolean }
+  ) => {
     if(!source || source.id!==lastSessionIdRef.current || handoffId.current===source.id)return;
     handoffId.current=source.id;
     const parent=layerStackRef.current.at(-1)?.session.id ?? null;
@@ -594,16 +640,235 @@ export const OverlayApp: React.FC = () => {
     );
     setToolbarTip(null);
     try{
-      await invoke("start_text_task",{sessionId:source.id,parent,parentHasWork,rect:selectionToPhysical(rect,source),translate});
+      await invoke("start_text_task",{
+        sessionId:source.id,
+        parent,
+        parentHasWork,
+        rect:selectionToPhysical(rect,source),
+        translate,
+        initialBlocks: preloaded?.blocks,
+        initialTranslations: preloaded?.translations,
+        initialVisual: preloaded?.visual,
+      });
       if(source.id!==lastSessionIdRef.current)return;
+      clearInPlaceTranslation();
       if(parent)restorePreviousLayer();
       else clearOverlayCanvas();
     } catch(error){
       if(source.id===lastSessionIdRef.current)showToast({text:String(error),hex:"#dc2626",textColor:"#fff"});
     } finally {if(handoffId.current===source.id)handoffId.current=0;}
-  },[session,selectionToPhysical,restorePreviousLayer,clearOverlayCanvas,showToast,stagedClips.length]);
+  },[session,selectionToPhysical,restorePreviousLayer,clearOverlayCanvas,clearInPlaceTranslation,showToast,stagedClips.length]);
   const runOcrOnly=(rect:LogicalRect)=>handoff(rect,false);
-  const runTranslation=useCallback((rect:LogicalRect,_lang?:string,source?:CaptureReadyPayload)=>handoff(rect,true,source),[handoff]);
+
+  const runTranslation = useCallback(
+    async (
+      rect: LogicalRect,
+      langOverride?: string,
+      source = session,
+      opts?: { useLlm?: boolean; useVlm?: boolean }
+    ) => {
+      if (!source || source.id !== lastSessionIdRef.current) return;
+      // Nested child layers hand off cleanly to detached window so parent L1 resumes immediately.
+      if (layerStackRef.current.length > 0) {
+        return handoff(rect, true, source);
+      }
+
+      const phys = selectionToPhysical(rect, source);
+      if (phys.width < 4 || phys.height < 4) return;
+
+      const runId = ++inPlaceRunRef.current;
+      setMenu(null);
+      setToolbarTip(null);
+      setAnnotationTool("none");
+      setInPlaceActive(true);
+      setInPlacePhase("ocr");
+      setInPlaceBlocks([]);
+      setInPlaceTr({});
+      setInPlaceDoneIds([]);
+      setInPlaceError(null);
+      setInPlaceMeta(null);
+      setInPlaceShowOriginal(false);
+      setSpacePeeking(false);
+
+      const channel = new Channel<TranslateEvent>();
+      channel.onmessage = (ev) => {
+        if (inPlaceRunRef.current !== runId || lastSessionIdRef.current !== source.id) return;
+        switch (ev.type) {
+          case "ocrStarted":
+            setInPlacePhase("ocr");
+            break;
+          case "ocrCompleted":
+            setInPlaceBlocks(ev.blocks);
+            setInPlaceTr({});
+            setInPlaceDoneIds([]);
+            setInPlacePhase("translating");
+            setInPlaceMeta({
+              engine: ev.engineName,
+              provider: ev.providerLabel,
+              lang: ev.detectedTargetLang,
+              ms: ev.elapsedMs,
+              visual: ev.engineName === "VLM-Vision",
+            });
+            break;
+          case "blockDelta":
+            setInPlaceTr((prev) => ({
+              ...prev,
+              [ev.blockId]: (prev[ev.blockId] ?? "") + ev.delta,
+            }));
+            break;
+          case "blockDone":
+            setInPlaceDoneIds((prev) =>
+              prev.includes(ev.blockId) ? prev : [...prev, ev.blockId]
+            );
+            break;
+          case "finished":
+            setInPlacePhase("done");
+            setInPlaceMeta((prev) =>
+              prev
+                ? { ...prev, provider: ev.providerLabel, ms: ev.totalMs }
+                : {
+                    engine: "PP-OCR",
+                    provider: ev.providerLabel,
+                    lang: "",
+                    ms: ev.totalMs,
+                    visual: false,
+                  }
+            );
+            break;
+          case "error":
+            setInPlacePhase("error");
+            setInPlaceError(ev.message);
+            break;
+        }
+      };
+
+      try {
+        await invoke("translate_selection", {
+          sessionId: source.id,
+          revision: runId,
+          rect: phys,
+          targetLang: langOverride ?? source.targetLang ?? "auto",
+          useLlm: opts?.useLlm ?? false,
+          useVlm: opts?.useVlm ?? false,
+          promptTemplateId: source.promptTemplateId,
+          onEvent: channel,
+        });
+      } catch (err) {
+        if (inPlaceRunRef.current === runId && lastSessionIdRef.current === source.id) {
+          setInPlacePhase("error");
+          setInPlaceError(String(err));
+        }
+      }
+    },
+    [session, selectionToPhysical, handoff]
+  );
+
+  const buildInPlaceTranslatedPng = useCallback((): string | null => {
+    if (!selection || !session || !bgCanvasRef.current || inPlaceBlocks.length === 0) return null;
+    const phys = selectionToPhysical(selection, session);
+    const crop = document.createElement("canvas");
+    crop.width = phys.width;
+    crop.height = phys.height;
+    const ctx = crop.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(
+      bgCanvasRef.current,
+      phys.x,
+      phys.y,
+      phys.width,
+      phys.height,
+      0,
+      0,
+      phys.width,
+      phys.height
+    );
+    const dataUrl = translatedImage(crop, inPlaceBlocks, inPlaceTr);
+    const comma = dataUrl.indexOf(",");
+    return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl || null;
+  }, [selection, session, inPlaceBlocks, inPlaceTr, selectionToPhysical]);
+
+  const handleCopyInPlaceText = useCallback(async () => {
+    const showingOrig = inPlaceShowOriginal || spacePeeking;
+    const text = inPlaceBlocks
+      .map((b) => (showingOrig ? b.rawText : (inPlaceTr[b.id] ?? "").trim() || b.rawText))
+      .filter(Boolean)
+      .join("\n");
+    if (!text) return;
+    await invoke("copy_text", { text });
+    showToast(
+      {
+        text: showingOrig ? "原文已复制到剪贴板" : "译文已复制到剪贴板",
+        hex: "#0EA5E9",
+        textColor: "#FFFFFF",
+      },
+      750
+    );
+  }, [inPlaceBlocks, inPlaceTr, inPlaceShowOriginal, spacePeeking, showToast]);
+
+  const handleCopyInPlaceImage = useCallback(async () => {
+    if (!selection || !session) return;
+    const pngBase64 = buildInPlaceTranslatedPng();
+    if (!pngBase64) return;
+    try {
+      await invoke("copy_annotated_png", { pngBase64, sessionId: session.id });
+      showToast({ text: "译图已复制到剪贴板", hex: "#10B981", textColor: "#FFFFFF" }, 750);
+    } catch (err) {
+      showToast({ text: `复制译图失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+    }
+  }, [selection, session, buildInPlaceTranslatedPng, showToast]);
+
+  const handleSaveInPlaceImage = useCallback(async () => {
+    if (!selection || !session) return;
+    const pngBase64 = buildInPlaceTranslatedPng();
+    if (!pngBase64) return;
+    const path = await saveDialog({
+      defaultPath: `YeahShot_Translated_${Date.now()}.png`,
+      filters: [{ name: "PNG Image", extensions: ["png"] }],
+    });
+    if (!path) return;
+    try {
+      await invoke("save_annotated_png", { pngBase64, path, sessionId: session.id });
+      showToast({ text: "译图已保存", hex: "#10B981", textColor: "#FFFFFF" }, 850);
+    } catch (err) {
+      showToast({ text: `保存失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+    }
+  }, [selection, session, buildInPlaceTranslatedPng, showToast]);
+
+  const handlePinInPlace = useCallback(async () => {
+    if (!selection || !session || inPlaceBlocks.length === 0) return;
+    const phys = selectionToPhysical(selection, session);
+    try {
+      await invoke("create_pin_window", {
+        kind: "translate",
+        x: phys.x,
+        y: phys.y,
+        width: phys.width,
+        height: phys.height,
+        blocks: inPlaceBlocks,
+        translations: inPlaceTr,
+        sessionId: session.id,
+      });
+      await closeOverlay();
+    } catch (err) {
+      showToast({ text: `钉选失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+    }
+  }, [selection, session, inPlaceBlocks, inPlaceTr, selectionToPhysical, closeOverlay, showToast]);
+
+  const handleDetachInPlace = useCallback(() => {
+    if (!selection || !session) return;
+    void handoff(
+      selection,
+      true,
+      session,
+      inPlaceBlocks.length > 0
+        ? {
+            blocks: inPlaceBlocks,
+            translations: inPlaceTr,
+            visual: inPlaceMeta?.visual ?? false,
+          }
+        : undefined
+    );
+  }, [selection, session, handoff, inPlaceBlocks, inPlaceTr, inPlaceMeta]);
 
   const applySessionPayload = useCallback(
     async (payload: CaptureReadyPayload, opts?: { isNested?: boolean }) => {
@@ -1693,12 +1958,23 @@ export const OverlayApp: React.FC = () => {
         return;
       }
 
+      if (e.code === "Space" && inPlaceActive) {
+        e.preventDefault();
+        if (!e.repeat) setSpacePeeking(true);
+        return;
+      }
+
       if (e.key === "Escape") {
         e.preventDefault();
         if (e.repeat) return;
         if(menu){setMenu(null);return}
         if (watermarkOpen) {
           setWatermarkOpen(false);
+          return;
+        }
+        if (inPlaceActive && mode === "screenshot") {
+          void invoke("cancel_translation").catch(() => {});
+          clearInPlaceTranslation();
           return;
         }
 
@@ -1747,6 +2023,11 @@ export const OverlayApp: React.FC = () => {
           void handlePinColorSwatch();
           return;
         }
+        if (inPlaceActive && inPlaceBlocks.length > 0) {
+          e.preventDefault();
+          void handlePinInPlace();
+          return;
+        }
         if (selection) {
           e.preventDefault();
           void handlePinSelection();
@@ -1780,7 +2061,11 @@ export const OverlayApp: React.FC = () => {
       }
 
       if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C")) {
-
+        if (inPlaceActive && inPlaceBlocks.length > 0) {
+          e.preventDefault();
+          void handleCopyInPlaceText();
+          return;
+        }
         if (selection) {
           e.preventDefault();
           void handleCopySelection();
@@ -1834,14 +2119,28 @@ export const OverlayApp: React.FC = () => {
       }
     };
 
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpacePeeking(false);
+    };
+    const onBlur = () => setSpacePeeking(false);
+
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
     };
   }, [
     session,
     selection,
     mode,
+    inPlaceActive,
+    inPlaceBlocks,
+    clearInPlaceTranslation,
+    handleCopyInPlaceText,
+    handlePinInPlace,
 
     hoveredStack.length,
 
@@ -1878,6 +2177,7 @@ export const OverlayApp: React.FC = () => {
     }
 
     resetAnnotationState();
+    clearInPlaceTranslation();
 
     const rect: LogicalRect = { x: e.clientX, y: e.clientY, width: 0, height: 0 };
     dragRef.current = {
@@ -1894,6 +2194,10 @@ export const OverlayApp: React.FC = () => {
   const startHandleDrag = (dir: HandleDir, e: React.MouseEvent) => {
     e.stopPropagation();
     if (e.button !== 0 || !selection || annotationTool !== "none") return;
+    if (inPlaceActive) {
+      void invoke("cancel_translation").catch(() => {});
+      clearInPlaceTranslation();
+    }
 
     dragRef.current = {
       kind: dir,
@@ -2331,7 +2635,114 @@ export const OverlayApp: React.FC = () => {
                 <span>
                   {physSel.width} × {physSel.height}
                 </span>
+                {inPlaceActive && (
+                  <>
+                    <span className="text-slate-500">|</span>
+                    {inPlacePhase === "ocr" ? (
+                      <span className="flex items-center gap-1 font-sans text-sky-300">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        离线 OCR 识别中…
+                      </span>
+                    ) : inPlacePhase === "translating" ? (
+                      <span className="flex items-center gap-1 font-sans text-sky-300">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        译文中 {inPlaceDoneIds.length}/{inPlaceBlocks.length} 段 · {inPlaceMeta?.provider || "翻译中"}
+                      </span>
+                    ) : inPlacePhase === "error" ? (
+                      <span className="font-sans text-rose-300">
+                        翻译异常：{inPlaceError}
+                      </span>
+                    ) : (
+                      <span className="font-sans text-emerald-300">
+                        {spacePeeking || inPlaceShowOriginal
+                          ? "透视原图（松开空格恢复译文）"
+                          : `✓ ${inPlaceBlocks.length} 段${inPlaceMeta?.lang ? ` → ${inPlaceMeta.lang}` : ""} · ${inPlaceMeta?.provider || "已翻译"}${inPlaceMeta?.ms ? ` · ${(inPlaceMeta.ms / 1000).toFixed(1)}s` : ""}`}
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
 
+            {/* In-place overlay translated text blocks (1:1 aligned to original screenshot text; Space peeks original) */}
+            {inPlaceActive && physSel && inPlaceBlocks.length > 0 && (
+              <div
+                className={`pointer-events-none absolute inset-0 z-10 overflow-hidden transition-opacity duration-100 ${
+                  inPlaceShowOriginal || spacePeeking ? "opacity-0" : "opacity-100"
+                }`}
+              >
+                {inPlaceBlocks.map((b) => {
+                  const text = (inPlaceTr[b.id] ?? "").trim();
+                  const isWaiting = !text && inPlacePhase === "translating";
+                  const scaleY = selection.height / Math.max(1, physSel.height);
+                  const scaleX = selection.width / Math.max(1, physSel.width);
+                  const padCss = 2;
+                  const leftCss = clamp(b.x * scaleX - padCss, 0, Math.max(0, selection.width - 8));
+                  const topCss = clamp(b.y * scaleY - padCss, 0, Math.max(0, selection.height - 8));
+                  const widthCss = clamp(
+                    b.width * scaleX + padCss * 2 + 4,
+                    16,
+                    Math.max(16, selection.width - leftCss)
+                  );
+                  const heightCss = clamp(
+                    b.height * scaleY + padCss * 2,
+                    12,
+                    Math.max(12, selection.height - topCss)
+                  );
+                  const complexDark =
+                    b.bgColor.startsWith("#") && parseInt(b.bgColor.slice(1, 3), 16) < 128;
+                  const bgStyle = b.isComplexBg
+                    ? complexDark
+                      ? "rgba(15, 23, 42, 0.92)"
+                      : "rgba(248, 250, 252, 0.95)"
+                    : b.bgColor;
+                  const display = text || b.rawText;
+                  const len = Math.max(1, display.length);
+                  const cjkRatio =
+                    (display.match(/[\u4E00-\u9FFF\u3040-\u30FF]/g)?.length ?? 0) / len;
+                  const origPx = Math.max(
+                    10,
+                    (b.fontSizePx ?? b.avgLineHeightPx * 0.66) * scaleY
+                  );
+                  const estSize = Math.sqrt(
+                    Math.max(64, widthCss * heightCss) / (len * (0.58 + cjkRatio * 0.42) * 1.32)
+                  );
+                  const fontCss = clamp(
+                    Math.min(origPx * (cjkRatio > 0.35 ? 0.94 : 1.0), Math.floor(estSize + 1)),
+                    9,
+                    44
+                  );
+                  return (
+                    <div
+                      key={b.id}
+                      className="absolute overflow-hidden rounded-[3px] px-[2px]"
+                      style={{
+                        left: leftCss,
+                        top: topCss,
+                        width: widthCss,
+                        minHeight: heightCss,
+                        maxHeight: Math.max(heightCss, selection.height - topCss),
+                        backgroundColor: bgStyle,
+                        backdropFilter: b.isComplexBg ? "blur(8px)" : undefined,
+                        color: b.textColor,
+                        fontSize: `${fontCss}px`,
+                        fontWeight: b.fontWeight ?? 400,
+                        lineHeight: b.lineCount > 1 ? 1.2 : 1.15,
+                        fontFamily: '"Segoe UI", "Microsoft YaHei UI", sans-serif',
+                        display: "flex",
+                        alignItems: b.lineCount > 1 ? "flex-start" : "center",
+                        wordBreak: "break-word",
+                        whiteSpace: "pre-wrap",
+                      }}
+                    >
+                      {isWaiting ? (
+                        <span className="inline-block h-[0.85em] w-3/4 animate-pulse rounded bg-current opacity-25" />
+                      ) : (
+                        <span>{display}</span>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -2512,11 +2923,152 @@ export const OverlayApp: React.FC = () => {
         </div>
       )}
 
+      {/* In-Place Overlay Translation Capsule Bar */}
+      {selection &&
+        physSel &&
+        !isDragging &&
+        !toast &&
+        inPlaceActive && (() => {
+          const barW = 580;
+          const barH = 44;
+          const monLeft = selectionMonitorRect.x;
+          const monRight = selectionMonitorRect.x + selectionMonitorRect.width;
+          const monTop = selectionMonitorRect.y;
+          const monBottom = selectionMonitorRect.y + selectionMonitorRect.height;
+          const left = clamp(
+            selection.x + selection.width * 0.5 - barW * 0.5,
+            monLeft + 10,
+            Math.max(monLeft + 10, monRight - barW - 10)
+          );
+          const belowY = selection.y + selection.height + 10;
+          const aboveY = selection.y - barH - 10;
+          const top =
+            belowY + barH <= monBottom - 8
+              ? belowY
+              : aboveY >= monTop + 8
+                ? aboveY
+                : Math.max(monTop + 8, monBottom - barH - 10);
+          const showingOrig = inPlaceShowOriginal || spacePeeking;
+          const ready = inPlaceBlocks.length > 0 && inPlacePhase === "done";
+          return (
+            <div
+              className="fixed z-40"
+              style={{ left, top }}
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              <LiquidGlassSurface
+                tier={effectiveGlassTier}
+                cropTexture
+                bgRgba={rgbaRef.current}
+                bgWidth={session?.width}
+                bgHeight={session?.height}
+                rect={{ x: left, y: top, width: barW, height: barH }}
+                viewportWidth={viewportW}
+                viewportHeight={viewportH}
+                className="rounded-2xl border border-white/20 shadow-2xl"
+              >
+                <div className="flex h-[44px] items-center gap-1 whitespace-nowrap px-2.5 text-xs text-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setInPlaceShowOriginal((v) => !v)}
+                    disabled={inPlaceBlocks.length === 0}
+                    title="切换原图/译文（按住空格可瞬时透视原图）"
+                    className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 transition disabled:opacity-40 ${
+                      showingOrig
+                        ? "bg-amber-500/25 text-amber-100"
+                        : "hover:bg-white/15 text-slate-100"
+                    }`}
+                  >
+                    {showingOrig ? <EyeOff size={14} /> : <Eye size={14} />}
+                    <span>{showingOrig ? "原图" : "译文"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleDetachInPlace}
+                    title="弹出独立结果窗（支持大爆炸分词、双语对照与跨窗口复制）"
+                    className="flex items-center gap-1.5 rounded-xl bg-sky-500/20 px-2.5 py-1.5 text-sky-100 transition hover:bg-sky-500/35"
+                  >
+                    <Scissors size={14} />
+                    <span>独立窗/分词</span>
+                  </button>
+
+                  <span className="mx-0.5 h-4 w-px bg-white/15" />
+
+                  <button
+                    type="button"
+                    disabled={inPlaceBlocks.length === 0}
+                    onClick={() => void handleCopyInPlaceText()}
+                    title={showingOrig ? "复制原文 (Ctrl+C)" : "复制译文 (Ctrl+C)"}
+                    className="flex items-center gap-1 rounded-xl px-2 py-1.5 transition hover:bg-white/15 disabled:opacity-40"
+                  >
+                    <Copy size={14} />
+                    <span>{showingOrig ? "复制原文" : "复制译文"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!ready}
+                    onClick={() => void handleCopyInPlaceImage()}
+                    title="复制 1:1 高清译图到剪贴板"
+                    className="flex items-center gap-1 rounded-xl px-2 py-1.5 transition hover:bg-white/15 disabled:opacity-40"
+                  >
+                    <ImageIcon size={14} />
+                    <span>复制译图</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={inPlaceBlocks.length === 0}
+                    onClick={() => void handlePinInPlace()}
+                    title="钉选到桌面（支持一键切换原图/译文，快捷键 T）"
+                    className="flex items-center gap-1 rounded-xl px-2 py-1.5 transition hover:bg-white/15 disabled:opacity-40"
+                  >
+                    <Pin size={14} />
+                    <span>钉选</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={inPlacePhase === "ocr" || inPlacePhase === "translating"}
+                    onClick={() => void runTranslation(selection, undefined, session ?? undefined, { useLlm: true })}
+                    title="使用已配置的大模型进行 AI 精翻"
+                    className="flex items-center gap-1 rounded-xl px-2 py-1.5 text-violet-200 transition hover:bg-violet-500/25 disabled:opacity-40"
+                  >
+                    <Sparkles size={14} />
+                    <span>AI 精翻</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!ready}
+                    onClick={() => void handleSaveInPlaceImage()}
+                    title="保存译图为 PNG"
+                    className="flex h-7 w-7 items-center justify-center rounded-xl transition hover:bg-white/15 disabled:opacity-40"
+                  >
+                    <Download size={14} />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void closeOverlay()}
+                    title="关闭 (Esc)"
+                    className="flex h-7 w-7 items-center justify-center rounded-xl text-rose-300 transition hover:bg-rose-500/20"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              </LiquidGlassSurface>
+            </div>
+          );
+        })()}
+
       {/* Screenshot Capsule Toolbar (only shown in non-translate, non-OCR screenshot mode) */}
       {selection &&
         physSel &&
         !isDragging &&
         !toast &&
+        !inPlaceActive &&
         !sampling&&mode !== "color_picker" && (() => {
           const barTop=capsuleBelow?capsuleTop:capsuleTop+totalBarH-MAIN_BAR_H
           const subTop=barTop+(capsuleBelow?60:-52),propTop=subTop+(showSub?(capsuleBelow?52:-52):0)

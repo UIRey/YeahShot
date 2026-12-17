@@ -24,6 +24,7 @@ import type {
 } from "@/lib/types";
 import { PROMPT_TEMPLATES } from "@/lib/providers";
 import { translatedImage } from "@/lib/translatedImage";
+import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
 import {
   words,
   rangeSelection,
@@ -62,6 +63,7 @@ export function TextFloatApp() {
   const [task, setTask] = useState<Task>(),
     [notice, setNotice] = useState(""),
     [confirmMode, setConfirmMode] = useState<ConfirmMode>("none");
+  useCaptureHotkeys(confirmMode !== "none");
   const current = useRef<Task | undefined>(undefined);
   const view = useRef({ lang: "", compare: false, split: false });
   const recoveryTimer = useRef<number | undefined>(undefined);

@@ -27,13 +27,13 @@ function wrapLines(
 }
 
 export function translatedImage(
-  img: HTMLImageElement,
+  img: HTMLImageElement | HTMLCanvasElement,
   blocks: ParagraphBlock[],
   translations: Record<number, string>,
 ) {
   const off = document.createElement("canvas");
-  off.width = img.naturalWidth;
-  off.height = img.naturalHeight;
+  off.width = img instanceof HTMLCanvasElement ? img.width : img.naturalWidth;
+  off.height = img instanceof HTMLCanvasElement ? img.height : img.naturalHeight;
   const ctx = off.getContext("2d")!;
   ctx.drawImage(img, 0, 0);
   if (off.width === 0 || off.height === 0) return "";
@@ -42,6 +42,14 @@ export function translatedImage(
   for (const block of blocks) {
     const text = (translations[block.id] ?? "").trim() || block.rawText;
     if (!text) continue;
+    if (
+      !Number.isFinite(block.x) ||
+      !Number.isFinite(block.y) ||
+      !Number.isFinite(block.width) ||
+      !Number.isFinite(block.height)
+    ) {
+      continue;
+    }
     const bx = clamp(block.x, 0, Math.max(0, off.width - 1));
     const by = clamp(block.y, 0, Math.max(0, off.height - 1));
     const bw = clamp(Math.max(18, block.width), 1, Math.max(1, off.width - bx));
@@ -53,16 +61,25 @@ export function translatedImage(
     const bgW = Math.min(off.width - bgX, bw + pad * 2 + 4);
     const bgH = Math.min(off.height - bgY, bh + pad * 2);
 
+    const bgColor =
+      typeof block.bgColor === "string" && block.bgColor
+        ? block.bgColor
+        : "#ffffff";
+    const textColor =
+      typeof block.textColor === "string" && block.textColor
+        ? block.textColor
+        : "#0f172a";
+
     const complexDark =
-      block.bgColor.startsWith("#") &&
-      parseInt(block.bgColor.slice(1, 3), 16) < 128;
+      bgColor.startsWith("#") &&
+      parseInt(bgColor.slice(1, 3), 16) < 128;
 
     ctx.save();
     ctx.fillStyle = block.isComplexBg
       ? complexDark
         ? "rgba(15, 23, 42, 0.94)"
         : "rgba(248, 250, 252, 0.96)"
-      : block.bgColor;
+      : bgColor;
     ctx.beginPath();
     ctx.roundRect(bgX, bgY, bgW, bgH, 3);
     ctx.fill();
@@ -73,9 +90,13 @@ export function translatedImage(
     const len = Math.max(1, text.length);
     const cjkRatio =
       (text.match(/[\u4E00-\u9FFF\u3040-\u30FF]/g)?.length ?? 0) / len;
+    const avgLineH =
+      Number.isFinite(block.avgLineHeightPx) && block.avgLineHeightPx > 0
+        ? block.avgLineHeightPx
+        : bh;
     const measuredPx = Math.max(
       10,
-      block.fontSizePx ?? block.avgLineHeightPx * 0.66,
+      block.fontSizePx ?? avgLineH * 0.66,
     );
     let fontPx = clamp(
       Math.round(measuredPx * (cjkRatio > 0.35 ? 0.94 : 1.0)),
@@ -85,6 +106,10 @@ export function translatedImage(
     const minFontPx = Math.min(fontPx, 9);
     const maxW = Math.max(bgW - pad * 2, 24);
     const availH = Math.max(bgH - pad * 2, fontPx);
+    const lineCount =
+      Number.isFinite(block.lineCount) && block.lineCount > 0
+        ? block.lineCount
+        : 1;
 
     let lineH = fontPx * 1.18;
     let wrapped: string[] = [];
@@ -94,8 +119,8 @@ export function translatedImage(
       lineH =
         wrapped.length > 1
           ? clamp(
-              block.lineCount > 1
-                ? (bh - fontPx) / Math.max(1, block.lineCount - 1)
+              lineCount > 1
+                ? (bh - fontPx) / Math.max(1, lineCount - 1)
                 : fontPx * 1.18,
               fontPx * 1.12,
               fontPx * 1.65,
@@ -123,7 +148,7 @@ export function translatedImage(
       }
     }
 
-    ctx.fillStyle = block.textColor;
+    ctx.fillStyle = textColor;
     ctx.textBaseline = "top";
     const totalDrawH =
       wrapped.length <= 1 ? fontPx : (wrapped.length - 1) * lineH + fontPx;
