@@ -1,3 +1,4 @@
+import "@/lib/appearance";
 import {FloatingGlass} from "@/components/glass/FloatingGlass";
 import React from "react";
 import ReactDOM from "react-dom/client";

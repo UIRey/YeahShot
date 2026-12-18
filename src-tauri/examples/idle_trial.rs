@@ -158,15 +158,24 @@ fn exercise(app: AppHandle, keep: bool, delay: Duration, guards: bool) {
         assert!(win.is_visible().unwrap());
         win.eval(r#"const el=document.querySelector("textarea"); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(el,"synthetic-draft");el.dispatchEvent(new Event("input",{bubbles:true}));"#).unwrap();
         check(&win, 3, "document.querySelector('button[title=清空]')");
+        win.eval("document.querySelectorAll('nav button')[1].click()").unwrap();
+        check(&win, 21, "document.querySelector('input[type=text]')");
+        win.eval(r#"const filter=document.querySelector("input[type=text]"); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(filter,"synthetic-filter");filter.dispatchEvent(new Event("input",{bubbles:true}));"#).unwrap();
+        check(&win, 22, "document.querySelector('input[type=text]').value==='synthetic-filter'");
         close(win);
         sleep(delay + Duration::from_millis(850));
+        assert!(app.get_webview_window("settings").is_none(), "draft must survive actual teardown");
         let win = settings(&app, 4);
         check(
             &win,
             5,
             "document.querySelector('textarea').value==='synthetic-draft'",
         );
-        println!("PASS reopen and draft retained");
+        win.eval("document.querySelectorAll('nav button')[1].click()").unwrap();
+        check(&win, 23, "document.querySelector('input[type=text]')?.value==='synthetic-filter'");
+        win.eval("document.querySelectorAll('nav button')[0].click()").unwrap();
+        check(&win, 24, "document.querySelector('textarea').offsetWidth>0");
+        println!("PASS reopen, draft and history filter retained");
         win.eval("document.querySelector('button[title=清空]').click()")
             .unwrap();
         check(&win, 6, "document.querySelector('textarea').value===''");
@@ -181,7 +190,7 @@ fn exercise(app: AppHandle, keep: bool, delay: Duration, guards: bool) {
         assert!(app.get_webview_window("overlay").is_some());
         println!("PASS pending overlay retained");
     }
-    commands::hide_overlay(&app);
+    if !guards { commands::hide_overlay(&app); } // guards must rely on the retry
     *app.state::<AppState>().active_frame.write() = None;
     *app.state::<AppState>().pending_payload.write() = None;
     stage(&app, "hidden");
@@ -330,6 +339,7 @@ fn main() {
             reveal_overlay,
             commands::settings_ready,
             commands::get_settings,
+            commands::query_history,
             commands::get_monitors_info,
             commands::get_hotkey_warnings,
             commands::get_runtime_glass_status,
@@ -337,6 +347,7 @@ fn main() {
             commands::take_workbench_trigger,
             commands::get_pending_capture,
             commands::cancel_translation,
+            idle::take_idle_draft,
             idle::release_clean_settings
         ])
         .on_window_event(yeahshot_lib::handle_window_event)

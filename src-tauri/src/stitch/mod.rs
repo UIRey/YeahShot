@@ -139,6 +139,8 @@ struct PixelObs {
 ///   5. Export-time 64x64 tiled zero-allocation Weighted Inlier-Consensus reconstruction across all
 ///      frames, automatically voting out hover popups, half-loaded tiles, and static overlays.
 pub struct StitchSession {
+    pub hd:bool,
+    pub assist_target:(usize,u32),
     pub mode: StitchMode,
     pub region_x: i32,
     pub region_y: i32,
@@ -1242,8 +1244,8 @@ impl StitchSession {
         let (ds_w, ds_h, ds_gray) = rgba_to_gray_ds(&initial_rgba, region_w, region_h, 4);
         let ds_grad = compute_grad_ds(&ds_gray, ds_w, ds_h);
         let hint = match mode {
-            StitchMode::Scroll1d => "请直接在框内匀速向下滚动，滚完点完成即可".to_string(),
-            StitchMode::Pan2d => "请按住鼠标自由拖动地图/画布，松手停顿片刻更清晰".to_string(),
+            StitchMode::Scroll1d => "向下滚动或选择自动滚动".to_string(),
+            StitchMode::Pan2d => "拖动画布后稍作停留".to_string(),
         };
 
         let mut sess = Self {
@@ -1254,6 +1256,7 @@ impl StitchSession {
             region_h,
             paused: false,
             preview_version: 1,
+            hd:false,assist_target:(0,0),
             last_hint: hint,
             ds_w,
             ds_h,
@@ -1879,14 +1882,14 @@ impl StitchSession {
                 });
                 let motion_transit_safety =
                     self.motion_ticks_since_commit >= 3 && global_mad >= 5.5;
-                if !large_drag_safety && !motion_transit_safety {
+                if self.hd || (!large_drag_safety && !motion_transit_safety) {
                     return Ok(false);
                 }
                 false
             } else {
                 // Scene stopped moving & mouse released: wait 1 settle tick (~120-240ms) for map tiles to sharpen
                 self.stable_ticks = self.stable_ticks.saturating_add(1).min(10);
-                if self.saw_motion_since_commit && self.stable_ticks < 2 {
+                if self.saw_motion_since_commit && self.stable_ticks < (if self.hd {4} else {2}) {
                     return Ok(false);
                 }
                 true
@@ -1936,7 +1939,7 @@ impl StitchSession {
             self.last_gray_ds = cur_ds;
             self.last_grad_ds = cur_grad_ds;
             self.preview_version += 1;
-            self.last_hint = "已用当前高清画面刷新清晰度".to_string();
+            self.last_hint = "已补拍".to_string();
             self.refresh_preview_jpeg();
             return Ok(true);
         }
@@ -1957,7 +1960,7 @@ impl StitchSession {
                 }
             }
             if tex_cells < 32 {
-                self.last_hint = "当前区域纹理过少（纯色/加载中），请拖到有路网或文字处".to_string();
+                self.last_hint = "请移到有文字或图案的位置".to_string();
                 return Ok(false);
             }
         }
@@ -2008,13 +2011,13 @@ impl StitchSession {
             }
         };
 
-        let Some((dx, dy, confidence)) = match_res else {
+        let Some((dx, dy, _confidence)) = match_res else {
             self.consecutive_match_failures = self.consecutive_match_failures.saturating_add(1);
             if self.mode == StitchMode::Pan2d
                 && global_mad > 6.0
                 && (self.consecutive_match_failures >= 2 || (!meta.is_dragging && meta.mouse_prior.is_none()))
             {
-                self.last_hint = "未找到重叠区（可能拖过快或缩放），请拖回已拍区域附近".to_string();
+                self.last_hint = "请移回已拍区域，保留部分重叠".to_string();
             } else {
                 self.last_hint = match self.mode {
                     StitchMode::Scroll1d => "请匀速滚动或慢拖滚动条，保持至少 15% 重叠".to_string(),
@@ -2058,7 +2061,7 @@ impl StitchSession {
             meta.exclude_rect,
         ) else {
             self.consecutive_match_failures = self.consecutive_match_failures.saturating_add(1);
-            self.last_hint = "检测到异常跳变或缩放，已拦截防重影（请慢拖回到重叠区）".to_string();
+            self.last_hint = "请慢慢移回已拍区域，保持缩放比例不变".to_string();
             return Ok(false);
         };
 
@@ -2117,15 +2120,7 @@ impl StitchSession {
         self.last_gx = gx;
         self.last_gy = gy;
         self.preview_version += 1;
-        let tag = if is_settled_frame { "" } else { "·过渡帧" };
-        self.last_hint = format!(
-            "已无缝拼接 {} 帧{}（内点 {:.0}% · {:+},{:+} px）",
-            self.frames.len(),
-            tag,
-            (confidence * 100.0).clamp(0.0, 100.0),
-            dx,
-            dy
-        );
+        self.last_hint = "已拼接，可继续移动".to_string();
         self.refresh_preview_jpeg();
         Ok(true)
     }
@@ -2778,7 +2773,7 @@ impl StitchSession {
                                         [(sy / SHARP_CELL) * cells_x + (sx / SHARP_CELL)]
                                         as u32;
                                     let detail = local_detail_1px(&f.rgba, rw, rh, sx, sy);
-                                    let sharp_mult = if sharp <= 3 { 1 } else { 2 };
+                                    let sharp_mult = if self.hd {1 + sharp.min(32) / 4} else if sharp <= 3 { 1 } else { 2 };
                                     let stab_mult = if f.is_stable { 3 } else { 1 };
                                     let weight = prio.max(1) * sharp_mult * stab_mult;
 
@@ -3564,6 +3559,19 @@ impl StitchSession {
         (out_w as u32, out_h as u32, out_rgba, metrics)
     }
 
+    pub fn detail(&self,x:f64,y:f64)->(Vec<u8>,u32,u32) {
+        let (cw,ch)=(self.canvas_w as usize,self.canvas_h as usize);
+        let (w,h)=(cw.min(960),ch.min(720));
+        let left=((x*cw as f64) as usize).saturating_sub(w/2).min(cw-w);
+        let top=((y*ch as f64) as usize).saturating_sub(h/2).min(ch-h);
+        let mut pixels=Vec::with_capacity(w*h*4);
+        for row in top..top+h {
+            let offset=(row*cw+left)*4;
+            pixels.extend_from_slice(&self.canvas_rgba[offset..offset+w*4]);
+        }
+        (pixels,w as u32,h as u32)
+    }
+
     fn refresh_preview_jpeg(&mut self) {
         if self.mode == StitchMode::Pan2d {
             self.live_crop_analysis = crop_inpaint::analyze_live(
@@ -3918,6 +3926,37 @@ mod tests {
         );
         let (_, ch, _) = sess.final_rgba();
         assert!((ch as i32 - 540).abs() <= 4, "Expected ~540px height, got {ch}");
+    }
+
+    #[test]
+    fn hd_waits_for_settling_even_after_a_large_drag() {
+        let full = make_synthetic_map(900, 800);
+        let first = crop_synthetic(&full, 900, 120, 120, 360, 280);
+        let next = crop_synthetic(&full, 900, 260, 120, 360, 280);
+        let mut sess = StitchSession::new(StitchMode::Pan2d, 0, 0, 360, 280, first);
+        sess.hd = true;
+        let mut meta = StitchFrameMeta {
+            live_stability_gate: true,
+            mouse_prior: Some((140, 0)),
+            is_dragging: true,
+            ..Default::default()
+        };
+        assert!(!sess.process_frame(next.clone(), meta.clone()).unwrap());
+        meta.is_dragging = false;
+        for _ in 0..3 {
+            assert!(!sess.process_frame(next.clone(), meta.clone()).unwrap());
+        }
+        assert!(sess.process_frame(next, meta).unwrap());
+    }
+
+    #[test]
+    fn detail_preserves_pixels_at_canvas_edges() {
+        let full = make_synthetic_map(1000, 780);
+        let expected = crop_synthetic(&full, 1000, 40, 60, 960, 720);
+        let sess = StitchSession::new(StitchMode::Pan2d, 0, 0, 1000, 780, full);
+        let (pixels, w, h) = sess.detail(1., 1.);
+        assert_eq!((w, h), (960, 720));
+        assert!(pixels == expected);
     }
 
     #[test]

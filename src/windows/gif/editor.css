@@ -35,7 +35,7 @@
   position: relative;
   flex: 1;
   overflow: hidden;
-  background: #060a12;
+  background: #121314;
   border-radius: 12px;
 }
 .gifScreen > img {
@@ -57,7 +57,7 @@
   bottom: 5px;
   left: 5px;
   right: 5px;
-  background: #071321db;
+  background: #171819db;
   border-radius: 10px;
   padding: 2px 6px;
   font-variant-numeric: tabular-nums;
@@ -143,7 +143,7 @@
   height: 38px;
   gap: 7px;
   padding: 0 12px;
-  background-color: #07142366;
+  background-color: #16171966;
 }
 .gifField span {
   margin-right: auto;
@@ -276,3 +276,12 @@
   accent-color: #38bdf8;
   margin-top: 8px;
 }
+
+html[data-theme=light] .gifEdit :is(.gifSettings,.gifMeta,.gifRow) :is(button,input,span),
+html[data-theme=light] .gifEdit :is(.gifMeta,.gifSize){color:#253040}
+html[data-theme=light] .gifEdit :is(.gifField,.gifSpeeds,.gifSave,.gifRow>button:not(.glass-btn-sky)){
+  background:#fff;border-color:#1e293b29;
+}
+html[data-theme=light] .gifEdit .gifRow .glass-btn-sky{color:white}
+html[data-theme=light] .gifEdit .gifSpeeds [aria-checked=true]{color:#00598d;background:#0ea5e920}
+html[data-theme=light] .gifEdit :focus-visible{outline-color:#0077ad}

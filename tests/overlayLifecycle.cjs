@@ -195,6 +195,18 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
     }
   };
   const slots=tools().querySelectorAll('button').length
+  const hover=async el=>{el.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));await tick(225)}
+  const escapeMenu=async()=>{window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));await tick()}
+  const mosaicButton=labelled('马赛克')
+  const anchor=mosaicButton.getBoundingClientRect().top
+  await hover(mosaicButton)
+  if(!labelled("消除笔")||mosaicButton.getAttribute("aria-pressed")!=="false"||anchor!==mosaicButton.getBoundingClientRect().top) throw Error("hover: "+[!!labelled("消除笔"),mosaicButton.getAttribute("aria-pressed"),anchor,mosaicButton.getBoundingClientRect().top,tools().innerText])
+  mosaicButton.querySelector("[data-dropdown]").click();await tick()
+  await escapeMenu()
+  if(labelled("消除笔"))throw Error("preview did not close")
+  await hover(labelled("长图"))
+  if(!tools().textContent.includes("全景截图"))throw Error("missing panorama preview")
+  await escapeMenu()
   await press('马赛克')
   noExtraDividers();const mosaic=counts()
   await press('消除笔')

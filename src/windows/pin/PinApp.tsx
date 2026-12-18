@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { currentMonitor } from "@tauri-apps/api/window";
 import { PhysicalSize } from "@tauri-apps/api/dpi";
 import {
   Check,
@@ -14,7 +15,10 @@ import {
 import type { PinMetaDto } from "@/lib/types";
 import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
 
-const TOP_DOCK_PX = 42;
+function margins(dpr:number) {
+  const bar=Math.ceil(34*dpr)
+  return {top:40+bar,bottom:12+bar}
+}
 const MIN_WIN_W_PX = 256;
 
 function clamp(v: number, min: number, max: number): number {
@@ -44,6 +48,7 @@ function computePinFontSize(
 
 export const PinApp: React.FC = () => {
   useCaptureHotkeys();
+  const pixels = useRef<ImageData | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imgContainerRef = useRef<HTMLDivElement | null>(null);
   const [pin, setPin] = useState<PinMetaDto | null>(null);
@@ -51,6 +56,32 @@ export const PinApp: React.FC = () => {
   const [opacity, setOpacity] = useState<number>(1);
   const [showOriginal, setShowOriginal] = useState<boolean>(false);
   const [hovered, setHovered] = useState<boolean>(false);
+  const [dock,setDock]=useState({x:24/(window.devicePixelRatio||1),y:2})
+  const barRef=useRef<HTMLDivElement>(null)
+  useEffect(()=>{
+    if(!hovered || !barRef.current)return
+    let live=true,seq=0
+    const win=getCurrentWebviewWindow()
+    const update=async()=>{
+      const id=++seq
+      const [pos,mon]=await Promise.all([win.outerPosition(),currentMonitor()])
+      const el=barRef.current
+      if(!live||id!==seq||!mon||!el)return
+      const scale=window.devicePixelRatio||1
+      const area=mon.workArea
+      const visibleTop=Math.max(0,(area.position.y-pos.y)/scale)
+      const visibleBottom=Math.min(innerHeight,(area.position.y+area.size.height-pos.y)/scale)
+      const left=Math.max(0,(area.position.x-pos.x)/scale)
+      const right=Math.min(innerWidth,(area.position.x+area.size.width-pos.x)/scale)
+      const lower=innerHeight-margins(scale).bottom/scale+12/scale
+      const y=visibleTop===0?2:lower+el.offsetHeight<=visibleBottom?lower:visibleTop
+      setDock({x:Math.max(0,Math.min(Math.max(24/scale,left),right-el.offsetWidth)),y})
+    }
+    const refresh=()=>void update().catch(()=>{})
+    refresh()
+    const off=Promise.all([win.onMoved(refresh),win.onResized(refresh)])
+    return ()=>{live=false;void off.then(fns=>fns.forEach(fn=>fn()))}
+  },[hovered])
   const [copiedTip, setCopiedTip] = useState<string | null>(null);
   const [clickThrough, setClickThrough] = useState<boolean>(false);
   const [imgCssSize, setImgCssSize] = useState<{ w: number; h: number }>({ w: 1, h: 1 });
@@ -74,7 +105,7 @@ export const PinApp: React.FC = () => {
     let active = true;
     void invoke<PinMetaDto | null>("get_pin_data").then(async (meta) => {
       if (!active || !meta) return;
-      setPin(meta);
+      if (meta.kind === "color") setPin(meta);
 
       if (meta.kind !== "color" && meta.width > 0 && meta.height > 0) {
         try {
@@ -84,14 +115,9 @@ export const PinApp: React.FC = () => {
           if (!res.ok) return;
           const buf = await res.arrayBuffer();
           const rgba = new Uint8ClampedArray(buf);
-          const canvas = canvasRef.current;
-          if (canvas && rgba.length === meta.width * meta.height * 4) {
-            canvas.width = meta.width;
-            canvas.height = meta.height;
-            const ctx = canvas.getContext("2d");
-            if (ctx) {
-              ctx.putImageData(new ImageData(rgba, meta.width, meta.height), 0, 0);
-            }
+          if (active && rgba.length === meta.width * meta.height * 4) {
+            pixels.current = new ImageData(rgba, meta.width, meta.height)
+            setPin(meta)
           }
         } catch (err) {
           console.error("Failed to fetch pin RGBA:", err);
@@ -102,6 +128,15 @@ export const PinApp: React.FC = () => {
       active = false;
     };
   }, []);
+
+  React.useLayoutEffect(()=>{
+    const canvas=canvasRef.current, data=pixels.current
+    if(!canvas||!data)return
+    canvas.width=data.width
+    canvas.height=data.height
+    canvas.getContext("2d")?.putImageData(data,0,0)
+    pixels.current=null
+  },[pin?.id])
 
   const flashTip = (msg: string) => {
     setCopiedTip(msg);
@@ -115,8 +150,8 @@ export const PinApp: React.FC = () => {
     const scaledW = Math.round(pin.width * clamped);
     const scaledH = Math.round(pin.height * clamped);
     const scale = window.devicePixelRatio || 1;
-    const winW = Math.max(Math.ceil(MIN_WIN_W_PX * scale), scaledW);
-    const winH = Math.max(40, scaledH) + Math.max(TOP_DOCK_PX, Math.ceil(32 * scale));
+    const winW = Math.max(Math.ceil(MIN_WIN_W_PX * scale), scaledW+48);
+    const winH = Math.max(40, scaledH) + margins(scale).top + margins(scale).bottom;
     try {
       await getCurrentWebviewWindow().setSize(new PhysicalSize(winW, winH));
     } catch {
@@ -196,7 +231,7 @@ export const PinApp: React.FC = () => {
           backgroundColor: info.hex,
           color: info.textColor,
           opacity,
-        }}
+        } as React.CSSProperties}
         onMouseDown={onDragStart}
         onWheel={onWheel}
         onMouseEnter={() => setHovered(true)}
@@ -250,7 +285,7 @@ export const PinApp: React.FC = () => {
 
   // Image / Dual-layer Translation Pin with EXTERNAL transparent top toolbar dock (NEVER overlaps image!)
   const dpr = window.devicePixelRatio || 1;
-  const dockCssH = TOP_DOCK_PX / dpr;
+  const dockCssH = margins(dpr).top / dpr;
   const naturalCssW = Math.round(pin.width * zoom) / dpr;
   const naturalCssH = Math.round(pin.height * zoom) / dpr;
   const scaleX = imgCssSize.w / Math.max(1, pin.width);
@@ -265,12 +300,13 @@ export const PinApp: React.FC = () => {
     >
       {/* External Transparent Top Dock: floating toolbar lives OUTSIDE above the image! */}
       <div
-        className="flex w-full shrink-0 items-center justify-start bg-transparent pb-1.5"
-        style={{ height: Math.max(32, dockCssH) }}
+        className="relative z-10 w-full shrink-0 bg-transparent"
+        style={{ height: dockCssH }}
         onMouseDown={onDragStart}
       >
         <div
-          className={`flex items-center gap-1 whitespace-nowrap rounded-full border border-white/25 bg-slate-950/88 px-2.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md transition-opacity duration-150 ${
+          ref={barRef} style={{left:dock.x,top:dock.y}}
+          className={`ys-pin-dock absolute flex items-center gap-1 whitespace-nowrap rounded-full border border-white/25 bg-neutral-900/90 px-2.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md transition-opacity duration-150 ${
             hovered ? "opacity-100" : "pointer-events-none opacity-0"
           }`}
           onMouseDown={(e) => e.stopPropagation()}
@@ -347,17 +383,21 @@ export const PinApp: React.FC = () => {
       {/* Pinned Image Surface — 100% unobstructed! */}
       <div
         ref={imgContainerRef}
-        className="relative overflow-hidden rounded-lg border border-sky-400/50 bg-slate-950 shadow-[0_10px_30px_rgba(2,6,23,0.45)]"
+        className={"relative shrink-0 ys-pin-image"+(pin.tack?" ys-framed":"")+(pin.quickPin?" ys-pin-quick":"")}
         style={{
-          width: Math.min(window.innerWidth, Math.max(40, naturalCssW)),
-          height: Math.min(window.innerHeight - Math.max(32, dockCssH), Math.max(24, naturalCssH)),
+          marginLeft:24/dpr,
+          borderRadius:(pin.cornerRadius??0)*zoom/dpr,
+          "--paper-scale":1/dpr,
+          width: Math.min(window.innerWidth-48/dpr, Math.max(1, naturalCssW)),
+          height: Math.min(window.innerHeight - dockCssH-margins(dpr).bottom/dpr, Math.max(1, naturalCssH)),
           opacity,
-        }}
+        } as React.CSSProperties}
         onMouseDown={onDragStart}
         onDoubleClick={() => {
           if (pin.kind === "translate") setShowOriginal((p) => !p);
         }}
       >
+        {pin.tack && <GlassFrame frost={pin.frost} color={pin.tack} width={imgCssSize.w*dpr} height={imgCssSize.h*dpr} radius={(pin.cornerRadius??0)*zoom} />}
         <canvas ref={canvasRef} className="block h-full w-full" />
 
         {pin.kind === "translate" && pin.blocks.length > 0 && (
@@ -438,3 +478,83 @@ export const PinApp: React.FC = () => {
     </div>
   );
 };
+
+// Mask the view through the frame, including the transparent corners.
+function glassTexture(field?:number[]){
+  if(field?.length!==48*32*4)return
+  const c=document.createElement("canvas")
+  c.width=144;c.height=96
+  const ctx=c.getContext("2d")
+  if(!ctx)return
+  const image=ctx.createImageData(c.width,c.height)
+  for(let y=0;y<c.height;y++)for(let x=0;x<c.width;x++){
+    const u=x/(c.width-1),v=y/(c.height-1)
+    // At the bevel the reflected colour folds back toward the image centre.
+    const bend=(t:number)=>t+.16*((1-t)**12-t**12)
+    const sx=bend(u)*47,sy=bend(v)*31
+    const i=Math.floor(sx),j=Math.floor(sy),dx=sx-i,dy=sy-j
+    for(let k=0;k<3;k++){
+      const row=(n:number)=>field[4*(n*48+i)+k]*(1-dx)+field[4*(n*48+i+1)+k]*dx
+      image.data[4*(y*c.width+x)+k]=row(j)*(1-dy)+row(j+1)*dy
+    }
+    image.data[4*(y*c.width+x)+3]=255
+  }
+  ctx.putImageData(image,0,0)
+  return c.toDataURL()
+}
+function GlassFrame({width:w,height:h,radius,color,frost}:{width:number;height:number;radius:number;color:string;frost?:number[]}){
+  const texture=React.useMemo(()=>glassTexture(frost),[frost])
+  const r=Math.min(w/2,h/2,radius)
+  const outer=r+5.5
+  return <>
+    <svg className="ys-mat" aria-hidden viewBox={[-6,-24,w+12,h+30].join(' ')} preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="glass-tint" x2="0" y2="1">
+          <stop stopColor="var(--mat-top)" />
+          <stop offset={24/(h+30)} stopColor="var(--mat-base)" />
+          <stop offset="1" stopColor="var(--mat-base)" />
+        </linearGradient>
+        <clipPath id="outer-frame"><rect x="-5.5" y="-23.5" width={w+11} height={h+29} rx={outer}/></clipPath>
+        <mask id="glass-outside" maskUnits="userSpaceOnUse" x="-6" y="-24" width={w+12} height={h+30}>
+          <rect x="-6" y="-24" width={w+12} height={h+30} fill="white"/>
+          <rect width={w} height={h} rx={r} fill="black"/>
+        </mask>
+      </defs>
+      <g mask="url(#glass-outside)" clipPath="url(#outer-frame)" opacity=".985">
+        <rect x="-5.5" y="-23.5" width={w+11} height={h+29} rx={outer} fill="url(#glass-tint)" stroke="white" strokeOpacity=".54"/>
+        {texture&&<image href={texture} x="-6" y="-24" width={w+12} height={h+30} preserveAspectRatio="none" opacity=".29"/>}
+        <rect x="-5" y="-23" width={w+10} height={h+28} rx={outer-.5} fill="none" stroke="white" strokeOpacity=".54"/>
+        <rect x="-.5" y="-.5" width={w+1} height={h+1} rx={r+.5} fill="none" stroke="white" strokeOpacity=".23"/>
+      </g>
+    </svg>
+    <svg aria-hidden className="ys-tack" viewBox="-26 -56 52 56" style={{color}}>
+      <defs>
+        <linearGradient id="pin-shape">
+          <stop stopColor="#fff" stopOpacity=".32"/>
+          <stop offset=".24" stopColor="#fff" stopOpacity=".58"/>
+          <stop offset=".45" stopColor="#fff" stopOpacity="0"/>
+          <stop offset="1" stopColor="#000" stopOpacity=".38"/>
+        </linearGradient>
+        <radialGradient id="pin-cap" cx=".30" cy=".22" r=".82">
+          <stop stopColor="white" stopOpacity=".85"/>
+          <stop offset=".48" stopColor="white" stopOpacity=".1"/>
+          <stop offset="1" stopOpacity=".2"/>
+        </radialGradient>
+      </defs>
+      <ellipse cx="-7" cy="-9" rx="9" ry="2.8" fill="#0005" style={{filter:'blur(2px)'}}/>
+      <g transform="translate(-4 -5) rotate(25)" fill="currentColor">
+        <path d="M0 0 L-1.5 -11 H1.5Z" fill="#646669"/>
+        <ellipse cy="-9" rx="10" ry="5"/>
+        <ellipse cy="-9" rx="10" ry="5" fill="#0006"/>
+        <ellipse cy="-10.6" rx="10" ry="5"/>
+        <ellipse cy="-10.6" rx="10" ry="5" fill="url(#pin-cap)"/>
+        <path id="pin-neck" d="M-7 -10 Q-3 -17 -5 -23 H5 Q3 -17 7 -10 Q0 -5 -7 -10"/>
+        <use href="#pin-neck" fill="url(#pin-shape)"/>
+        <ellipse cy="-22" rx="8" ry="5.6"/>
+        <ellipse cy="-22" rx="8" ry="5.6" fill="#0006"/>
+        <ellipse cy="-24" rx="8" ry="5.6"/>
+        <ellipse cy="-24" rx="8" ry="5.6" fill="url(#pin-cap)"/>
+      </g>
+    </svg>
+  </>
+}

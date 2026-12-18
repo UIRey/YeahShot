@@ -18,7 +18,21 @@ import {
 import { PROMPT_TEMPLATES } from "@/lib/providers";
 import type { ClipboardSnapshotDto, WorkbenchTranslateResult } from "@/lib/types";
 
+export interface WorkbenchDraft {
+  targetLang: string;
+  promptId: string;
+  useVlm: boolean;
+  useLlm: boolean;
+  inputText: string;
+  imagePreviewUrl: string | null;
+  imageLabel: string;
+  result: WorkbenchTranslateResult | null;
+  errorMsg: string | null;
+  explainText: string | null;
+}
+
 interface WorkbenchPanelProps {
+  draft: React.MutableRefObject<WorkbenchDraft | null>;
   defaultTargetLang: string;
   defaultPromptTemplateId: string;
   vlmEnabled: boolean;
@@ -34,44 +48,41 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
   clipboardTriggerSeq,
   handledClipboardSeq,
   canRelease,
+  draft,
 }) => {
-  const [targetLang, setTargetLang] = useState(defaultTargetLang || "auto");
-  const [promptId, setPromptId] = useState(defaultPromptTemplateId || "general");
-  const [useVlm, setUseVlm] = useState(false);
-  const [useLlm, setUseLlm] = useState(false);
+  const saved = draft.current;
+  const [targetLang, setTargetLang] = useState(saved?.targetLang ?? (defaultTargetLang || "auto"));
+  const [promptId, setPromptId] = useState(saved?.promptId ?? (defaultPromptTemplateId || "general"));
+  const [useVlm, setUseVlm] = useState(saved?.useVlm ?? false);
+  const [useLlm, setUseLlm] = useState(saved?.useLlm ?? false);
 
   const requestId = React.useRef(0);
   const [importing, setImporting] = useState(0);
-  const [inputText, setInputText] = useState("");
-  const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
-  const [imageLabel, setImageLabel] = useState<string>("");
+  const [inputText, setInputText] = useState(saved?.inputText ?? "");
+  const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(saved?.imagePreviewUrl ?? null);
+  const [imageLabel, setImageLabel] = useState<string>(saved?.imageLabel ?? "");
   const [isDragOver, setIsDragOver] = useState(false);
 
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<WorkbenchTranslateResult | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [result, setResult] = useState<WorkbenchTranslateResult | null>(saved?.result ?? null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(saved?.errorMsg ?? null);
 
   const [explaining, setExplaining] = useState(false);
-  const [explainText, setExplainText] = useState<string | null>(null);
+  const [explainText, setExplainText] = useState<string | null>(saved?.explainText ?? null);
   const [copiedFlag, setCopiedFlag] = useState(false);
 
+  const defaults = React.useRef({ defaultTargetLang, defaultPromptTemplateId });
   useEffect(() => {
-    setTargetLang(defaultTargetLang || "auto");
-  }, [defaultTargetLang]);
+    if (defaults.current.defaultTargetLang !== defaultTargetLang) setTargetLang(defaultTargetLang || "auto");
+    if (defaults.current.defaultPromptTemplateId !== defaultPromptTemplateId) setPromptId(defaultPromptTemplateId || "general");
+    defaults.current = { defaultTargetLang, defaultPromptTemplateId };
+  }, [defaultTargetLang, defaultPromptTemplateId]);
 
-  useEffect(() => {
-    setPromptId(defaultPromptTemplateId || "general");
-  }, [defaultPromptTemplateId]);
-
-  // Only a pristine workbench may be discarded. Keep in-flight native
-  // dialogs and file readers alive even before they populate React state.
   React.useLayoutEffect(() => {
-    canRelease.current =
-      !inputText && !imagePreviewUrl && !imageLabel && !isDragOver && !busy &&
-      !result && !errorMsg && !explaining && !explainText && !copiedFlag &&
-      !useVlm && targetLang === (defaultTargetLang || "auto") &&
-      promptId === (defaultPromptTemplateId || "general") &&
-      clipboardTriggerSeq === handledClipboardSeq.current && importing === 0;
+    draft.current = { targetLang, promptId, useVlm, useLlm, inputText, imagePreviewUrl,
+      imageLabel, result, errorMsg, explainText };
+    canRelease.current = !busy && !explaining && !isDragOver && importing === 0 &&
+      clipboardTriggerSeq === handledClipboardSeq.current;
     return () => { canRelease.current = false; };
   });
 
@@ -388,7 +399,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
                   className="flex items-center gap-1 rounded-lg border border-violet-400/35 bg-violet-500/20 px-2.5 py-1 text-[11px] text-violet-200 hover:bg-violet-500/35"
                 >
                   <ScanEye className="h-3 w-3" />
-                  <span>VLM 视觉重译</span>
+                  <span>视觉翻译</span>
                 </button>
                 <button
                   type="button"
@@ -469,7 +480,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
               }
             }}
             placeholder="在此输入或粘贴需要翻译的文本（Ctrl+Enter 快捷翻译，也支持 Ctrl+V 直接粘贴图片）..."
-            className="min-h-[168px] flex-1 resize-none rounded-xl border border-white/[0.06] bg-[#070B14] p-3 text-[13px] leading-relaxed text-slate-100 outline-none focus:border-sky-400/50"
+            className="min-h-[168px] flex-1 resize-none rounded-xl border border-white/[0.06] bg-[#161719] p-3 text-[13px] leading-relaxed text-slate-100 outline-none focus:border-sky-400/50"
           />
         </div>
 
@@ -536,7 +547,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
             </div>
           </div>
 
-          <div className="min-h-[168px] flex-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#070B14] p-3 text-[13px] leading-relaxed text-slate-100">
+          <div className="min-h-[168px] flex-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#161719] p-3 text-[13px] leading-relaxed text-slate-100">
             {busy ? (
               <div className="flex h-full items-center justify-center gap-2 text-xs text-sky-300">
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -567,7 +578,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
           <div className="mb-1.5 flex items-center justify-between">
             <span className="flex items-center gap-1.5 text-xs font-medium text-violet-200">
               <BookOpen className="h-3.5 w-3.5" />
-              AI 语境释义
+              解释
             </span>
             <button
               type="button"

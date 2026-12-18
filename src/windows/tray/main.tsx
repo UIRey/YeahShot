@@ -1,3 +1,4 @@
+import "@/lib/appearance";
 import { FloatingGlass } from "@/components/glass/FloatingGlass";
 import { useEffect, useState, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -83,7 +84,7 @@ function TrayMenuApp() {
     const items=bottom?[
       ["folder","截图目录",FolderOpen],["general","偏好设置",Settings],["quit","退出",Power]
     ] as const:[
-      ["history","历史库",History],["home","工作台",LayoutGrid],["clipboard","剪贴板",Clipboard]
+      ["history","历史记录",History],["home","工作台",LayoutGrid],["clipboard","剪贴板",Clipboard]
     ] as const;
     return <div className="grid grid-cols-3 gap-1.5">{items.map(([key,label,Icon])=>
       <button key={key} onClick={()=>run(key)} className={"flex items-center justify-center gap-1 whitespace-nowrap border border-white/10 text-xs transition active:bg-sky-500/25 "+(bottom?"h-8 bg-white/[.045] text-slate-200 ":"h-[34px] bg-white/[.085] ")+(key==="quit"?"hover:text-red-300":"")}>
@@ -95,7 +96,7 @@ function TrayMenuApp() {
       <header className="flex items-center gap-[9px] mt-0.5 mb-1.5">
         <img src={new URL("../../../src-tauri/icons/128x128.png",import.meta.url).href} alt="" className="size-[34px]"/>
         <div className="flex-1"><strong className="text-[15px] font-semibold leading-5">YeahShot</strong>
-          <div className="text-slate-300 text-[11px] whitespace-nowrap">{s.private?"无痕模式 · 不留记录":"就绪 · 截图与翻译助手"}</div>
+          <div className="text-slate-300 text-[11px] whitespace-nowrap">{s.private?"无痕模式 · 不留记录":"就绪"}</div>
         </div>
         <button className="h-8 w-[90px] bg-sky-500/25 border border-sky-300/35 text-sky-100 font-medium" onClick={()=>run("home")}>打开主界面</button>
       </header>

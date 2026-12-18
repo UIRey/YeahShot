@@ -4,10 +4,12 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <style>
-      html,body,#root{margin:0;min-height:100%;background:#070b14;color:#cbd5e1;color-scheme:dark}
+      html,body,#root{margin:0;min-height:100%;background:#222323;color:#f4f5f6;color-scheme:dark}
       #boot{height:100vh;display:grid;place-content:center;text-align:center;font:14px "Segoe UI","Microsoft YaHei UI",sans-serif}
       #boot button{color:#7dd3fc;background:#16243a;border:1px solid #344760;margin:auto;padding:7px 18px;border-radius:10px}
     </style>
+    <style>html[data-theme=light],html[data-theme=light] body,html[data-theme=light] #root{background:#f8f9fa;color:#191c1f}</style>
+    <script>const mode=localStorage.getItem("yeahshot.appearance");document.documentElement.dataset.theme=mode==="light"||(!["dark","light"].includes(mode)&&matchMedia("(prefers-color-scheme: light)").matches)?"light":"dark"</script>
     <title>YeahShot — 截图翻译工具</title>
   </head>
   <body class="bg-slate-950 text-slate-100 antialiased selection:bg-sky-500/30">

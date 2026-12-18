@@ -653,7 +653,7 @@ pub fn present_settings(app: &AppHandle) {
         if let Some(config) = app.config().app.windows.iter().find(|w| w.label == "settings") {
             match WebviewWindowBuilder::from_config(&app, config).and_then(|b| b.visible(false).build()) {
                 Ok(win) => {
-                    apply_dark_dwm_titlebar(&win); app.state::<AppState>().idle.restore(&win);
+                    sync_titlebar(&win); app.state::<AppState>().idle.restore(&win);
                     settings_watchdog(&app);
                 }
                 Err(err) => {
@@ -1988,6 +1988,7 @@ pub async fn create_pin_window(
     width: u32,
     height: u32,
     annotated_png_base64: Option<String>,
+    corner_radius: Option<u32>,
     blocks: Option<Vec<ParagraphBlock>>,
     translations: Option<HashMap<usize, String>>,
     color_info: Option<ColorPinInfo>,
@@ -2017,7 +2018,7 @@ pub async fn create_pin_window(
             let (cx, cy) = capture::get_cursor_physical_pos();
             let data = PinData {
                 id: label.clone(),
-                kind: PinKind::Color,
+                kind: PinKind::Color, tack:None, corner_radius:0,
                 width: 248,
                 height: 156,
                 rgba: Vec::new(),
@@ -2044,6 +2045,8 @@ pub async fn create_pin_window(
             let sy = frame.origin_y + y as i32;
             let data = PinData {
                 id: label.clone(),
+                corner_radius:corner_radius.unwrap_or_default().min(cw.min(ch)/2),
+                tack:crate::pin::tack::reserve(state.settings.read().paper_pins),
                 kind,
                 width: cw,
                 height: ch,
@@ -2060,7 +2063,8 @@ pub async fn create_pin_window(
 
     let scale = app.monitor_from_point(screen_x as f64, screen_y as f64)
         .ok().flatten().map(|m| m.scale_factor()).unwrap_or(1.0);
-    let dock = 42u32.max((32.0 * scale).ceil() as u32);
+    let bar = (34.0 * scale).ceil() as u32;
+    let dock = 40 + bar;
     let min_width = (256.0 * scale).ceil() as u32;
 
     let (win_x, win_y, win_w, win_h, is_color) = match pin_data.kind {
@@ -2069,10 +2073,10 @@ pub async fn create_pin_window(
             (win_h as f64 * scale).round() as u32, true,
         ),
         _ => (
-            screen_x,
+            screen_x.saturating_sub(24),
             screen_y.saturating_sub(dock as i32),
-            win_w.max(min_width),
-            win_h + dock,
+            (win_w+48).max(min_width),
+            win_h + dock + 12 + bar,
             false,
         ),
     };
@@ -2151,7 +2155,7 @@ pub fn copy_pin_image(window: tauri::WebviewWindow, state: State<'_, AppState>) 
 
 async fn try_native_picture(app: &AppHandle, pin: &Arc<PinData>, origin: Option<(i32, i32)>) -> bool {
     #[cfg(windows)]
-    if matches!(pin.kind, PinKind::Image)
+    if matches!(pin.kind, PinKind::Image) && pin.corner_radius == 0
         && std::env::var("YEAHSHOT_NATIVE_IMAGES").as_deref() != Ok("0")
     {
         let data = Arc::clone(pin);
@@ -2234,7 +2238,7 @@ pub async fn open_search_popup(app: AppHandle, url: String, title: Option<String
         .build()
         .map_err(|e| format!("Failed to open search popup: {e}"))?;
 
-    apply_dark_dwm_titlebar(&popup); let _ = popup.show();
+    sync_titlebar(&popup); let _ = popup.show();
     let _ = popup.set_focus();
     Ok(())
 }
@@ -2279,7 +2283,7 @@ fn resolve_llm_for_request(
         || (api_key.trim().is_empty() && !is_local)
     {
         return Err(
-            "尚未配置大模型 API Key，请先在「设置 → 翻译引擎」勾选启用 AI 精翻并填入 API Key（如 DeepSeek / 智谱 / 本地 Ollama）。"
+            "请在「翻译与视觉」中配置 AI 精翻。"
                 .to_string(),
         );
     }
@@ -2374,7 +2378,7 @@ pub async fn explain_text_snippet(
         settings.api_base_url.contains("127.0.0.1") || settings.api_base_url.contains("localhost");
 
     if settings.provider_id == "builtin_free" || (api_key.trim().is_empty() && !is_local_llm) {
-        return Err("AI 深度释义需要配置任意大模型 API Key（如 DeepSeek / 智谱 / 本地 Ollama），请在「设置 → 翻译引擎」中填入后即可使用。".to_string());
+        return Err("请在「翻译与视觉」中配置 AI 精翻后再试。".to_string());
     }
 
     translate::explain_snippet(
@@ -2392,7 +2396,7 @@ fn can_use_vlm(settings: &AppSettings) -> Result<(String, String, String), Strin
     let base = settings.vlm_base_url.trim().to_string();
     let model = settings.vlm_model.trim().to_string();
     if base.is_empty() || model.is_empty() {
-        return Err("请先在「设置 → 翻译引擎 → VLM 视觉模型兜底」中配置视觉模型地址与名称（如 Qwen-VL / GLM-4V / GPT-4o / Gemini）。".to_string());
+        return Err("请在「翻译与视觉」中设置视觉翻译服务。".to_string());
     }
     let key = settings.decrypted_vlm_api_key().unwrap_or_default();
     let is_local = base.contains("127.0.0.1") || base.contains("localhost");
@@ -3870,6 +3874,7 @@ pub fn window_destroyed_with_handle(app: &AppHandle, label: &str, handle: Option
 }
 
 mod hud;
+pub mod assist;
 mod guides;
 
 fn close_stitch_windows(app: &AppHandle) {
@@ -4035,7 +4040,8 @@ pub async fn start_stitch_session(
     let cancel = CancellationToken::new();
     *state.stitch_cancel.write() = Some(cancel.clone());
     crate::glass::prepare(&hud_win);
-    if parsed_mode == StitchMode::Pan2d && !hud::exclude(&hud_win, true) {
+    // Opt in only: system-wide capture exclusion can interrupt external recorders.
+    if parsed_mode == StitchMode::Pan2d && std::env::var("YEAHSHOT_STITCH_AFFINITY").as_deref()==Ok("1") && !hud::exclude(&hud_win, true) {
         tracing::warn!("Panorama HUD exclusion unavailable; using geometric mask");
     }
     let _ = hud_win.show();
@@ -4089,6 +4095,8 @@ pub async fn start_stitch_session(
                     if dx != 0 || dy != 0 {
                         m_dx.fetch_add(dx, Ordering::Relaxed);
                         m_dy.fetch_add(dy, Ordering::Relaxed);
+                        let overlap=(1.-(m_dx.load(Ordering::Relaxed) as f32 / cw as f32).abs()).max(0.)*(1.-(m_dy.load(Ordering::Relaxed) as f32 / ch as f32).abs()).max(0.);
+                        let _=m_app.emit_to(&m_hud_label,"stitch-overlap",(overlap*100.) as u32);
                         last_cx = cx;
                         last_cy = cy;
                     }
@@ -4096,6 +4104,7 @@ pub async fn start_stitch_session(
                     if tracking_stroke {
                         tracking_stroke = false;
                         m_active.store(false, Ordering::Relaxed);
+                        let _=m_app.emit_to(&m_hud_label,"stitch-overlap",101u32);
                     }
                 }
                 prev_down = down;
@@ -4109,6 +4118,7 @@ pub async fn start_stitch_session(
         tokio::time::sleep(std::time::Duration::from_millis(220)).await;
         let mut last_emitted_hint = String::new();
         let mut stale_drag_ticks: u8 = 0;
+        let mut masked = false;
 
         loop {
             if cancel.is_cancelled() {
@@ -4155,6 +4165,10 @@ pub async fn start_stitch_session(
                 continue;
             };
 
+            if masked != exclude_rect.is_some() {
+                masked = exclude_rect.is_some();
+                let _ = hud_win.emit("stitch-masked", masked);
+            }
             let (accepted, status_update) = {
                 let st = bg_app.state::<AppState>();
                 let mut guard = st.stitch.write();
@@ -4431,10 +4445,10 @@ pub async fn finish_stitch(
             let preview_h = ((ch as f64) * (preview_w as f64 / cw.max(1) as f64))
                 .round()
                 .clamp(120.0, 720.0) as u32;
-            const PIN_TOP_DOCK: u32 = 42;
+            const PIN_VERTICAL_MARGIN: u32 = 120;
             let data = PinData {
                 id: label.clone(),
-                kind: PinKind::Image,
+                kind: PinKind::Image, corner_radius:0, tack:crate::pin::tack::reserve(state.settings.read().paper_pins),
                 width: cw,
                 height: ch,
                 rgba,
@@ -4456,7 +4470,7 @@ pub async fn finish_stitch(
                     .shadow(false)
                     .resizable(true)
                     .center()
-                    .inner_size(preview_w.max(260) as f64, (preview_h + PIN_TOP_DOCK) as f64)
+                    .inner_size((preview_w+48).max(260) as f64, (preview_h + PIN_VERTICAL_MARGIN) as f64)
                     .build()
                     .inspect_err(|_| { state.pins.write().remove(&label); })
                     .map_err(|e| format!("创建贴图窗失败: {e}"))?;
@@ -5454,11 +5468,26 @@ mod v29_collage_tests {
 // ============================================================================
 pub mod text_task;
 
-pub(crate) fn apply_dark_dwm_titlebar(win:&tauri::WebviewWindow) {
+pub(crate) static LIGHT_UI: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub fn sync_appearance(window:tauri::WebviewWindow,light:bool){
+    if !matches!(window.label(),"settings"|"overlay"|"tray-menu"|"clipboard-popup"|"text-float") && !window.label().starts_with("pin-"){return}
+    let changed=LIGHT_UI.swap(light,Ordering::Relaxed)!=light;
+    for label in ["settings","search-popup"] {
+        if let Some(w)=window.app_handle().get_webview_window(label){sync_titlebar(&w);}
+    }
+    #[cfg(windows)]
+    if changed {let _=window.run_on_main_thread(crate::pin::paper::update_theme);}
+}
+
+pub(crate) fn sync_titlebar(win:&tauri::WebviewWindow) {
     #[cfg(windows)]
     if let Ok(raw)=win.hwnd(){
         use windows::Win32::{Foundation::HWND,Graphics::Dwm::{DwmSetWindowAttribute,DWMWINDOWATTRIBUTE}};
-        for (id,value) in [(20,1u32),(34,0x004E3424),(35,0x0020110A),(36,0x00F0E8E2)]{
+        let light=LIGHT_UI.load(Ordering::Relaxed);
+        let (base,ink)=if light{(0x00faf9f8,0x001f1c19)}else{(0x00232322,0x00f6f5f4)};
+        for (id,value) in [(20,(!light) as u32),(34,base),(35,base),(36,ink)]{
             unsafe { let _=DwmSetWindowAttribute(HWND(raw.0),DWMWINDOWATTRIBUTE(id),(&value as *const u32).cast(),4); }
         }
     }
@@ -5468,7 +5497,7 @@ pub(crate) fn show_clipboard_pin(app:&AppHandle,data:Arc<PinData>)->Result<(),St
     let id=NEXT_PIN_ID.fetch_add(1,Ordering::Relaxed);
     let label=format!("pin-{id}");
     let ratio=(960./data.width as f64).min(680./data.height as f64).min(1.);
-    let size=((data.width as f64*ratio).max(260.),data.height as f64*ratio+42.);
+    let size=((data.width as f64*ratio+48.).max(260.),data.height as f64*ratio+120.);
     let state=app.state::<AppState>();
     let mut pin=Arc::unwrap_or_clone(data);
     pin.id=label.clone();

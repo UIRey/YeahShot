@@ -1,5 +1,6 @@
+import {appearance,chooseAppearance} from "@/lib/appearance"
 import {ClipboardList} from "lucide-react";
-import {ClipboardPanel} from "@/components/clipboard/ClipboardPanel";
+import {ClipboardPanel, type ClipboardFilters} from "@/components/clipboard/ClipboardPanel";
 import { formatKeyEventToShortcut } from "@/lib/shortcut";
 import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
 import React, { useCallback, useEffect, useRef, useState } from "react";
@@ -45,8 +46,8 @@ import {
   PROMPT_TEMPLATES,
   VLM_PROVIDER_PRESETS,
 } from "@/lib/providers";
-import { WorkbenchPanel } from "@/components/workbench/WorkbenchPanel";
-import { HistoryPanel } from "@/components/history/HistoryPanel";
+import { WorkbenchPanel, type WorkbenchDraft } from "@/components/workbench/WorkbenchPanel";
+import { HistoryPanel, type HistoryFilters } from "@/components/history/HistoryPanel";
 import type {
   ApiTestResult,
   ColorFormat,
@@ -62,6 +63,12 @@ import type {
   UpdateSettingsPayload,
 } from "@/lib/types";
 
+type IdleDraft = {
+  workbench: WorkbenchDraft | null;
+  history: HistoryFilters | null;
+  clipboard: ClipboardFilters | null;
+};
+
 type SettingsTab = "home" | "clipboard" | "history" | "model" | "general";
 
 export const SettingsApp: React.FC = () => {
@@ -70,6 +77,7 @@ export const SettingsApp: React.FC = () => {
   const [settings, setSettings] = useState<SettingsDto | null>(null);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [theme,setTheme]=useState(appearance)
   const [glassStatus, setGlassStatus] = useState<RuntimeGlassStatus | null>(null);
 
   const [apiKeyInput, setApiKeyInput] = useState("");
@@ -104,7 +112,14 @@ export const SettingsApp: React.FC = () => {
     | null
   >(null);
 
+  const activeTabRef = useRef(activeTab);
+  React.useLayoutEffect(() => { activeTabRef.current = activeTab; }, [activeTab]);
   const persisted = useRef<SettingsDto | null>(null);
+  const draft = useRef<WorkbenchDraft | null>(null);
+  const historyFilters = useRef<HistoryFilters | null>(null);
+  const clipboardFilters = useRef<ClipboardFilters | null>(null);
+  const pickingDirectory = useRef(false);
+  const restore = useRef<Promise<IdleDraft | null> | null>(null);
   const workbenchIdle = useRef(false);
   const cleanTab = useRef<SettingsTab|null>(null);
   const panelIdle = useRef(false);
@@ -113,7 +128,7 @@ export const SettingsApp: React.FC = () => {
       !!settings && settings === persisted.current &&
       !apiKeyInput && !clearApiKey && !vlmApiKeyInput && !clearVlmApiKey &&
       !newProfileName && !saving && !testingApi && !testingVlm && !downloadingTier && !ocrBusyTier &&
-      !apiTestResult && !vlmTestResult && !recordingField && !statusMsg ? activeTab : null;
+      !recordingField ? activeTab : null;
     return () => { cleanTab.current = null; };
   });
 
@@ -121,11 +136,14 @@ export const SettingsApp: React.FC = () => {
     let active = true;
     const check = listen<number>("settings-idle-check", ({ payload }) => {
       const tab=cleanTab.current;
-      if (!active || !tab) return;
-      const idle=tab==="home"?workbenchIdle.current:tab==="history"||tab==="clipboard"?panelIdle.current:true;
-      if (idle) {
-        void invoke("release_clean_settings", { ticket: payload, tab });
-      }
+      if (!active || !tab || pickingDirectory.current) return;
+      if (!workbenchIdle.current || ((tab === "history" || tab === "clipboard") && !panelIdle.current)) return;
+      const snapshot: IdleDraft = {
+        workbench: draft.current,
+        history: tab === "history" ? historyFilters.current : null,
+        clipboard: tab === "clipboard" ? clipboardFilters.current : null,
+      };
+      void invoke("release_clean_settings", { ticket: payload, tab, draft: snapshot });
     });
     const hidden = listen("settings-hidden", () => {
       if (active) setRecordingField(null);
@@ -164,11 +182,19 @@ export const SettingsApp: React.FC = () => {
     void invoke<OcrModelsStatusDto | null>("get_ocr_models_status").then(m => { if (current() && m && Array.isArray(m.tiers)) setOcrModels(m) }).catch(() => {});
     let timeout = 0;
     try {
-      const s = await Promise.race([
-        invoke<SettingsDto>("get_settings"),
+      // Reuse the same read across StrictMode effects. Never persist workbench content to disk.
+      restore.current ??= invoke<IdleDraft | null>("take_idle_draft").catch(() => null);
+      const [s, saved] = await Promise.race([
+        Promise.all([invoke<SettingsDto>("get_settings"), restore.current]),
         new Promise<never>((_, reject) => { timeout = window.setTimeout(() => reject(new Error("timeout")), 5000); })
       ]);
       if (!current()) return;
+      if (!persisted.current && saved) {
+        draft.current = saved.workbench;
+        historyFilters.current = saved.history;
+        clipboardFilters.current = saved.clipboard;
+      }
+      restore.current = Promise.resolve(null);
       setProxyEnabled(Boolean(s.proxyUrl?.trim()));
       setProfilesExpanded(Boolean(s.modelProfiles?.length));
       setLlmDetailsExpanded(s.providerId !== "builtin_free" && !s.hasApiKey);
@@ -220,7 +246,13 @@ export const SettingsApp: React.FC = () => {
 
 
   useEffect(()=>{
-    const go=()=>invoke<SettingsTab|null>("take_tab").then(tab=>{if(tab==="history")refreshHistory(v=>v+1);if(tab)setActiveTab(tab)});
+    const go = () => invoke<SettingsTab | null>("take_tab").then(tab => {
+      if (tab === "history") {
+        if (activeTabRef.current === "history") historyFilters.current = null;
+        refreshHistory(v => v + 1);
+      }
+      if (tab) setActiveTab(tab);
+    });
     const nav=listen("navigate-tab",go);
     void nav.then(go).catch(()=>{});
     const update=listen("settings-updated",async()=>{
@@ -280,7 +312,7 @@ export const SettingsApp: React.FC = () => {
         vlmApiKeyPlain: vlmApiKeyInput.trim() ? vlmApiKeyInput.trim() : undefined,
         clearVlmApiKey,
         vlmMaxEdgePx: settings.vlmMaxEdgePx,
-        incognitoMode: settings.incognitoMode, clipboardHistoryEnabled:settings.clipboardHistoryEnabled,clipboardLimit:settings.clipboardLimit,clipboardMb:settings.clipboardMb,
+        incognitoMode: settings.incognitoMode, paperPins:settings.paperPins, clipboardHistoryEnabled:settings.clipboardHistoryEnabled,clipboardLimit:settings.clipboardLimit,clipboardMb:settings.clipboardMb,
         historyMaxMb: settings.historyMaxMb,
         historyRetentionDays: settings.historyRetentionDays,
         strictHotkeyHook: settings.strictHotkeyHook,
@@ -300,7 +332,7 @@ export const SettingsApp: React.FC = () => {
       setClearVlmApiKey(false);
       const gs = await invoke<RuntimeGlassStatus>("get_runtime_glass_status");
       setGlassStatus(gs);
-      flashStatus(newWarnings.length === 0 ? "已保存并生效" : "已保存（存在热键冲突）");
+      flashStatus(newWarnings.length === 0 ? "已保存" : "已保存（存在热键冲突）");
     } catch (err) {
       flashStatus(`保存失败：${String(err)}`, 4500);
     } finally {
@@ -345,7 +377,7 @@ export const SettingsApp: React.FC = () => {
     try {
       const status = await invoke<OcrModelsStatusDto>("set_ocr_tier", { tier });
       syncOcrStatus(status);
-      flashStatus("离线 OCR 档位已切换并生效");
+      flashStatus("已切换识别模式");
     } catch (err) {
       flashStatus(String(err), 4500);
     } finally {
@@ -371,7 +403,7 @@ export const SettingsApp: React.FC = () => {
       const status = await invoke<OcrModelsStatusDto>("download_ocr_model", { tier });
       syncOcrStatus(status);
       setOcrDownload(null);
-      flashStatus("模型下载校验完成，已自动启用");
+      flashStatus("已下载并启用");
     } catch (err) {
       const msg = String(err);
       if (!msg.includes("已取消")) {
@@ -402,7 +434,7 @@ export const SettingsApp: React.FC = () => {
     try {
       const status = await invoke<OcrModelsStatusDto>("delete_ocr_model", { tier });
       syncOcrStatus(status);
-      flashStatus("已删除该档位模型并释放磁盘空间");
+      flashStatus("已删除模型");
     } catch (err) {
       flashStatus(`删除失败：${String(err)}`, 4500);
     } finally {
@@ -414,7 +446,7 @@ export const SettingsApp: React.FC = () => {
     try {
       const status = await invoke<OcrModelsStatusDto>("unload_ocr_engine");
       setOcrModels(status);
-      flashStatus("已退出 OCR 独立推理进程，内存已归还系统");
+      flashStatus("已释放内存");
     } catch {
       // ignore
     }
@@ -451,7 +483,7 @@ export const SettingsApp: React.FC = () => {
       persisted.current = updated;
       setSettings(updated);
       setNewProfileName("");
-      flashStatus("已存为模型配置档");
+      flashStatus("已保存预设");
     } catch (err) {
       flashStatus(`保存预设失败：${String(err)}`);
     }
@@ -463,7 +495,7 @@ export const SettingsApp: React.FC = () => {
       persisted.current = updated;
       setSettings(updated);
       setApiTestResult(null);
-      flashStatus("已切换模型配置档");
+      flashStatus("已切换预设");
     } catch (err) {
       flashStatus(`切换失败：${String(err)}`);
     }
@@ -474,7 +506,7 @@ export const SettingsApp: React.FC = () => {
       const updated = await invoke<SettingsDto>("delete_model_profile", { profileId });
       persisted.current = updated;
       setSettings(updated);
-      flashStatus("已删除模型配置档");
+      flashStatus("已删除预设");
     } catch (err) {
       flashStatus(`删除失败：${String(err)}`);
     }
@@ -505,7 +537,9 @@ export const SettingsApp: React.FC = () => {
   };
 
   const pickScreenshotDir = async () => {
-    const selected = await openDialog({ directory: true, multiple: false });
+    pickingDirectory.current = true;
+    const selected = await openDialog({ directory: true, multiple: false })
+      .finally(() => { pickingDirectory.current = false; });
     if (typeof selected === "string" && settings) {
       setSettings({ ...settings, screenshotDir: selected });
     }
@@ -569,9 +603,9 @@ export const SettingsApp: React.FC = () => {
     ];
 
   return (
-    <div className="prism-shell-bg flex h-screen select-none overflow-hidden text-slate-100">
+    <div className="ys-settings prism-shell-bg flex h-screen select-none overflow-hidden text-slate-100">
       {/* Unified Liquid Glass Sidebar Navigation */}
-      <aside className="flex w-54 shrink-0 flex-col justify-between border-r border-white/12 bg-[#0A1120]/82 px-3.5 py-5 backdrop-blur-xl">
+      <aside className="flex w-54 shrink-0 flex-col justify-between border-r border-white/12 bg-[#1e1f21]/82 px-3.5 py-5 backdrop-blur-xl">
         <div className="space-y-6">
           {/* Brand Identity */}
           <div className="flex items-center gap-3 px-1.5">
@@ -580,7 +614,7 @@ export const SettingsApp: React.FC = () => {
               <div className="flex items-center gap-1.5">
                 <span className="text-sm font-semibold tracking-tight text-white">YeahShot</span>
                 <span className="rounded-md border border-sky-400/25 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-sky-300">
-                  V{settings.appVersion || "2.9.4"}
+                  V{settings.appVersion || "2.11.3"}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400">截图 · 标注 · 文字与翻译</p>
@@ -634,7 +668,7 @@ export const SettingsApp: React.FC = () => {
           </div>
           <div className="flex items-center justify-between text-slate-400">
             <span>文字识别</span>
-            <span className="text-slate-200">本地离线</span>
+            <span className="text-slate-200">本地</span>
           </div>
           <div className="flex items-center justify-between text-slate-400">
             <span>运行模式</span>
@@ -660,12 +694,7 @@ export const SettingsApp: React.FC = () => {
               {activeTab === "model" && "翻译与视觉"}
               {activeTab === "general" && "通用设置"}
             </h1>
-            <p className="mt-0.5 text-xs text-slate-400">
-              {activeTab === "home" && "快速启动截图、翻译、取色或直接处理剪贴板图文"}
-              {activeTab === "history" && "检索、预览和导出最近的翻译、截图、动图与色板"}
-              {activeTab === "model" && "管理翻译引擎、模型配置档、场景模板与视觉翻译"}
-              {activeTab === "general" && "自定义快捷键、导出格式、透明效果与隐私保护"}
-            </p>
+
           </div>
 
           <div className="flex items-center gap-3">
@@ -706,8 +735,7 @@ export const SettingsApp: React.FC = () => {
           )}
 
           {/* TAB 1: WORKBENCH & QUICK LAUNCH */}
-          {activeTab === "home" && (
-            <div className="space-y-5">
+          <div hidden={activeTab !== "home"} className="space-y-5">
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
                 <button
                   type="button"
@@ -740,7 +768,7 @@ export const SettingsApp: React.FC = () => {
                     </kbd>
                   </div>
                   <div className="text-[13px] font-semibold text-white">重译上次选区</div>
-                  <p className="mt-0.5 text-[11px] text-slate-400">固定区域静默刷新</p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">重截原位置</p>
                 </button>
 
                 <button
@@ -756,7 +784,7 @@ export const SettingsApp: React.FC = () => {
                       {settings.hotkeys.screenshotCapture}
                     </kbd>
                   </div>
-                  <div className="text-[13px] font-semibold text-white">普通截图</div>
+                  <div className="text-[13px] font-semibold text-white">截图</div>
                   <p className="mt-0.5 text-[11px] text-slate-400">标注 · 长截图 · GIF</p>
                 </button>
 
@@ -774,7 +802,7 @@ export const SettingsApp: React.FC = () => {
                     </kbd>
                   </div>
                   <div className="text-[13px] font-semibold text-white">屏幕取色</div>
-                  <p className="mt-0.5 text-[11px] text-slate-400">采样复制 · 贴图色卡</p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">复制颜色或钉住色卡</p>
                 </button>
               </div>
 
@@ -785,6 +813,7 @@ export const SettingsApp: React.FC = () => {
                 vlmEnabled={settings.vlmEnabled}
                 clipboardTriggerSeq={clipboardTriggerSeq}
                 handledClipboardSeq={handledClipboardSeq}
+                draft={draft}
                 canRelease={workbenchIdle}
               />
 
@@ -793,7 +822,7 @@ export const SettingsApp: React.FC = () => {
                 <div className="mb-2.5 flex items-center justify-between">
                   <div className="flex items-center gap-2 text-xs font-medium text-slate-300">
                     <Monitor className="h-3.5 w-3.5 text-sky-400" />
-                    <span>显示器拓扑（{monitors.length} 屏联合跨屏）</span>
+                    <span>显示器 · {monitors.length} 台</span>
                   </div>
                   <button
                     type="button"
@@ -820,12 +849,11 @@ export const SettingsApp: React.FC = () => {
                   ))}
                 </div>
               </section>
-            </div>
-          )}
+          </div>
 
           {/* TAB 2: UNIFIED HISTORY LIBRARY */}
-          {activeTab === "history" && <HistoryPanel key={historyVersion} canRelease={panelIdle} incognitoMode={settings.incognitoMode} />}
-          {activeTab==="clipboard"&&<ClipboardPanel canRelease={panelIdle}/>}
+          {activeTab === "history" && <HistoryPanel filters={historyFilters} key={historyVersion} canRelease={panelIdle} incognitoMode={settings.incognitoMode} />}
+          {activeTab==="clipboard"&&<ClipboardPanel savedFilters={clipboardFilters} canRelease={panelIdle}/>}
 
           {/* TAB 3: TRANSLATION ENGINE, PROFILES, PROMPTS & VLM */}
           {activeTab === "model" && (
@@ -839,10 +867,10 @@ export const SettingsApp: React.FC = () => {
                     </div>
                     <div>
                       <div className="text-xs font-semibold text-slate-100">
-                        本地离线 OCR 识别引擎（三档切换）
+                        文字识别
                       </div>
                       <p className="mt-0.5 text-[11px] text-slate-400">
-                        默认在独立子进程中运行，闲置 {settings.ocrIdleUnloadSecs > 0 ? `${settings.ocrIdleUnloadSecs} 秒` : "手动"} 后自动退出并 100% 归还内存；内置 PP-OCRv4 始终作为离线兜底。
+                        在本机识别文字，无需联网。
                       </p>
                     </div>
                   </div>
@@ -854,7 +882,7 @@ export const SettingsApp: React.FC = () => {
                           : "border-white/10 bg-white/[0.04] text-slate-400"
                       }`}
                     >
-                      {ocrModels?.engineLoaded ? "子进程就绪" : "待机休眠 (0 MB)"}
+                      {ocrModels?.engineLoaded ? "就绪" : "待机"}
                     </span>
                     {ocrModels?.engineLoaded && (
                       <button
@@ -862,7 +890,7 @@ export const SettingsApp: React.FC = () => {
                         onClick={() => void handleUnloadOcrEngine()}
                         className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
                       >
-                        立即释放内存
+                        释放内存
                       </button>
                     )}
                   </div>
@@ -872,9 +900,9 @@ export const SettingsApp: React.FC = () => {
                   {(ocrModels?.tiers ?? [
                     {
                       tier: "fast" as OcrTier,
-                      title: "轻量极速 · PP-OCRv4",
-                      summary: "安装包内置 · 6,623 字词表 · 极速启动并作为离线兜底",
-                      memoryHint: "约 150 MB（闲置自动归 0）",
+                      title: "轻量",
+                      summary: "适合日常截图",
+                      memoryHint: "约 150 MB",
                       bundled: true,
                       installed: true,
                       active: (settings.ocrTier || "fast") === "fast",
@@ -883,9 +911,9 @@ export const SettingsApp: React.FC = () => {
                     },
                     {
                       tier: "balanced" as OcrTier,
-                      title: "均衡高精 · PP-OCRv6 Small",
-                      summary: "18,708 字大词表 · 暗色小字/生僻字/标点/中英混排全面跃升（推荐）",
-                      memoryHint: "约 260 MB（闲置自动归 0）",
+                      title: "均衡",
+                      summary: "适合中英混排和生僻字",
+                      memoryHint: "约 260 MB",
                       bundled: false,
                       installed: false,
                       active: settings.ocrTier === "balanced",
@@ -894,9 +922,9 @@ export const SettingsApp: React.FC = () => {
                     },
                     {
                       tier: "ultra" as OcrTier,
-                      title: "旗舰天花板 · PP-OCRv6 Medium",
-                      summary: "18,708 字大词表 · 最高精度检测与识别，适合模糊小字与密集文档",
-                      memoryHint: "约 520 MB（闲置自动归 0）",
+                      title: "精细",
+                      summary: "适合小字和密集文档",
+                      memoryHint: "约 520 MB",
                       bundled: false,
                       installed: false,
                       active: settings.ocrTier === "ultra",
@@ -925,7 +953,7 @@ export const SettingsApp: React.FC = () => {
                               </span>
                             ) : item.bundled ? (
                               <span className="shrink-0 rounded-md bg-white/[0.07] px-1.5 py-0.5 text-[10px] text-slate-300">
-                                内置兜底
+                                内置
                               </span>
                             ) : item.installed ? (
                               <span className="shrink-0 rounded-md bg-emerald-500/18 px-1.5 py-0.5 text-[10px] text-emerald-300">
@@ -939,7 +967,7 @@ export const SettingsApp: React.FC = () => {
                           </div>
                           <p className="text-[11px] leading-relaxed text-slate-400">{item.summary}</p>
                           <div className="text-[10px] text-slate-500">
-                            峰值内存：{item.memoryHint}
+                            内存 {item.memoryHint}
                           </div>
                         </div>
 
@@ -949,7 +977,7 @@ export const SettingsApp: React.FC = () => {
                               <div className="flex items-center justify-between text-[10px] text-sky-200">
                                 <span className="truncate">
                                   {prog?.phase === "verifying"
-                                    ? "正在校验 SHA-256..."
+                                    ? "正在验证文件…"
                                     : `下载中 ${prog?.percent ?? 0}%`}
                                 </span>
                                 <button
@@ -985,14 +1013,14 @@ export const SettingsApp: React.FC = () => {
                                     : "bg-white/[0.07] text-slate-200 hover:bg-sky-500/25 hover:text-white disabled:opacity-50"
                                 }`}
                               >
-                                {isBusy ? "切换中..." : item.active ? "已启用" : "切换到此档"}
+                                {isBusy ? "切换中..." : item.active ? "已启用" : "启用"}
                               </button>
                               {!item.bundled && (
                                 <button
                                   type="button"
                                   disabled={Boolean(downloadingTier) || isBusy}
                                   onClick={() => void handleDeleteOcrTier(item.tier)}
-                                  title="删除模型文件释放磁盘空间"
+                                  title="删除模型"
                                   className="rounded-lg border border-white/10 bg-white/[0.03] p-1.5 text-slate-400 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
@@ -1026,11 +1054,11 @@ export const SettingsApp: React.FC = () => {
                 >
                   <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
                     <Bookmark className="h-3.5 w-3.5 text-sky-400" />
-                    <span>多模型预设配置档</span>
+                    <span>翻译预设</span>
                     <span className="text-[11px] font-normal text-slate-500">
                       {settings.modelProfiles.length > 0
                         ? `已保存 ${settings.modelProfiles.length} 组配置`
-                        : "按需展开保存多套 API 配置"}
+                        : "保存常用的翻译配置"}
                     </span>
                   </div>
                   {profilesExpanded ? (
@@ -1052,7 +1080,7 @@ export const SettingsApp: React.FC = () => {
                               className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs transition ${
                                 active
                                   ? "border-sky-400/50 bg-sky-500/18 text-sky-100"
-                                  : "border-white/10 bg-[#070B14] text-slate-300 hover:border-white/25"
+                                  : "border-white/10 bg-[#151618] text-slate-300 hover:border-white/25"
                               }`}
                             >
                               <button
@@ -1084,8 +1112,8 @@ export const SettingsApp: React.FC = () => {
                         type="text"
                         value={newProfileName}
                         onChange={(e) => setNewProfileName(e.target.value)}
-                        placeholder="将当前下方主模型配置另存为预设，如：DeepSeek 极速 / GPT-4o 精翻"
-                        className="flex-1 rounded-xl border border-white/10 bg-[#070B14] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                        placeholder="预设名称"
+                        className="flex-1 rounded-xl border border-white/10 bg-[#151618] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400/60"
                       />
                       <button
                         type="button"
@@ -1106,20 +1134,20 @@ export const SettingsApp: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                      <span>翻译引擎与按需 AI 精翻</span>
+                      <span>翻译服务</span>
                       {settings.providerId !== "builtin_free" &&
                         !settings.hasApiKey &&
                         !apiKeyInput.trim() &&
                         settings.providerId !== "ollama" && (
                           <span className="rounded-md bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200 ring-1 ring-amber-400/35">
-                            未填 Key · AI 精翻暂不可用
+                            请填写密钥
                           </span>
                         )}
                     </div>
                     <div className="mt-0.5 text-[11px] text-slate-400">
                       {settings.providerId === "builtin_free"
-                        ? "所有翻译默认走内置极速翻译（零费用秒出）；需要精翻时可勾选右侧配置大模型"
-                        : `日常默认极速翻译 · 按需点击「AI 精翻」调用：${activePreset.name} (${settings.apiModel || "未指定模型"})`}
+                        ? "默认使用内置翻译，配置后可使用 AI 精翻。"
+                        : `精翻服务 · ${activePreset.name}`}
                     </div>
                   </div>
                   <div className="flex items-center gap-3">
@@ -1152,7 +1180,7 @@ export const SettingsApp: React.FC = () => {
                         }}
                         className="h-4 w-4 accent-sky-500"
                       />
-                      <span>启用大模型 AI 精翻</span>
+                      <span>启用 AI 精翻</span>
                     </label>
                   </div>
                 </div>
@@ -1160,16 +1188,16 @@ export const SettingsApp: React.FC = () => {
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   {settings.providerId !== "builtin_free" && (
                     <label className="space-y-1.5 text-xs">
-                      <span className="font-medium text-slate-300">主翻译服务商</span>
+                      <span className="font-medium text-slate-300">翻译服务商</span>
                       <select
                         value={settings.providerId}
                         onChange={(e) => {
                           handleSelectProvider(e.target.value);
                           setLlmDetailsExpanded(true);
                         }}
-                        className="w-full rounded-xl border border-white/10 bg-[#0D1322] px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                        className="w-full rounded-xl border border-white/10 bg-[#202123] px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400/60"
                       >
-                        <optgroup label="国产直连大模型（推荐）">
+                        <optgroup label="国内服务">
                           {cnPresets.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
@@ -1177,7 +1205,7 @@ export const SettingsApp: React.FC = () => {
                             </option>
                           ))}
                         </optgroup>
-                        <optgroup label="本地离线模型">
+                        <optgroup label="本地模型">
                           {localPresets
                             .filter((p) => p.id !== "builtin_free")
                             .map((p) => (
@@ -1187,7 +1215,7 @@ export const SettingsApp: React.FC = () => {
                               </option>
                             ))}
                         </optgroup>
-                        <optgroup label="海外与自定义兼容端点">
+                        <optgroup label="海外及自定义服务">
                           {globalPresets.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
@@ -1203,9 +1231,9 @@ export const SettingsApp: React.FC = () => {
                     <select
                       value={settings.targetLang}
                       onChange={(e) => setSettings({ ...settings, targetLang: e.target.value })}
-                      className="w-full rounded-xl border border-white/10 bg-[#0D1322] px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                      className="w-full rounded-xl border border-white/10 bg-[#202123] px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400/60"
                     >
-                      <option value="auto">智能中↔英自动互译</option>
+                      <option value="auto">中英互译</option>
                       <option value="zh">始终翻译为 简体中文</option>
                       <option value="en">始终翻译为 English</option>
                       <option value="ja">始终翻译为 日本語</option>
@@ -1221,7 +1249,7 @@ export const SettingsApp: React.FC = () => {
                     </p>
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                       <label className="space-y-1.5 text-xs">
-                        <span className="font-medium text-slate-300">API Base URL</span>
+                        <span className="font-medium text-slate-300">服务地址</span>
                         <input
                           type="text"
                           value={settings.apiBaseUrl}
@@ -1229,7 +1257,7 @@ export const SettingsApp: React.FC = () => {
                             setSettings({ ...settings, apiBaseUrl: e.target.value })
                           }
                           placeholder="https://api.deepseek.com/v1"
-                          className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                          className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
                         />
                       </label>
 
@@ -1240,7 +1268,7 @@ export const SettingsApp: React.FC = () => {
                           value={settings.apiModel}
                           onChange={(e) => setSettings({ ...settings, apiModel: e.target.value })}
                           placeholder="deepseek-chat"
-                          className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                          className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
                         />
                       </label>
                     </div>
@@ -1269,7 +1297,7 @@ export const SettingsApp: React.FC = () => {
                       <div className="flex items-center justify-between">
                         <span className="flex items-center gap-1.5 font-medium text-slate-300">
                           <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                          API Key（DPAPI 加密存储）
+                          API 密钥
                         </span>
                         {settings.hasApiKey && !clearApiKey && (
                           <span className="flex items-center gap-2 text-[11px] text-emerald-300">
@@ -1293,12 +1321,12 @@ export const SettingsApp: React.FC = () => {
                         }}
                         placeholder={
                           settings.hasApiKey && !clearApiKey
-                            ? "已加密保存（留空不变，输入新 Key 将覆盖）"
+                            ? "已保存，留空不更改"
                             : activePreset.requiresKey
-                              ? "输入 API Key（留空自动降级为内置免 Key 翻译）"
-                              : "本地服务无需填写 API Key"
+                              ? "填写服务商提供的密钥"
+                              : "本地服务可留空"
                         }
-                        className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                        className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
                       />
                     </div>
 
@@ -1314,7 +1342,7 @@ export const SettingsApp: React.FC = () => {
                         ) : (
                           <Zap className="h-3.5 w-3.5 text-sky-400" />
                         )}
-                        <span>测试连通性</span>
+                        <span>测试连接</span>
                       </button>
 
                       {apiTestResult && (
@@ -1336,7 +1364,7 @@ export const SettingsApp: React.FC = () => {
               <section className="space-y-3.5 rounded-2xl prism-glass-card p-5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-slate-200">
-                    场景化 Prompt 模板（在翻译面板也可实时切换）
+                    翻译场景
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -1350,7 +1378,7 @@ export const SettingsApp: React.FC = () => {
                         className={`rounded-xl border p-2.5 text-left transition ${
                           active
                             ? "border-sky-400/50 bg-sky-500/15 text-sky-100"
-                            : "border-white/[0.06] bg-[#070B14] text-slate-400 hover:border-white/20 hover:text-slate-200"
+                            : "border-white/[0.06] bg-[#151618] text-slate-400 hover:border-white/20 hover:text-slate-200"
                         }`}
                       >
                         <div className="text-xs font-medium">{tpl.name}</div>
@@ -1364,8 +1392,8 @@ export const SettingsApp: React.FC = () => {
                   <textarea
                     value={settings.customPrompt}
                     onChange={(e) => setSettings({ ...settings, customPrompt: e.target.value })}
-                    placeholder="填写自定义翻译指令，例如：翻译为地道中文技术博客风格，保留所有 React / Rust 术语不翻译，语气克制专业。"
-                    className="min-h-[80px] w-full rounded-xl border border-white/10 bg-[#070B14] p-3 text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                    placeholder="例如，保留英文技术术语"
+                    className="min-h-[80px] w-full rounded-xl border border-white/10 bg-[#151618] p-3 text-xs text-slate-100 outline-none focus:border-sky-400/60"
                   />
                 )}
 
@@ -1375,7 +1403,7 @@ export const SettingsApp: React.FC = () => {
                       双语对照时启用词级高亮联动
                     </div>
                     <div className="mt-0.5 text-[11px] text-slate-400">
-                      开启对照并进入分词后，选中一侧词组时自动高亮对侧对应词（需已配置大模型 API；未开启时使用段落联动）
+                      选词后高亮对应译文，需配置 AI 精翻。
                     </div>
                   </div>
                   <input
@@ -1394,10 +1422,10 @@ export const SettingsApp: React.FC = () => {
                     <ScanEye className="h-4 w-4 text-sky-300" />
                     <div>
                       <div className="text-xs font-semibold text-white">
-                        视觉翻译自动兜底
+                        视觉翻译
                       </div>
                       <div className="text-[11px] text-slate-400">
-                        本地识别遇到艺术字、漫画或公式失败时自动启用，也可在结果窗「翻译 ▾」菜单中手动选择「视觉翻译」
+                        识别失败时，将截图发送给所选服务商进行翻译。
                       </div>
                     </div>
                   </div>
@@ -1408,7 +1436,7 @@ export const SettingsApp: React.FC = () => {
                       onChange={(e) => setSettings({ ...settings, vlmEnabled: e.target.checked })}
                       className="h-4 w-4 accent-sky-400"
                     />
-                    <span>启用自动兜底</span>
+                    <span>识别失败时自动使用</span>
                   </label>
                 </div>
 
@@ -1422,7 +1450,7 @@ export const SettingsApp: React.FC = () => {
                       onChange={(e) => handleSelectVlmProvider(e.target.value)}
                       className="ys-glass-input w-full px-3 py-2 text-xs"
                     >
-                      <optgroup label="国产多模态视觉模型">
+                      <optgroup label="国内服务">
                         {vlmCnPresets.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.name}
@@ -1430,14 +1458,14 @@ export const SettingsApp: React.FC = () => {
                           </option>
                         ))}
                       </optgroup>
-                      <optgroup label="海外多模态视觉模型">
+                      <optgroup label="海外服务">
                         {vlmGlobalPresets.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.name}
                           </option>
                         ))}
                       </optgroup>
-                      <optgroup label="纯离线本地视觉模型">
+                      <optgroup label="本地服务">
                         {vlmLocalPresets.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.name}
@@ -1448,17 +1476,17 @@ export const SettingsApp: React.FC = () => {
                   </label>
 
                   <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-slate-300">图片上传最大边长压缩</span>
+                    <span className="font-medium text-slate-300">上传图片最长边</span>
                     <select
                       value={settings.vlmMaxEdgePx}
                       onChange={(e) =>
                         setSettings({ ...settings, vlmMaxEdgePx: Number(e.target.value) || 1280 })
                       }
-                      className="w-full rounded-xl border border-white/10 bg-[#0D1322] px-3 py-2 text-xs text-slate-100 outline-none focus:border-violet-400/60"
+                      className="w-full rounded-xl border border-white/10 bg-[#202123] px-3 py-2 text-xs text-slate-100 outline-none focus:border-violet-400/60"
                     >
-                      <option value={1024}>1024 px（极速省流）</option>
+                      <option value={1024}>1024 px（节省流量）</option>
                       <option value={1280}>1280 px（推荐平衡）</option>
-                      <option value={1600}>1600 px（超清密字/公式）</option>
+                      <option value={1600}>1600 px（小字和公式）</option>
                     </select>
                   </label>
                 </div>
@@ -1469,28 +1497,28 @@ export const SettingsApp: React.FC = () => {
 
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-slate-300">VLM Base URL</span>
+                    <span className="font-medium text-slate-300">服务地址</span>
                     <input
                       type="text"
                       value={settings.vlmBaseUrl}
                       onChange={(e) => setSettings({ ...settings, vlmBaseUrl: e.target.value })}
-                      className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
+                      className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
                     />
                   </label>
                   <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-slate-300">VLM 模型名称</span>
+                    <span className="font-medium text-slate-300">模型名称</span>
                     <input
                       type="text"
                       value={settings.vlmModel}
                       onChange={(e) => setSettings({ ...settings, vlmModel: e.target.value })}
-                      className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
+                      className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
                     />
                   </label>
                 </div>
 
                 {activeVlmPreset.suggestedModels.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="text-slate-500">推荐视觉模型：</span>
+                    <span className="text-slate-500">常用模型</span>
                     {activeVlmPreset.suggestedModels.map((m) => (
                       <button
                         key={m}
@@ -1511,7 +1539,7 @@ export const SettingsApp: React.FC = () => {
                 <div className="space-y-1.5 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="font-medium text-slate-300">
-                      VLM 专用 API Key（若与主模型同服务商可留空自动复用）
+                      API 密钥
                     </span>
                     {settings.hasVlmApiKey && !clearVlmApiKey && (
                       <span className="flex items-center gap-2 text-[11px] text-emerald-300">
@@ -1535,10 +1563,10 @@ export const SettingsApp: React.FC = () => {
                     }}
                     placeholder={
                       settings.hasVlmApiKey && !clearVlmApiKey
-                        ? "已加密保存（留空保持不变）"
-                        : "可选：填写独立 VLM Key；与主模型同地址时留空自动复用主 Key"
+                        ? "已保存，留空不更改"
+                        : "地址相同时可留空，使用翻译密钥"
                     }
-                    className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
+                    className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
                   />
                 </div>
 
@@ -1554,7 +1582,7 @@ export const SettingsApp: React.FC = () => {
                     ) : (
                       <Zap className="h-3.5 w-3.5" />
                     )}
-                    <span>测试 VLM 连通性</span>
+                    <span>测试连接</span>
                   </button>
                   {vlmTestResult && (
                     <span
@@ -1574,7 +1602,7 @@ export const SettingsApp: React.FC = () => {
                   <div>
                     <div className="text-xs font-medium text-slate-200">自定义网络代理（HTTP / SOCKS5）</div>
                     <div className="mt-0.5 text-[11px] text-slate-500">
-                      国内直连无需开启；仅在访问海外模型端点或需要走代理时勾选
+                      无法直接连接服务时再开启
                     </div>
                   </div>
                   <label className="flex cursor-pointer items-center gap-2 text-xs text-sky-200">
@@ -1599,7 +1627,7 @@ export const SettingsApp: React.FC = () => {
                     value={settings.proxyUrl}
                     onChange={(e) => setSettings({ ...settings, proxyUrl: e.target.value })}
                     placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
-                    className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                    className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
                   />
                 )}
               </section>
@@ -1609,19 +1637,28 @@ export const SettingsApp: React.FC = () => {
           {/* TAB 4: HOTKEYS, ADAPTIVE GLASS, PRIVACY & DIAGNOSTICS */}
           {activeTab === "general" && (
             <div className="max-w-3xl space-y-5">
+              <section className="prism-glass-card flex items-center justify-between gap-3 rounded-2xl p-5 text-xs">
+                <h2 className="font-medium">外观</h2>
+                <div className="ys-theme flex gap-1 rounded-xl p-1" role="group" aria-label="外观">
+                  {([["light","浅色"],["dark","深色"],["auto","自动"]] as const).map(([mode,name])=>
+                    <button type="button" key={mode} title={mode==="auto"?"跟随系统":name}
+                      aria-pressed={theme===mode} className="rounded-lg px-4 py-2"
+                      onClick={()=>{chooseAppearance(mode);setTheme(mode)}}>{name}</button>)}
+                </div>
+              </section>
               {/* 5 Global Hotkeys */}
               <section className="space-y-3 rounded-2xl prism-glass-card p-5">
-                <h2 className="text-xs font-medium text-slate-300">全局快捷键（点击右侧按钮录入）</h2>
+                <h2 className="text-xs font-medium text-slate-300">快捷键</h2>
                 <div className="divide-y divide-white/[0.05]">
                   {(
                     [
-                      ["translateCapture", "截图翻译", "框选松手直接触发离线 OCR 与原地流式译文"],
-                      ["repeatTranslate", "重译上次选区", "原位置静默重截，适合追番 / 游戏对话"],
+                      ["translateCapture", "截图翻译", "框选后直接翻译"],
+                      ["repeatTranslate", "重译上次选区", "重新截取同一区域"],
                       ["clipboardTranslate", "剪贴板快速翻译", "直接翻译剪贴板中的图片或纯文本"],
                       ["clipboardHistory","剪贴板历史","快速选择并粘贴最近的记录"],
-                      ["screenshotCapture", "普通截图", "自由跨屏框选、智能吸附、框外标注与贴图"],
-                      ["nestedCapture", "嵌套叠加截图", "在截图/翻译界面上再叠加截图（最多 3 层，支持退回上层与暂存槽）"],
-                      ["colorPicker", "独立取色", "直接呼出像素放大镜与均值采样器"],
+                      ["screenshotCapture", "截图", "框选、标注或钉图"],
+                      ["nestedCapture", "多层截图", "在当前截图上继续截图，最多三层"],
+                      ["colorPicker", "取色", "放大并复制屏幕颜色"],
                     ] as const
                   ).map(([field, title, desc]) => (
                     <div key={field} className="flex items-center justify-between gap-4 py-3 first:pt-1 last:pb-1">
@@ -1648,7 +1685,7 @@ export const SettingsApp: React.FC = () => {
                         className={`min-w-[126px] rounded-xl border px-3 py-1.5 font-mono text-xs transition ${
                           recordingField === field
                             ? "border-sky-400 bg-sky-500/20 text-sky-200"
-                            : "border-white/10 bg-[#070B14] text-slate-200 hover:border-white/25"
+                            : "border-white/10 bg-[#151618] text-slate-200 hover:border-white/25"
                         }`}
                       >
                         {recordingField === field ? "请按下组合键..." : settings.hotkeys[field]}
@@ -1664,7 +1701,7 @@ export const SettingsApp: React.FC = () => {
                       热键防穿透模式（推荐开启）
                     </div>
                     <div className="mt-0.5 text-[11px] text-slate-400">
-                      拦截已配置的快捷键和长按重复事件，减少误触其他软件的快捷键
+                      避免同时触发其他软件的快捷键
                     </div>
                   </div>
                   <input
@@ -1682,10 +1719,10 @@ export const SettingsApp: React.FC = () => {
               <section className="space-y-4 rounded-2xl prism-glass-card p-5">
                 <div>
                   <div className="text-xs font-medium text-slate-200">
-                    截图清晰度、导出格式与画质设置
+                    图片导出
                   </div>
                   <div className="text-[11px] text-slate-500">
-                    默认使用 PNG 无损 + 1:1 物理原像素，确保高分屏下文字与细节 100% 锐利不发糊
+                    保留透明圆角请选择 PNG 或 WebP。
                   </div>
                 </div>
 
@@ -1695,9 +1732,9 @@ export const SettingsApp: React.FC = () => {
                     <div className="grid grid-cols-3 gap-1.5">
                       {(
                         [
-                          ["png", "PNG", "无损原画"],
+                          ["png", "PNG", "保留透明"],
                           ["jpeg", "JPEG", "体积小"],
-                          ["webp", "WebP", "无损高压缩"],
+                          ["webp", "WebP", "无损压缩"],
                         ] as Array<[ExportImageFormat, string, string]>
                       ).map(([fmt, title, desc]) => (
                         <button
@@ -1707,7 +1744,7 @@ export const SettingsApp: React.FC = () => {
                           className={`rounded-xl border px-2.5 py-2 text-left transition ${
                             settings.imageFormat === fmt
                               ? "border-sky-400/55 bg-sky-500/15 text-sky-100"
-                              : "border-white/[0.07] bg-[#070B14] text-slate-400 hover:border-white/20"
+                              : "border-white/[0.07] bg-[#151618] text-slate-400 hover:border-white/20"
                           }`}
                         >
                           <div className="font-mono text-xs font-semibold">{title}</div>
@@ -1722,8 +1759,8 @@ export const SettingsApp: React.FC = () => {
                     <div className="grid grid-cols-2 gap-1.5">
                       {(
                         [
-                          ["physical", "1:1 物理原像素", "最清晰（推荐）"],
-                          ["logical", "逻辑标准缩放", "发群体积更小"],
+                          ["physical", "原始尺寸", "保留细节"],
+                          ["logical", "按屏幕缩放", "文件更小"],
                         ] as Array<[ExportScaleMode, string, string]>
                       ).map(([mode, title, desc]) => (
                         <button
@@ -1733,7 +1770,7 @@ export const SettingsApp: React.FC = () => {
                           className={`rounded-xl border px-2.5 py-2 text-left transition ${
                             settings.exportScaleMode === mode
                               ? "border-sky-400/55 bg-sky-500/15 text-sky-100"
-                              : "border-white/[0.07] bg-[#070B14] text-slate-400 hover:border-white/20"
+                              : "border-white/[0.07] bg-[#151618] text-slate-400 hover:border-white/20"
                           }`}
                         >
                           <div className="text-xs font-semibold">{title}</div>
@@ -1775,13 +1812,13 @@ export const SettingsApp: React.FC = () => {
                       界面透明效果
                     </div>
                     <div className="text-[11px] text-slate-500">
-                      开启自适应后，帧率偏低时自动降低模糊强度以保持流畅
+                      选择浮窗和工具栏的背景
                     </div>
                   </div>
                   {glassStatus && (
                     <span className="flex items-center gap-1.5 rounded-full border border-sky-400/25 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] text-sky-300">
                       <Activity className="h-3 w-3" />
-                      当前档位：{glassStatus.activeTier} · {Math.round(glassStatus.lastFps)} fps
+                      {glassStatus.activeTier==="L2"?"玻璃":glassStatus.activeTier==="L1"?"磨砂":"纯色"}
                     </span>
                   )}
                 </div>
@@ -1789,9 +1826,9 @@ export const SettingsApp: React.FC = () => {
                 <div className="grid grid-cols-3 gap-2.5">
                   {(
                     [
-                      ["L2", "完整玻璃", "通透液态玻璃效果"],
-                      ["L1", "轻毛玻璃", "流畅低耗（推荐）"],
-                      ["L0", "纯色模式", "无透明计算（远程桌面适用）"],
+                      ["L2", "玻璃", "背景折射"],
+                      ["L1", "磨砂", "轻度模糊"],
+                      ["L0", "纯色", "不透明"],
                     ] as Array<[GlassTier, string, string]>
                   ).map(([tier, title, desc]) => (
                     <button
@@ -1811,7 +1848,7 @@ export const SettingsApp: React.FC = () => {
                 </div>
 
                 <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs">
-                  <span className="text-slate-300">低帧率时自动降低透明效果</span>
+                  <span className="text-slate-300">卡顿时减弱透明效果</span>
                   <input
                     type="checkbox"
                     checked={settings.adaptiveGlass}
@@ -1821,13 +1858,20 @@ export const SettingsApp: React.FC = () => {
                 </label>
               </section>
 
+              <section className="prism-glass-card flex items-center justify-between rounded-2xl p-5 text-xs">
+                <div><div className="font-medium text-slate-100">贴图外观</div><div className="mt-1 text-slate-400">应用于新钉住的截图</div></div>
+                <div className="flex rounded-xl bg-slate-950/50 p-1">
+                  {[false,true].map(paper=><button key={String(paper)} type="button" aria-pressed={settings.paperPins===paper}
+                    className="rounded-lg px-3 py-1.5 hover:bg-white/10 aria-pressed:bg-sky-500" onClick={()=>setSettings({...settings,paperPins:paper})}>{paper?"玻璃":"简洁"}</button>)}
+                </div>
+              </section>
               {/* Privacy & History Storage Governance */}
               <section className="space-y-4 rounded-2xl prism-glass-card p-5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <EyeOff className="h-4 w-4 text-amber-300" />
                     <div>
-                      <div className="text-xs font-medium text-slate-200">无痕模式与历史记录治理</div>
+                      <div className="text-xs font-medium text-slate-200">隐私与历史记录</div>
                       <div className="text-[11px] text-slate-500">
                         开启无痕模式后不保存任何历史译文、截图缩略图与取色记录
                       </div>
@@ -1853,7 +1897,7 @@ export const SettingsApp: React.FC = () => {
                 {!settings.incognitoMode && (
                 <div className="grid grid-cols-1 gap-4 border-t border-white/[0.06] pt-4 sm:grid-cols-2">
                   <label className="space-y-1.5 text-xs">
-                    <span className="text-slate-300">历史缓存体积上限（MB）</span>
+                    <span className="text-slate-300">历史记录空间上限（MB）</span>
                     <input
                       type="number"
                       min={20}
@@ -1865,7 +1909,7 @@ export const SettingsApp: React.FC = () => {
                           historyMaxMb: Number(e.target.value) || 200,
                         })
                       }
-                      className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                      className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
                     />
                   </label>
 
@@ -1885,7 +1929,7 @@ export const SettingsApp: React.FC = () => {
                           historyRetentionDays: Number(e.target.value) || 0,
                         })
                       }
-                      className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                      className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
                     />
                   </label>
                 </div>
@@ -1902,7 +1946,7 @@ export const SettingsApp: React.FC = () => {
                       onChange={(e) =>
                         setSettings({ ...settings, colorFormat: e.target.value as ColorFormat })
                       }
-                      className="w-full rounded-xl border border-white/10 bg-[#0D1322] px-3 py-2 text-xs text-slate-100 outline-none"
+                      className="w-full rounded-xl border border-white/10 bg-[#202123] px-3 py-2 text-xs text-slate-100 outline-none"
                     >
                       <option value="HEX">HEX (#RRGGBB)</option>
                       <option value="RGB">RGB (r, g, b)</option>
@@ -1912,7 +1956,7 @@ export const SettingsApp: React.FC = () => {
                   </label>
 
                   <label className="space-y-1.5 text-xs">
-                    <span className="text-slate-300">OCR 独立进程闲置自动退出（秒，0=常驻）</span>
+                    <span className="text-slate-300">识别闲置多久后释放内存（秒，0 为不释放）</span>
                     <input
                       type="number"
                       min={0}
@@ -1924,7 +1968,7 @@ export const SettingsApp: React.FC = () => {
                           ocrIdleUnloadSecs: Math.max(0, Math.min(3600, Math.trunc(Number(e.target.value)))),
                         })
                       }
-                      className="w-full rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none"
+                      className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none"
                     />
                   </label>
                 </div>
@@ -1936,7 +1980,7 @@ export const SettingsApp: React.FC = () => {
                       type="text"
                       value={settings.screenshotDir}
                       onChange={(e) => setSettings({ ...settings, screenshotDir: e.target.value })}
-                      className="flex-1 rounded-xl border border-white/10 bg-[#070B14] px-3 py-2 font-mono text-xs text-slate-100 outline-none"
+                      className="flex-1 rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none"
                     />
                     <button
                       type="button"
@@ -1950,7 +1994,7 @@ export const SettingsApp: React.FC = () => {
                 </div>
 
                 <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/[0.06] bg-black/20 px-3.5 py-2.5 text-xs">
-                  <span className="text-slate-300">开机自动启动 YeahShot（静默驻留托盘）</span>
+                  <span className="text-slate-300">开机启动</span>
                   <input
                     type="checkbox"
                     checked={settings.autostart}
@@ -1962,7 +2006,7 @@ export const SettingsApp: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
                   <div className="text-[11px] text-slate-400">
                     YeahShot v{settings.appVersion || "2.9.0"} ·{" "}
-                    {settings.isPortable ? "绿色便携版（配置存于程序目录 data/）" : "标准安装版"}
+                    {settings.isPortable ? "便携版" : "安装版"}
                   </div>
                   <div className="flex items-center gap-2">
                     <button

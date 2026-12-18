@@ -183,6 +183,7 @@ pub struct AppSettings {
     // ---- V2.0 History & Privacy Governance ----
     #[serde(default)]
     pub incognito_mode: bool,
+    #[serde(default="default_true")] pub paper_pins: bool,
     #[serde(default)] pub clipboard_history_enabled:bool,
     #[serde(default="clip_limit")] pub clipboard_limit:u32,
     #[serde(default="clip_mb")] pub clipboard_mb:u32,
@@ -237,7 +238,7 @@ impl Default for AppSettings {
             vlm_model: default_vlm_model(),
             vlm_api_key_encrypted: String::new(),
             vlm_max_edge_px: default_vlm_max_edge_px(),
-            incognito_mode: false,clipboard_history_enabled:false,clipboard_limit:clip_limit(),clipboard_mb:clip_mb(),
+            incognito_mode: false,paper_pins:true,clipboard_history_enabled:false,clipboard_limit:clip_limit(),clipboard_mb:clip_mb(),
             history_max_mb: default_history_max_mb(),
             history_retention_days: default_history_retention_days(),
             strict_hotkey_hook: true,
@@ -279,6 +280,7 @@ pub struct SettingsDto {
     pub has_vlm_api_key: bool,
     pub vlm_max_edge_px: u32,
     pub incognito_mode: bool,
+    #[serde(default="default_true")] pub paper_pins: bool,
     #[serde(default)] pub clipboard_history_enabled:bool,
     #[serde(default="clip_limit")] pub clipboard_limit:u32,
     #[serde(default="clip_mb")] pub clipboard_mb:u32,
@@ -332,6 +334,7 @@ pub struct UpdateSettingsPayload {
     pub vlm_max_edge_px: u32,
     #[serde(default)]
     pub incognito_mode: bool,
+    #[serde(default="default_true")] pub paper_pins: bool,
     #[serde(default)] pub clipboard_history_enabled:bool,
     #[serde(default="clip_limit")] pub clipboard_limit:u32,
     #[serde(default="clip_mb")] pub clipboard_mb:u32,
@@ -379,7 +382,7 @@ impl AppSettings {
             vlm_model: self.vlm_model.clone(),
             has_vlm_api_key: !self.vlm_api_key_encrypted.is_empty(),
             vlm_max_edge_px: self.vlm_max_edge_px,
-            incognito_mode: self.incognito_mode,clipboard_history_enabled:self.clipboard_history_enabled,clipboard_limit:self.clipboard_limit,clipboard_mb:self.clipboard_mb,
+            incognito_mode: self.incognito_mode,paper_pins:self.paper_pins,clipboard_history_enabled:self.clipboard_history_enabled,clipboard_limit:self.clipboard_limit,clipboard_mb:self.clipboard_mb,
             history_max_mb: self.history_max_mb,
             history_retention_days: self.history_retention_days,
             strict_hotkey_hook: self.strict_hotkey_hook,
@@ -413,7 +416,7 @@ impl AppSettings {
         self.vlm_base_url = payload.vlm_base_url;
         self.vlm_model = payload.vlm_model;
         self.vlm_max_edge_px = payload.vlm_max_edge_px.clamp(640, 2048);
-        self.incognito_mode = payload.incognito_mode;
+        self.incognito_mode = payload.incognito_mode;self.paper_pins=payload.paper_pins;
         self.clipboard_history_enabled=payload.clipboard_history_enabled;
         self.clipboard_limit=payload.clipboard_limit.clamp(1,5000);
         self.clipboard_mb=payload.clipboard_mb.clamp(1,4096);

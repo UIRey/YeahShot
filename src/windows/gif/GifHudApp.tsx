@@ -260,10 +260,10 @@ export const GifHudApp: React.FC = () => {
                   disabled={!status.streamSupported}
                   title={
                     status.streamSupported
-                      ? "实验功能。录制时同步编码，通常能减少内存占用和停止等待。复杂画面仍可能积压。"
+                      ? "减少录制时的内存占用和结束后的等待时间。"
                       : status.fps > 15
-                        ? "边录边编支持 15 FPS 及以下"
-                        : "当前尺寸或处理器不支持，请选长边 960 或 640"
+                        ? "节省内存支持 15 FPS 及以下"
+                        : "请将长边设为 960 或 640 像素"
                   }
                   onClick={() =>
                     void updateConfig({
@@ -272,10 +272,10 @@ export const GifHudApp: React.FC = () => {
                   }
                   className="flex items-center justify-center gap-1 rounded-xl border border-white/10 bg-white/[0.03] py-2 text-[11px] text-slate-300 enabled:hover:bg-white/[0.06] aria-pressed:border-sky-400/40 aria-pressed:bg-sky-500/15 aria-pressed:text-sky-100 disabled:opacity-50"
                 >
-                  边录边编
+                  节省内存
                   <span className="text-[10px]">
                     {status.streamSupported
-                      ? "实验"
+                      ? ""
                       : status.fps > 15
                         ? "≤15 FPS"
                         : "请缩小"}
@@ -337,7 +337,7 @@ export const GifHudApp: React.FC = () => {
                     {status.fps}
                   </div>
                   <div className="text-[10px] text-slate-400">
-                    {status.streamEnabled ? "FPS · 边录边编" : "目标帧率"}
+                    {status.streamEnabled ? "FPS · 节省内存" : "目标帧率"}
                   </div>
                 </div>
               </div>

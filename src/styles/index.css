@@ -29,7 +29,7 @@
     145deg,
     rgba(255, 255, 255, 0.16) 0%,
     rgba(255, 255, 255, 0.06) 52%,
-    rgba(15, 23, 42, 0.28) 100%
+    rgba(30, 31, 33, 0.28) 100%
   );
   border: 1px solid rgba(255, 255, 255, 0.34);
   box-shadow:
@@ -39,7 +39,7 @@
 }
 
 .glass-surface[data-tier="L1"] {
-  background: rgba(15, 23, 42, 0.62);
+  background: rgba(30, 31, 33, 0.62);
   backdrop-filter: blur(18px) saturate(160%);
   -webkit-backdrop-filter: blur(18px) saturate(160%);
   border: 1px solid rgba(255, 255, 255, 0.24);
@@ -49,7 +49,7 @@
 }
 
 .glass-surface[data-tier="L0"] {
-  background: rgba(15, 23, 42, 0.92);
+  background: rgba(30, 31, 33, 0.92);
   border: 1px solid rgba(148, 163, 184, 0.28);
   box-shadow: 0 8px 24px -4px rgba(2, 6, 23, 0.6);
 }
@@ -240,33 +240,24 @@
   --ys-input-bg: rgba(8, 15, 30, 0.62);
 }
 
-.prism-shell-bg {
-  background-color: #080d19;
-  background-image:
-    radial-gradient(640px circle at 10% -10%, rgba(56, 189, 248, 0.16), transparent 62%),
-    radial-gradient(560px circle at 92% 108%, rgba(14, 165, 233, 0.1), transparent 60%);
+.prism-shell-bg, .ys-hud-shell {
+  --ys-tint: 32, 33, 35;
+  --color-slate-950: #101112;
+  --color-slate-900: #1b1c1e;
+  --color-slate-800: #2b2d30;
+  --color-slate-700: #414448;
+  --color-slate-400: #aaadb2;
+  --color-slate-300: #ced0d3;
+  --ys-input-bg: rgb(0 0 0 / .22);
+  background-color: rgb(32 33 35);
+  background-image: linear-gradient(148deg,#ffffff19, #ffffff04 45%, #00000010);
 }
-
 .ys-hud-shell {
   border-radius: var(--ys-radius-win);
-  border: 1px solid var(--ys-border-glass);
-  background-color: rgba(10, 17, 32, 0.88);
-  background-image:
-    linear-gradient(
-      148deg,
-      rgba(224, 244, 255, 0.13) 0%,
-      rgba(163, 199, 244, 0.04) 44%,
-      rgba(15, 23, 42, 0.24) 100%
-    ),
-    radial-gradient(120% 95% at 8% -15%, rgba(56, 189, 248, 0.18), transparent 68%);
-  box-shadow:
-    0 18px 46px -8px rgba(2, 6, 23, 0.68),
-    inset 0 1px 0 rgba(255, 255, 255, 0.38),
-    inset 0 -1px 0 rgba(214, 234, 255, 0.12);
-  backdrop-filter: blur(18px) saturate(155%);
-  -webkit-backdrop-filter: blur(18px) saturate(155%);
+  border: 1px solid rgba(255,255,255,.25);
+  box-shadow: inset 0 1px #ffffff38, inset 0 -1px #ffffff12;
+  backdrop-filter: blur(18px) saturate(110%);
 }
-
 .ys-hud-bar {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.065), rgba(255, 255, 255, 0.015));
   border-color: var(--ys-border-subtle);
@@ -276,7 +267,7 @@
   background: linear-gradient(
     160deg,
     rgba(224, 244, 255, 0.075) 0%,
-    rgba(15, 23, 42, 0.46) 100%
+    rgba(24, 25, 26, 0.46) 100%
   );
   border: 1px solid var(--ys-border-subtle);
   box-shadow:
@@ -344,7 +335,138 @@
   background: rgba(148, 163, 184, 0.42);
 }
 
-#root > .ys-hud-shell,#root > .rs.prism-shell-bg{position:relative;background-color:rgba(10,18,34,.96)!important;border-radius:16px;height:100vh;overflow:hidden}
-#root > .ys-optical[data-tier=L2] + .ys-hud-shell,#root > .ys-optical[data-tier=L2] + .rs.prism-shell-bg{background-color:rgba(10,18,34,.74)!important;backdrop-filter:none}
+#root > .ys-hud-shell,#root > .rs.prism-shell-bg{position:relative;background-color:rgba(var(--ys-tint),.96)!important;border-radius:16px;height:100vh;overflow:hidden}
+#root > .ys-optical[data-tier=L2] + .ys-hud-shell,#root > .ys-optical[data-tier=L2] + .rs.prism-shell-bg{background-color:rgba(var(--ys-tint),.68)!important;backdrop-filter:none}
 
 #root > main.tray-card.ys-hud-shell{height:auto;min-height:0}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ys-expand { animation: ys-expand 145ms ease-out; }
+  @keyframes ys-expand { from { opacity:0; translate:0 3px; } to { opacity:1; translate:0 0; } }
+}
+
+
+.ys-pin-image {
+  --u: calc(1px * var(--paper-scale));
+  box-shadow: 0 calc(3 * var(--u)) calc(5 * var(--u)) #0002,0 calc(6 * var(--u)) calc(15 * var(--u)) #0003;
+}
+.ys-framed {
+  isolation:isolate;
+  box-shadow:none;
+}
+
+.ys-mat {
+  --mat-top:#45474a;--mat-base:#292b2f;
+  position:absolute;z-index:-1;pointer-events:none;
+  left:calc(-6 * var(--u));top:calc(-24 * var(--u));
+  width:calc(100% + 12 * var(--u));height:calc(100% + 30 * var(--u));
+  max-width:none;
+  filter:drop-shadow(0 calc(2 * var(--u)) calc(2 * var(--u)) #0002) drop-shadow(0 calc(5 * var(--u)) calc(6 * var(--u)) #0003);
+}
+.ys-tack {
+  position:absolute;pointer-events:none;bottom:100%;
+  left:calc(50% - 26 * var(--u));width:calc(52 * var(--u));height:calc(56 * var(--u));
+  max-width:none;overflow:visible;transform-origin:50% 90%;
+  filter:drop-shadow(calc(-2 * var(--u)) calc(2 * var(--u)) calc(1.5 * var(--u)) #0004);
+}
+@media(prefers-reduced-motion:no-preference){
+  .ys-framed:not(.ys-pin-quick) .ys-mat {animation:ys-mat .22s ease-out}
+  .ys-framed:not(.ys-pin-quick) .ys-tack {animation:ys-land .515s .07s both}
+  @keyframes ys-mat {from {opacity:0;transform:scale(.99)}}
+  @keyframes ys-land {0%{opacity:0;transform:translate(24px,-17px) rotate(10deg)}30%{opacity:1}70%{transform:none}84%{transform:translateY(-2.5px) rotate(-4deg)}100%{transform:none}}
+}
+
+/* The caption and settings header share the same flat surface. */
+.ys-settings.prism-shell-bg {background:#222323}
+.ys-settings > div > header.ys-hud-bar {background:#222323}
+.ys-theme {background:#0002}
+.ys-theme button:is(:hover,:focus-visible) {background:#8882}
+.ys-theme button[aria-pressed=true] {background:#087eb9;color:white;box-shadow:0 1px 5px #0002}
+.clip-grid {position:relative;flex:1;overflow:auto;scrollbar-gutter:stable}
+.clip-slot {position:absolute;min-width:0}
+.clip-card {background:#ffffff0c;border:1px solid #ffffff17;border-radius:14px;overflow:hidden;transition:background .14s,border-color .14s}
+.clip-card:is(:hover,:focus-within){border-color:#38bdf877;background:#ffffff12}
+.clip-card header,.clip-actions {display:flex;align-items:center;gap:6px}
+.clip-card header {height:39px;padding:4px 10px 0 14px;color:var(--color-slate-400)}
+.clip-actions {margin-left:auto;gap:1px;opacity:0;pointer-events:none;transition:opacity .12s}
+.clip-card:is(:hover,:focus-within) .clip-actions {opacity:1;pointer-events:auto}
+.clip-card:is(:hover,:focus-within) .clip-star {display:none}
+@media(hover:none){.clip-actions {opacity:1;pointer-events:auto}.clip-star{display:none}}
+.clip-actions button {height:27px;width:27px;display:grid;place-items:center;border-radius:7px}
+.clip-actions button:is(:hover,:focus-visible){background:#0ea5e924;color:var(--color-sky-300)}
+.clip-actions [data-action=delete]:hover {background:#f437571a;color:var(--color-rose-400)}
+.clip-body {display:block;text-align:left;width:100%;padding:4px 14px 15px;font-size:13px;line-height:1.65}
+.clip-body>span:last-child {overflow-wrap:anywhere;white-space:pre-wrap;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:7;overflow:hidden}
+.clip-body img {width:100%;object-fit:contain;min-height:64px;max-height:240px;border-radius:9px;background:#80808014}
+.clip-card:focus-within button:focus-visible{outline:2px solid #0ea5e9;outline-offset:-3px}
+.history-item .record-actions {opacity:0;transition:opacity .12s}
+.history-item:is(:hover,:focus-within) .record-actions {opacity:1}
+@media(hover:none){.history-item .record-actions{opacity:1}}
+
+/* Only UI surfaces change theme. Screenshot, GIF and annotation pixels are untouched. */
+html[data-theme=light] :is(.ys-settings,.prism-shell-bg,.ys-hud-shell,.glass-surface,[data-ys-tools]) {
+  color-scheme:light;
+  --ys-tint:249,250,251;
+  --ys-border-glass:#22252b28;--ys-border-subtle:#22252b19;
+  --ys-input-bg:#ffffffcf;
+  --color-slate-50:#191c1f;--color-slate-100:#191c1f;--color-slate-200:#24272c;
+  --color-slate-300:#343941;--color-slate-400:#505966;--color-slate-500:#606875;
+  --color-slate-600:#69717b;--color-slate-700:#ced2d8;--color-slate-800:#e7eaef;
+  --color-slate-900:#f2f4f6;--color-slate-950:#fafbfc;
+  --color-sky-100:#08537c;--color-sky-200:#075784;--color-sky-300:#036294;--color-sky-400:#036fa4;
+  --color-emerald-200:#006440;--color-emerald-300:#02724e;--color-emerald-400:#05704c;
+  --color-amber-200:#804600;--color-amber-300:#885000;--color-rose-200:#ad193c;--color-rose-300:#b41e41;--color-rose-400:#b3193d;
+  --color-violet-200:#663ba5;--color-violet-300:#6334a9;--color-indigo-200:#433ea9;--color-indigo-300:#4946a9;
+  color:#191c1f;
+}
+html[data-theme=light] .ys-settings.prism-shell-bg,html[data-theme=light] .ys-settings > div > header.ys-hud-bar{background:#f8f9fa}
+html[data-theme=light] .ys-settings aside{background:#eef0f3;border-color:#0001}
+html[data-theme=light] .ys-theme{background:#e6e9ed}
+html[data-theme=light] :is(.ys-hud-shell,.rs.prism-shell-bg){background-image:linear-gradient(145deg,#ffffff6b,#ffffff20);border-color:#131b2b28}
+html[data-theme=light] #root > .ys-optical[data-tier=L2]+:is(.ys-hud-shell,.rs.prism-shell-bg){background-color:#fcfdffe0!important}
+html[data-theme=light] :is(.prism-glass-card,.clip-card,.history-item){background:#fff;border:1px solid #1f293719;box-shadow:0 2px 5px #11182706}
+html[data-theme=light] .clip-card:is(:hover,:focus-within){border-color:#0786c4a0}
+html[data-theme=light] :is(.prism-shell-bg,.ys-hud-shell) :is(input,textarea,select,.ys-glass-input){color:#22262c;background-color:#fff;border:1px solid #17253526}
+html[data-theme=light] .ys-settings :is(h1,.text-white:not(button),[class*="text-slate-"]) {text-shadow:none}
+html[data-theme=light] .ys-settings :is(h1,span.text-white,div.text-white){color:#191c1f}
+html[data-theme=light] .ys-settings :is([class*="bg-[#151618]"],[class*="bg-[#202123]"],[class*="bg-black/"]){background-color:#e9edf2}
+html[data-theme=light] :is(.prism-shell-bg,.ys-hud-shell) [class*="border-white/"]{border-color:#13202b1e}
+html[data-theme=light] :is(.prism-shell-bg,.ys-hud-shell) [class*="hover:bg-white/"]:hover{background-color:#19202b0e}
+html[data-theme=light] :is(.ys-pill-btn-active,.glass-btn,.ys-glass-input){color:#172431;text-shadow:none}
+html[data-theme=light] .glass-btn{background:#ffffffbd;box-shadow:0 1px 4px #0001;border-color:#0002}
+html[data-theme=light] .rs.prism-shell-bg{--line:#17243426;--muted:#475569;--soft:#2339540f;--active:#0ea5e922;--ink:#191c1f;--accent:#036696;--paper:#fff;color-scheme:light}
+html[data-theme=light] .rs .rsLayout.glass-surface{background:transparent}
+html[data-theme=light] .rs .rsWord:not([aria-pressed=true])::before{background:#1725350e;box-shadow:inset 0 0 0 1px #1725351a}
+html[data-theme=light] .ys-mat{--mat-top:#fff;--mat-base:#f1f3f5}
+html[data-theme=light] [data-ys-tools] .glass-surface{background:#f8fafce8;border-color:#15273830}
+html[data-theme=light] [data-ys-tools] .glass-surface >canvas{opacity:.15}
+html[data-theme=light] .ys-hud-shell .text-white:not([class*="bg-"]){color:#232832}
+html[data-theme=light] .ys-hud-shell :is(button[aria-pressed=true],button.bg-sky-500){color:white}
+
+html[data-theme=light] .rs .rsBody{background:#ffffffb8}
+html[data-theme=light] .rs :is(.rsMenu,.rsPopover,.rsDialog,.rsNotice,.rsEditArea){background:#fff;color:#202328;border-color:#0002;box-shadow:0 6px 22px #0002}
+html[data-theme=light] .rs .rsHead{color:#555e69}
+html[data-theme=light] :is(.ys-settings,.ys-hud-shell) button[aria-pressed=true][class*="aria-pressed:bg-sky-500"]{color:white}
+html[data-theme=light] .ys-settings button[class*="bg-sky-500/18"]{color:#036294}
+html[data-theme=light] .ys-settings [class*="divide-white"] > * {border-color:#0001}
+html[data-theme=light] .ys-settings :is(.clip-card header,.clip-card .clip-actions){color:#52606b}
+html[data-theme=light] .ys-settings .clip-card .clip-body{color:#202328}
+html[data-theme=light] .ys-settings .clip-card .clip-body:hover{color:#075784}
+html[data-theme=light] .ys-settings .clip-card button:focus-visible{outline-color:#0071ae}
+html[data-theme=light] .ys-pin-dock{background:#f8f9faf5;color:#222326;border-color:#0002;box-shadow:0 3px 10px #0002}
+html[data-theme=light] .ys-pin-dock :is(span,button){color:#234059}
+
+html[data-theme=light] :is(.prism-shell-bg,.ys-hud-shell) .ys-pill-btn{color:#3a4450;border-color:#17253526}
+html[data-theme=light] :is(.prism-shell-bg,.ys-hud-shell) .ys-pill-btn:hover{background:#0b76b00f;color:#075784}
+html[data-theme=light] :is(.prism-shell-bg,.ys-hud-shell) .ys-pill-btn-active{color:#075784}
+html[data-theme=light] .ys-settings [class*="hover:text-white"]:hover{color:#172431}
+html[data-theme=light] .ys-settings .glass-btn-sky{color:#fff}
+html[data-theme=light] [data-ys-tools] .glass-surface .text-white:not(.bg-sky-500){color:#192536}
+html[data-theme=light] .ys-hud-shell button[class*="bg-slate-900/80"]{color:#233243;border-color:#12263b33}
+html[data-theme=light] .ys-hud-shell button[class*="bg-slate-900/80"]:hover {color:white;background:#076791}
+
+html[data-theme=light] .ys-hud-shell .gifScreen button{color:white}
+html[data-theme=light] .ys-hud-shell .gifRow .glass-btn-sky{color:#fff}
+html[data-theme=light] .ys-hud-shell :is([class*="text-red-300"],[class*="text-red-400"]){color:#a8263b}
+html[data-theme=light] .ys-settings .clip-grid .clip-card header{background:none}
+html[data-theme=light] .ys-settings :is(input,select,textarea)::placeholder{color:#666d77}

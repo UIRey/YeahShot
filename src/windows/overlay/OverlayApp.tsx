@@ -196,6 +196,7 @@ function findMonitorRectForPoint(
 }
 
 interface LayerSnapshot {
+  cornerPx: number;
   session: CaptureReadyPayload;
   rgba: Uint8ClampedArray<ArrayBuffer>;
   mode: CaptureMode;
@@ -255,6 +256,7 @@ export const OverlayApp: React.FC = () => {
 
   const liveCursor = useRef({ x: 0, y: 0 });
   const [cursorCss, setCursorCss] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [cornerPx,setCornerPx]=useState(0)
   const [selection, setSelection] = useState<LogicalRect | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [snapStackIdx, setSnapStackIdx] = useState<number>(0);
@@ -315,6 +317,26 @@ export const OverlayApp: React.FC = () => {
   const toolDefs={rect:[Square,"矩形"],ellipse:[Circle,"椭圆"],loupe:[LoupeCalloutIcon,"放大镜"],arrow:[TaperedArrowIcon,"箭头"],pen:[Pencil,"画笔"],text:[Type,"文字"],step:[StepBadgeIcon,"序号"],emoji:[Smile,"贴纸"],mosaic:[MosaicIcon,"马赛克"],eraser:[Eraser,"消除笔"],watermark:[Stamp,"水印"]} as const
   type Drawing=keyof typeof toolDefs
   const slots:Drawing[][]=[["rect","ellipse","loupe"],["arrow"],["pen"],["text","step","emoji"],["mosaic","eraser","watermark"]]
+  const [peek,setPeek]=useState<number|null>(null)
+  const [lockedGroup,lockGroup]=useState<number|null>(null)
+  const hoverTimer=useRef<number|undefined>(undefined)
+  function cancelHover(){window.clearTimeout(hoverTimer.current)}
+  function resetPeek(){cancelHover();setPeek(null);lockGroup(null)}
+  function previewGroup(group:number){
+    cancelHover()
+    if(menu||lockedGroup!==null||sampling||isDragging||(group>=0&&group===chosenGroup))return
+    hoverTimer.current=window.setTimeout(()=>{hideBtnTip();setPeek(group)},180)
+  }
+  function leaveTools(){
+    hideBtnTip();cancelHover()
+    hoverTimer.current=window.setTimeout(()=>setPeek(null),300)
+  }
+  useEffect(()=>{
+    resetPeek()
+    const dismiss=(e:MouseEvent)=>{if(!(e.target as Element).closest?.("[data-ys-tools]"))resetPeek()}
+    window.addEventListener("mousedown",dismiss,true)
+    return ()=>{cancelHover();window.removeEventListener("mousedown",dismiss,true)}
+  },[session?.id,selection,isDragging])
   const [remembered,remember]=useState<Drawing[]>(()=>slots.map((group,i)=>{
     const saved=localStorage.getItem("tool."+i);
     return group.find(k=>k!=="watermark"&&k===saved)??group[0];
@@ -338,8 +360,9 @@ export const OverlayApp: React.FC = () => {
   },[session?.id])
   useEffect(()=>{if(!menu)return;const dismiss=(e:MouseEvent)=>{if(!(e.target as Element).closest("[data-ys-tools]")){setMenu(null);e.stopPropagation()}}
    window.addEventListener("mousedown",dismiss,true);return()=>window.removeEventListener("mousedown",dismiss,true)},[menu])
-  function toggleMark(e:React.MouseEvent){e.preventDefault();e.stopPropagation();if(watermarkConfig.enabled){setMenu(null);setWatermarkOpen(true)}}
+  function toggleMark(e:React.MouseEvent){resetPeek();e.preventDefault();e.stopPropagation();if(watermarkConfig.enabled){setMenu(null);setWatermarkOpen(true)}}
   function pickTool(i:number,k:Drawing,toggle:boolean){
+    resetPeek();
     const off=toggle&&!watermarkOpen&&annotationTool===k
     setMenu(null);setDraftOutside(false);hideBtnTip()
     if(k==="watermark"){
@@ -450,6 +473,7 @@ export const OverlayApp: React.FC = () => {
   }, []);
 
   const resetAnnotationState = useCallback(() => {
+    setCornerPx(0)
     sample(false);setMenu(null);
     setAnnotationTool("none");
     setShapes([]);
@@ -520,6 +544,7 @@ export const OverlayApp: React.FC = () => {
       setNestDepth(prev.session.nestDepth || layerStackRef.current.length + 1);
       setFrameReadyId(prev.session.id);
       setMode(prev.mode);
+      setCornerPx(prev.cornerPx);
       setSelection(prev.selection);
       setAnnotationTool("none");
       setShapes(prev.shapes);
@@ -586,7 +611,7 @@ export const OverlayApp: React.FC = () => {
         if (!popped || sessionId !== lastSessionIdRef.current) return;
         restorePreviousLayer({
           text: failedFrame
-            ? "嵌套截图加载失败，已返回上一层"
+            ? "截图加载失败，已返回上一层"
             : `已返回上层`,
           hex: failedFrame ? "#EF4444" : "#6366F1",
           textColor: "#F8FAFC",
@@ -971,6 +996,7 @@ export const OverlayApp: React.FC = () => {
   // Snapshot ref so nested-capture-ready listener always reads fresh current layer state
   const currentSnapshotRef = useRef<Omit<LayerSnapshot, "session" | "rgba"> | null>(null);
   currentSnapshotRef.current = {
+    cornerPx,
     mode,
     selection,
     shapes,
@@ -1145,6 +1171,10 @@ export const OverlayApp: React.FC = () => {
   const physSel =
     selection && selection.width >= MIN_SELECTION_PX ? selectionToPhysical(selection) : null;
 
+  const maxCorner=physSel?Math.floor(Math.min(physSel.width,physSel.height)/2):0
+  const radiusPx=Math.min(maxCorner,cornerPx)
+  const cornerScale=session?session.width/Math.max(1,viewportW):1
+  const cornerCss=radiusPx/cornerScale
   const hasOutsideAnn = useMemo(
     () => (selection ? hasOutsideAnnotations(shapes, selection) : false),
     [selection, shapes]
@@ -1173,7 +1203,7 @@ export const OverlayApp: React.FC = () => {
     if (!selection || !session) return null;
     const exportRect = exportInfo?.rect ?? selection;
     const exportPhys = selectionToPhysical(exportRect);
-    const needsComposite = shapes.length > 0 || outsideMaskActive || watermarkConfig.enabled;
+    const needsComposite = radiusPx>0 || shapes.length > 0 || outsideMaskActive || watermarkConfig.enabled;
     if (!needsComposite || !rgbaRef.current) {
       return { pngBase64: null, exportPhys };
     }
@@ -1189,7 +1219,8 @@ export const OverlayApp: React.FC = () => {
       backdropIsLight,
       backdropOpacity,
       shapes,
-      watermarkConfig
+      watermarkConfig,
+      radiusPx
     );
     return { pngBase64, exportPhys };
   }, [
@@ -1204,6 +1235,7 @@ export const OverlayApp: React.FC = () => {
     backdropIsLight,
     backdropOpacity,
     watermarkConfig,
+    radiusPx,
   ]);
 
   const handleCommitEraser = useCallback(
@@ -1284,7 +1316,7 @@ export const OverlayApp: React.FC = () => {
       if (lastSessionIdRef.current !== sid) return;
       if (res.boxes.length === 0) {
         showToast({
-          text: `离线扫描完成 (${res.elapsedMs}ms)：未发现所选类型的敏感信息`,
+          text: `未发现所选类型的敏感信息`,
           hex: "#0EA5E9",
           textColor: "#F8FAFC",
         });
@@ -1312,13 +1344,13 @@ export const OverlayApp: React.FC = () => {
       setRedacted(true);setShapes((prev) => [...prev, ...newBoxes]);
       setRedoStack([]);
       showToast({
-        text: `离线脱敏完成 (${res.elapsedMs}ms)：已自动打码 ${newBoxes.length} 处（右键单个马赛克可取消）`,
+        text: `已打码 ${newBoxes.length} 处，右键可撤销`,
         hex: "#10B981",
         textColor: "#FFFFFF",
       });
     } catch (err) {
       if (lastSessionIdRef.current !== sid) return;
-      showToast({ text: `离线脱敏失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+      showToast({ text: `打码失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
     } finally {
       if (lastSessionIdRef.current === sid) setRedacting(false);
     }
@@ -1432,6 +1464,7 @@ export const OverlayApp: React.FC = () => {
       y: targetPhys.y,
       width: targetPhys.width,
       height: targetPhys.height,
+      cornerRadius: radiusPx,
       annotatedPngBase64: built?.pngBase64 ?? null,
       blocks: null,
       translations: null,
@@ -1458,6 +1491,7 @@ export const OverlayApp: React.FC = () => {
 
     nestDepth,
     restorePreviousLayer,
+    radiusPx,
     buildCompositePngIfNeeded,
     selectionToPhysical,
   ]);
@@ -1939,6 +1973,7 @@ export const OverlayApp: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!session) return;
+      if(e.key==="Escape"&&(peek!==null||lockedGroup!==null)){e.preventDefault();resetPeek();return}
       if(sampling){if(e.key==="Escape")sample(false);return}
       if(e.key==="Escape"&&(watermarkOpen||menu)){e.preventDefault();setWatermarkOpen(false);setMenu(null);return}
       if (frameLoad.current && e.key !== "Escape") return;
@@ -2145,7 +2180,7 @@ export const OverlayApp: React.FC = () => {
     hoveredStack.length,
 
     annotationTool,
-    sampling,watermarkOpen,menu,
+    sampling,watermarkOpen,menu,peek,lockedGroup,
     shapes.length,
     redoStack.length,
     viewportW,
@@ -2280,15 +2315,18 @@ export const OverlayApp: React.FC = () => {
   const maxBar=Math.max(240,selectionMonitorRect.width-24)
   const capsuleEstW=Math.min(mainWidth,maxBar)
   const currentTool=watermarkOpen?remembered[4]:annotationTool==="select"?lastTool.current:annotationTool==="none"||annotationTool==="spotlight"?"rect":annotationTool
-  const activeGroup=menu==="long"||!hasSecondaryBar?-1:slots.findIndex(group=>group.some(key=>key===currentTool))
+  const chosenGroup=menu==="long"||!hasSecondaryBar?-1:slots.findIndex(group=>group.some(key=>key===currentTool))
+  const preview=lockedGroup??peek
+  const longOpen=menu==="long"||preview===-1
+  const activeGroup=preview??chosenGroup
   const anchorX=buttonX
   let subLeft=clamp(anchorX-subWidth/2,selectionMonitorRect.x+12,Math.max(selectionMonitorRect.x+12,selectionMonitorRect.x+selectionMonitorRect.width-subWidth-12))
-  const showSub=hasSecondaryBar&&(menu==="long"||slots[activeGroup]?.length>1||shapes.length>0||redoStack.length>0)
-  const hasProperties=watermarkOpen||(annotationTool!=="none"&&annotationTool!=="select"&&menu!=="long")
+  const showSub=preview!==null||hasSecondaryBar&&(menu==="long"||slots[activeGroup]?.length>1||shapes.length>0||redoStack.length>0)
+  const hasProperties=preview===null&&(watermarkOpen||(annotationTool!=="none"&&annotationTool!=="select"&&menu!=="long"))
   const totalBarH=MAIN_BAR_H+(Number(showSub)+Number(hasProperties))*(BAR_GAP+SEC_BAR_H)
   let propLeft=clamp(showSub?subLeft:anchorX-36,selectionMonitorRect.x+12,selectionMonitorRect.x+selectionMonitorRect.width-propWidth-12)
 
-  const anchorRect = exportInfo?.expanded ? exportInfo.rect : selection;
+  const anchorRect = selection;
   let capsuleLeft = 0;
   let capsuleTop = 0;
   let capsuleBelow = true;
@@ -2307,27 +2345,25 @@ export const OverlayApp: React.FC = () => {
     const spaceBelow = monBottom - belowAnchorY;
     const spaceAbove = anchorRect.y - 10 - monTop;
 
-    // Outward-growing secondary bar:
-    if(spaceBelow>=totalBarH){
-      capsuleTop=belowAnchorY
-    }else if(spaceAbove>=totalBarH){
-      capsuleBelow=false
-      capsuleTop=anchorRect.y-10-totalBarH
-    }else{
-      const left=selectionMonitorRect.x+12,right=left+maxBar;
-      const stackWidth=Math.max(capsuleEstW,showSub?subWidth:0,hasProperties?propWidth:0)
-      const after=anchorRect.x+anchorRect.width+10,before=anchorRect.x-10-stackWidth
-      const side=after+stackWidth<=right?after:before>=left?before:null
-      if(side!==null){
-        capsuleLeft=side
-        capsuleTop=clamp(anchorRect.y,monTop,Math.max(monTop,monBottom-totalBarH))
-        subLeft=clamp(subLeft,side,side+stackWidth-subWidth)
-        propLeft=clamp(propLeft,side,side+stackWidth-propWidth)
-      }else{
-        capsuleBelow=spaceBelow>=spaceAbove
-        capsuleTop=capsuleBelow?Math.max(monTop,monBottom-totalBarH):monTop
+    // Anchor the main row independently of how many property rows are open.
+    let mainY=spaceBelow>=MAIN_BAR_H ? belowAnchorY :
+      spaceAbove>=MAIN_BAR_H ? anchorRect.y-10-MAIN_BAR_H :
+      clamp(belowAnchorY,monTop,Math.max(monTop,monBottom-MAIN_BAR_H))
+    const extra=2*(BAR_GAP+SEC_BAR_H)
+    if(spaceBelow<MAIN_BAR_H && spaceAbove<MAIN_BAR_H){
+      const rightEdge=selectionMonitorRect.x+selectionMonitorRect.width-12
+      const side=anchorRect.x+anchorRect.width+10
+      const before=anchorRect.x-10-capsuleEstW
+      if(side+capsuleEstW<=rightEdge||before>=selectionMonitorRect.x+12){
+        capsuleLeft=side+capsuleEstW<=rightEdge?side:before
+        mainY=clamp(anchorRect.y,monTop,Math.max(monTop,monBottom-MAIN_BAR_H-extra))
+        subLeft=clamp(subLeft,capsuleLeft,Math.max(capsuleLeft,rightEdge-subWidth))
+        propLeft=clamp(propLeft,capsuleLeft,Math.max(capsuleLeft,rightEdge-propWidth))
       }
     }
+    const below=monBottom-mainY-MAIN_BAR_H,above=mainY-monTop
+    capsuleBelow=below>=extra && (spaceBelow>=MAIN_BAR_H||above<extra) || (above<extra&&below>above)
+    capsuleTop=mainY-(capsuleBelow?0:totalBarH-MAIN_BAR_H)
   }
 
   const showBtnTip = (text: string, e: React.MouseEvent<HTMLElement>) => {
@@ -2352,14 +2388,16 @@ export const OverlayApp: React.FC = () => {
 
   const snappedLogical = hoveredWindow ? physRectToLogical(hoveredWindow) : null;
 
+  // Meet the 45-degree point of the arc. Keep the drag target above the mask.
+  const arcOffset=(exportInfo?.expanded?0:cornerCss*(1-Math.SQRT1_2))-5
   const handles: { dir: HandleDir; style: React.CSSProperties; cursor: string }[] = [
-    { dir: "nw", style: { left: -5, top: -5 }, cursor: "nwse-resize" },
+    { dir: "nw", style: { left: arcOffset, top: arcOffset }, cursor: "nwse-resize" },
     { dir: "n", style: { left: "50%", top: -5, transform: "translateX(-50%)" }, cursor: "ns-resize" },
-    { dir: "ne", style: { right: -5, top: -5 }, cursor: "nesw-resize" },
+    { dir: "ne", style: { right: arcOffset, top: arcOffset }, cursor: "nesw-resize" },
     { dir: "e", style: { right: -5, top: "50%", transform: "translateY(-50%)" }, cursor: "ew-resize" },
-    { dir: "se", style: { right: -5, bottom: -5 }, cursor: "nwse-resize" },
+    { dir: "se", style: { right: arcOffset, bottom: arcOffset }, cursor: "nwse-resize" },
     { dir: "s", style: { left: "50%", bottom: -5, transform: "translateX(-50%)" }, cursor: "ns-resize" },
-    { dir: "sw", style: { left: -5, bottom: -5 }, cursor: "nesw-resize" },
+    { dir: "sw", style: { left: arcOffset, bottom: arcOffset }, cursor: "nesw-resize" },
     { dir: "w", style: { left: -5, top: "50%", transform: "translateY(-50%)" }, cursor: "ew-resize" },
   ];
 
@@ -2574,6 +2612,7 @@ export const OverlayApp: React.FC = () => {
               style={{
                 left: exportInfo.rect.x,
                 top: exportInfo.rect.y,
+                borderRadius:cornerCss,
                 width: exportInfo.rect.width,
                 height: exportInfo.rect.height,
               }}
@@ -2583,8 +2622,8 @@ export const OverlayApp: React.FC = () => {
                 {selectionToPhysical(exportInfo.rect).height} px（
                 {backdropMode === "auto"
                   ? backdropIsLight
-                    ? "自动浅白柔焦"
-                    : "自动深暗柔焦"
+                    ? "浅色"
+                    : "深色"
                   : backdropMode === "light"
                     ? "纯白批注边"
                     : "纯黑批注边"}
@@ -2612,6 +2651,7 @@ export const OverlayApp: React.FC = () => {
               top: selection.y,
               width: selection.width,
               height: selection.height,
+              borderRadius:exportInfo?.expanded?0:cornerCss,
               cursor:
                 annotationTool !== "none" ? "default" : "move",
             }}
@@ -2626,22 +2666,31 @@ export const OverlayApp: React.FC = () => {
                 void handleCopySelection();
             }}
           >
+            {physSel&&!isDragging&&!inPlaceActive&&annotationTool==="none"&&Math.min(selection.width,selection.height)>=44&&
+              (["tl","tr","bl","br"] as const).map(corner=>
+                <CornerGrip key={corner} corner={corner} value={radiusPx} max={maxCorner} scale={cornerScale} set={setCornerPx}/>)}
             {/* Single-line HUD badge */}
             {physSel && (
               <div
                 className="pointer-events-none absolute left-0 z-30 flex w-max items-center gap-2 whitespace-nowrap rounded-lg border border-white/15 bg-slate-950/88 px-2.5 py-1 font-mono text-[11px] text-slate-100 shadow-lg backdrop-blur-md"
-                style={badgeAbove ? { bottom: "calc(100% + 6px)" } : { top: "calc(100% + 6px)" }}
+                style={{
+                  left:clamp(badgeAbove?selection.x:selection.width>=250?selection.x+selection.width/2-85:
+                    selection.x+selection.width+190<=selectionMonitorRect.x+selectionMonitorRect.width?selection.x+selection.width+10:selection.x-184,
+                    selectionMonitorRect.x+4,selectionMonitorRect.x+selectionMonitorRect.width-184)-selection.x,
+                  ...(badgeAbove?{bottom:"calc(100% + 6px)"}:{top:6})
+                }}
               >
                 <span>
                   {physSel.width} × {physSel.height}
                 </span>
+                {!isDragging&&!inPlaceActive&&<CornerInput value={radiusPx} max={maxCorner} set={setCornerPx}/>}
                 {inPlaceActive && (
                   <>
                     <span className="text-slate-500">|</span>
                     {inPlacePhase === "ocr" ? (
                       <span className="flex items-center gap-1 font-sans text-sky-300">
                         <Loader2 className="h-3 w-3 animate-spin" />
-                        离线 OCR 识别中…
+                        识别中…
                       </span>
                     ) : inPlacePhase === "translating" ? (
                       <span className="flex items-center gap-1 font-sans text-sky-300">
@@ -2751,6 +2800,7 @@ export const OverlayApp: React.FC = () => {
               handles.map((h) => (
                 <div
                   key={h.dir}
+                  data-resize={h.dir}
                   className="absolute h-2.5 w-2.5 rounded-full border border-sky-300 bg-white shadow"
                   style={{ ...h.style, cursor: h.cursor }}
                   onMouseDown={(e) => startHandleDrag(h.dir, e)}
@@ -2758,6 +2808,17 @@ export const OverlayApp: React.FC = () => {
               ))}
           </div>
 
+          {cornerCss>0&&<svg className={"pointer-events-none fixed "+(annotationTool==="none"?"z-[19]":"z-[31]")} style={{
+            left:exportInfo?.rect.x??selection.x, top:exportInfo?.rect.y??selection.y,
+            width:exportInfo?.rect.width??selection.width,height:exportInfo?.rect.height??selection.height
+          }}>
+            <defs><mask id="ys-cut">
+              <rect width="100%" height="100%" fill="white"/>
+              <rect width="100%" height="100%" rx={cornerCss} fill="black"/>
+            </mask></defs>
+            <rect width="100%" height="100%" mask="url(#ys-cut)" fill="rgba(2,6,23,.46)"/>
+
+          </svg>}
           {/* Mount Full-Viewport Annotation Layer when annotating, shapes exist, or watermark is enabled */}
           {(annotationTool !== "none" || shapes.length > 0 || watermarkConfig.enabled) && (
               <AnnotationLayer
@@ -2782,7 +2843,7 @@ export const OverlayApp: React.FC = () => {
                 loupeZoom={loupeZoom}
                 loupeShape={loupeShape}
                 eraserRadius={eraserRadius}
-                watermark={watermarkConfig}
+                watermark={watermarkConfig} watermarkRect={exportInfo?.rect}
                 shapes={shapes}
                 onAddShape={(s) => {
                   setShapes((prev) => [...prev, s]);
@@ -2834,7 +2895,7 @@ export const OverlayApp: React.FC = () => {
             >
               <Layers className="h-3.5 w-3.5" />
               <span>
-                嵌套截图 · 第 {nestDepth} 层{nestDepth >= 3 ? "（已达上限）" : ""}
+                第 {nestDepth} 层{nestDepth >= 3 ? "（已达上限）" : ""}
               </span>
               <span className="opacity-50">|</span>
               <span className="text-[11px] opacity-85">复制/保存/钉选后自动返回上层</span>
@@ -2862,7 +2923,7 @@ export const OverlayApp: React.FC = () => {
           onMouseDown={(e) => e.stopPropagation()}
         >
           <div className="flex flex-col px-1">
-            <span className="text-[10px] font-semibold text-violet-300">嵌套剪贴板暂存</span>
+            <span className="text-[10px] font-semibold text-violet-300">收集箱</span>
             <span className="text-[10px] text-slate-400">点缩略图随时重复制</span>
           </div>
           {stagedClips.map((clip) => (
@@ -2890,7 +2951,7 @@ export const OverlayApp: React.FC = () => {
             type="button"
             onClick={() => setStagedClips([])}
             className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-            title="清空暂存槽"
+            title="清空收集箱"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -2917,7 +2978,7 @@ export const OverlayApp: React.FC = () => {
             </span>
             <span className="text-slate-500">|</span>
             <span className="text-slate-300">
-              滚轮/Tab 切区域层级 · 拖动自动磁吸 (按 Alt 自由微调){session.nestedHotkey && ` · ${session.nestedHotkey} 嵌套`} · C 取色 · Esc 取消
+              滚轮切换选区 · Alt 自由调整{session.nestedHotkey && ` · ${session.nestedHotkey} 嵌套`} · C 取色 · Esc 取消
             </span>
           </div>
         </div>
@@ -2986,11 +3047,11 @@ export const OverlayApp: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleDetachInPlace}
-                    title="弹出独立结果窗（支持大爆炸分词、双语对照与跨窗口复制）"
+                    title="打开结果"
                     className="flex items-center gap-1.5 rounded-xl bg-sky-500/20 px-2.5 py-1.5 text-sky-100 transition hover:bg-sky-500/35"
                   >
                     <Scissors size={14} />
-                    <span>独立窗/分词</span>
+                    <span>分词</span>
                   </button>
 
                   <span className="mx-0.5 h-4 w-px bg-white/15" />
@@ -3010,7 +3071,7 @@ export const OverlayApp: React.FC = () => {
                     type="button"
                     disabled={!ready}
                     onClick={() => void handleCopyInPlaceImage()}
-                    title="复制 1:1 高清译图到剪贴板"
+                    title="复制译图"
                     className="flex items-center gap-1 rounded-xl px-2 py-1.5 transition hover:bg-white/15 disabled:opacity-40"
                   >
                     <ImageIcon size={14} />
@@ -3021,7 +3082,7 @@ export const OverlayApp: React.FC = () => {
                     type="button"
                     disabled={inPlaceBlocks.length === 0}
                     onClick={() => void handlePinInPlace()}
-                    title="钉选到桌面（支持一键切换原图/译文，快捷键 T）"
+                    title="钉图 (T)"
                     className="flex items-center gap-1 rounded-xl px-2 py-1.5 transition hover:bg-white/15 disabled:opacity-40"
                   >
                     <Pin size={14} />
@@ -3077,7 +3138,7 @@ export const OverlayApp: React.FC = () => {
           const down=below>=desired&&(capsuleBelow||above<desired)||above<desired&&below>above
           const menuHeight=Math.max(0,Math.min(desired,down?below:above))
           const menuTop=down?capsuleTop+totalBarH+8:capsuleTop-menuHeight-8
-          const secondaryBarEl = hasSecondaryBar ? (
+          const secondaryBarEl = showSub ? (
             <LiquidGlassSurface
               tier={effectiveGlassTier}
               cropTexture bgRgba={rgbaRef.current}
@@ -3096,9 +3157,9 @@ export const OverlayApp: React.FC = () => {
               <div
                 className={`flex h-[44px] max-w-full overflow-x-auto items-center gap-1.5 whitespace-nowrap px-3 text-xs text-slate-100 ${nestTheme.tintBg}`}
               >
-{menu==="long"?<>
- <button className="flex items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15" onClick={()=>{setMenu(null);void handleStartStitch("scroll1d")}}><ScrollText size={16}/>滚动截图</button>
- <button className="flex items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15" onClick={()=>{setMenu(null);void handleStartStitch("pan2d")}}><Map size={16}/>全景截图</button>
+{longOpen?<>
+ <button className="flex items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15" onClick={()=>{resetPeek();setMenu(null);void handleStartStitch("scroll1d")}}><ScrollText size={16}/>滚动截图</button>
+ <button className="flex items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15" onClick={()=>{resetPeek();setMenu(null);void handleStartStitch("pan2d")}}><Map size={16}/>全景截图</button>
  </>:<>
  {activeGroup>=0&&slots[activeGroup].length>1&&slots[activeGroup].map(key=>{
    const [Icon,label]=toolDefs[key]
@@ -3276,7 +3337,7 @@ const propertyBar=hasProperties?(
                           setStepBaseOffset(0);
                           setShapes((prev) => prev.filter((s) => s.tool !== "step"));
                         }}
-                        onMouseEnter={(e) => showBtnTip("清空序号并重置从 1 开始", e)}
+                        onMouseEnter={(e) => showBtnTip("重置序号", e)}
                         onMouseLeave={hideBtnTip}
                         className="rounded-md bg-white/8 px-1.5 py-0.5 text-[10px] text-slate-200 transition hover:bg-white/18"
                       >
@@ -3322,7 +3383,7 @@ const propertyBar=hasProperties?(
                       disabled={redacting}
                       onClick={() => {setMenu(null);void handleAutoRedact()}}
                       onMouseEnter={(e) =>
-                        showBtnTip("完全离线本地 OCR 识别并自动打码敏感信息（手机/邮箱/证件/IP/密钥）", e)
+                        showBtnTip("识别并遮盖敏感信息", e)
                       }
                       onMouseLeave={hideBtnTip}
                       className="flex h-full items-center gap-1.5 rounded-l-[10px] px-2.5 text-xs hover:bg-white/10 disabled:text-sky-300"
@@ -3383,7 +3444,7 @@ const propertyBar=hasProperties?(
                       type="button"
                       aria-label={lbl}
                       onClick={() => setBackdropMode(m)}
-                      onMouseEnter={(e) => showBtnTip("框外批注背景蒙版模式", e)}
+                      onMouseEnter={(e) => showBtnTip("框外背景", e)}
                       onMouseLeave={hideBtnTip}
                       className={`rounded-full px-2 py-0.5 transition ${
                         backdropMode === m
@@ -3439,7 +3500,7 @@ const propertyBar=hasProperties?(
                   <>
                     <span
                       onMouseEnter={(e) =>
-                        showBtnTip(`当前处于第 ${nestDepth} 层嵌套截图 (共 3 层上限)`, e)
+                        showBtnTip(`第 ${nestDepth} 层，最多三层`, e)
                       }
                       onMouseLeave={hideBtnTip}
                       className={`mr-0.5 inline-flex h-6 items-center rounded-lg border px-2 font-mono text-[11px] font-bold tracking-wide shadow-sm ${nestTheme.badgeBg}`}
@@ -3451,13 +3512,17 @@ const propertyBar=hasProperties?(
                 )}
 
 {slots.map((group,index)=>{
- const item=activeGroup===index?currentTool:remembered[index]
+ const item=chosenGroup===index?currentTool:remembered[index]
  const [Icon,label]=toolDefs[item]
- return <button type="button" key={index} data-anchor={activeGroup===index||undefined} aria-pressed={activeGroup===index} aria-label={label}
+ return <button type="button" key={index} data-anchor={activeGroup===index||undefined} aria-pressed={chosenGroup===index} aria-expanded={group.length>1?activeGroup===index:undefined} aria-label={label}
  className={`relative flex h-9 ${group.length>1?"w-11":"w-9"} shrink-0 items-center justify-center rounded-xl hover:bg-white/15 aria-pressed:bg-sky-500`}
- onClick={()=>pickTool(index,item,true)} onContextMenu={index===4?toggleMark:undefined}
- onMouseEnter={e=>showBtnTip(label,e)} onMouseLeave={hideBtnTip}>
- <Icon className="h-[19px] w-[19px]"/>{group.length>1&&<ChevronDown aria-hidden size={13} strokeWidth={2.4} className="ml-0.5"/>}
+ onClick={e=>{
+   if(group.length>1&&(e.target as Element).closest("[data-dropdown]")){
+     cancelHover();setPeek(null);setMenu(null);lockGroup(lockedGroup===index?null:index);hideBtnTip()
+   }else pickTool(index,item,true)
+ }} onContextMenu={index===4?toggleMark:undefined}
+ onMouseEnter={e=>{showBtnTip(label,e);setPeek(null);if(!e.buttons&&group.length>1)previewGroup(index)}} onMouseLeave={()=>{cancelHover();hideBtnTip()}}>
+ <Icon className="h-[19px] w-[19px]"/>{group.length>1&&<span data-dropdown className="grid h-full w-4 place-items-center"><ChevronDown aria-hidden size={13} strokeWidth={2.4} style={{transform:capsuleBelow?"":"rotate(180deg)"}}/></span>}
  {index===4&&watermarkConfig.enabled&&<i className="absolute right-0.5 top-0.5 h-2 w-2 animate-pulse rounded-full bg-emerald-400"/>}</button>
 })}
 
@@ -3486,9 +3551,9 @@ const propertyBar=hasProperties?(
                   <ScanText className="h-[19px] w-[19px]" strokeWidth={1.9} />
                 </button>
 
-<button aria-label="长图" aria-expanded={menu==="long"} disabled={nestDepth>1} data-anchor={menu==="long"||undefined}
+<button aria-label="长图" aria-expanded={longOpen} disabled={nestDepth>1} data-anchor={longOpen||undefined}
  className="relative flex h-9 w-11 shrink-0 items-center justify-center rounded-xl hover:bg-white/15 aria-expanded:bg-sky-500 disabled:opacity-35"
- onClick={()=>{setWatermarkOpen(false);setAnnotationTool("none");setMenu(menu==="long"?null:"long")}} onMouseEnter={e=>showBtnTip(nestDepth>1?"请返回首层使用":"滚动 / 全景",e)} onMouseLeave={hideBtnTip}><ScrollText size={19}/><ChevronDown aria-hidden size={13} strokeWidth={2.4} className="ml-0.5"/></button>
+ onClick={()=>{resetPeek();setWatermarkOpen(false);setAnnotationTool("none");setMenu(menu==="long"?null:"long")}} onMouseEnter={e=>{setPeek(null);showBtnTip(nestDepth>1?"请返回首层使用":"滚动 / 全景",e);if(!e.buttons&&nestDepth===1)previewGroup(-1)}} onMouseLeave={()=>{cancelHover();hideBtnTip()}}><ScrollText size={19}/><ChevronDown style={{transform:capsuleBelow?"":"rotate(180deg)"}} aria-hidden size={13} strokeWidth={2.4} className="ml-0.5"/></button>
 
 <button type="button" aria-label={recording?"停止录制":"录制 GIF"} disabled={nestDepth>1&&!recording}
  onClick={()=>recording?void invoke("stop_gif_recording").then(()=>closeOverlay()).catch(e=>showToast({text:String(e),hex:"#ef4444",textColor:"#fff"})):void handleStartGif()}
@@ -3563,7 +3628,7 @@ const propertyBar=hasProperties?(
                   type="button"
                   aria-label="钉选贴图到桌面"
                   onClick={() => void handlePinSelection()}
-                  onMouseEnter={(e) => showBtnTip("钉选贴图到桌面 (T)", e)}
+                  onMouseEnter={(e) => showBtnTip("钉图 (T)", e)}
                   onMouseLeave={hideBtnTip}
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-100 transition hover:bg-white/15 hover:text-white"
                 >
@@ -3588,12 +3653,12 @@ const propertyBar=hasProperties?(
 
                 <button
                   type="button"
-                  aria-label={nestDepth > 1 ? "复制到暂存槽并返回上层" : "复制截图到剪贴板"}
+                  aria-label={nestDepth > 1 ? "复制并返回上层" : "复制截图到剪贴板"}
                   onClick={() => void handleCopySelection()}
                   onMouseEnter={(e) =>
                     showBtnTip(
                       nestDepth > 1
-                        ? `复制并存至 第 ${nestDepth} 层 暂存槽 · 返回上层 (Ctrl+C)`
+                        ? `复制并返回上层 (Ctrl+C)`
                         : "复制截图到剪贴板 (Ctrl+C / 双击选区)",
                       e
                     )
@@ -3611,11 +3676,12 @@ const propertyBar=hasProperties?(
 
           const dir=capsuleBelow?'top':'bottom'
 
-          return <div ref={barRoot} data-ys-tools className="fixed z-40 cursor-default" style={{left:capsuleLeft,top:barTop}} onMouseDown={e=>e.stopPropagation()} onMouseLeave={hideBtnTip}>
+          return <div ref={barRoot} data-ys-tools className="fixed z-40 cursor-default" style={{left:capsuleLeft,top:barTop}} onMouseDown={e=>{e.stopPropagation();cancelHover()}} onMouseEnter={cancelHover} onMouseLeave={leaveTools}>
              <div ref={mainRef} className="w-max" style={{maxWidth:maxBar}} onScrollCapture={()=>measureBars()}>{mainBarEl}</div>
-             {hasProperties&&<div ref={propRef} onMouseDown={e=>{if(!(e.target as Element).closest("input,select"))e.preventDefault()}} className="fixed w-max" style={{left:propLeft,top:propTop,maxWidth:maxBar}}>{propertyBar}</div>}
-             {showSub&&<div ref={subRef} className="fixed w-max" style={{left:subLeft,top:subTop,maxWidth:maxBar}}>
+             {hasProperties&&<div ref={propRef} onMouseDown={e=>{if(!(e.target as Element).closest("input,select"))e.preventDefault()}} className="fixed w-max ys-expand" style={{left:propLeft,top:propTop,maxWidth:maxBar}}>{propertyBar}</div>}
+             {showSub&&<div ref={subRef} onMouseEnter={cancelHover} className="fixed w-max ys-expand" style={{left:subLeft,top:subTop,maxWidth:maxBar}}>
               <i className="absolute z-10 h-2 w-2 rotate-45 bg-slate-800 border-white/30" style={{left:clamp(anchorX-subLeft-4,12,subWidth-20),[dir]:-3,...(capsuleBelow?{borderTopWidth:1,borderLeftWidth:1}:{borderRightWidth:1,borderBottomWidth:1})}}/>
+              <span aria-hidden className="absolute inset-x-0 h-2" style={{[dir]:-8}}/>
               {secondaryBarEl}
              </div>}
              {(menu==="color"||menu==='categories')&&<div className="fixed z-20 overflow-auto rounded-2xl" style={{left:clamp(subLeft,selectionMonitorRect.x+10,selectionMonitorRect.x+selectionMonitorRect.width-390),top:menuTop,maxHeight:Math.min(menuHeight,selectionMonitorRect.height-16),maxWidth:maxBar}}>
@@ -3722,6 +3788,35 @@ const propertyBar=hasProperties?(
 };
 
 
+type CornerProps={value:number;max:number;set:(n:number)=>void}
+function CornerGrip({value,max,scale,set,corner}:CornerProps&{scale:number;corner:"tl"|"tr"|"bl"|"br"}){
+  const start=useRef<{x:number;y:number;r:number}|null>(null)
+  const inset=Math.min(max/scale-11,14+value/scale*(1-Math.SQRT1_2))
+  const right=corner.endsWith("r"),bottom=corner.startsWith("b")
+  return <button aria-label="拖动调整圆角" data-corner={corner} title="拖动调整圆角，双击恢复直角"
+    className="absolute z-40 grid h-5 w-5 touch-none place-items-center rounded-full group"
+    style={{[right?"right":"left"]:inset - 10,[bottom?"bottom":"top"]:inset-10,cursor:right===bottom?"nwse-resize":"nesw-resize"}}
+    onMouseDown={e=>e.stopPropagation()} onDoubleClick={e=>{e.stopPropagation();set(0)}}
+    onPointerDown={e=>{if(e.button!==0)return;e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);start.current={x:e.clientX,y:e.clientY,r:value}}}
+    onPointerMove={e=>{const s=start.current;if(s&&e.currentTarget.hasPointerCapture(e.pointerId))set(Math.round(clamp(s.r+((e.clientX-s.x)*(right?-1:1)+(e.clientY-s.y)*(bottom?-1:1))*scale/(2*(1-Math.SQRT1_2)),0,max)))}}
+    onLostPointerCapture={()=>{start.current=null}}>
+    <i className="h-2.5 w-2.5 rounded-full border-2 border-sky-500 bg-white shadow-[0_0_0_1px_#ffffff,0_1px_4px_#0008] transition-transform group-hover:scale-125"/>
+  </button>
+}
+function CornerInput({value,max,set}:CornerProps){
+  const original=useRef(value)
+  const [empty,clear]=useState(false)
+  return <label className="pointer-events-auto flex items-center gap-1 border-l border-white/25 pl-2 text-white/85 hover:text-sky-300" title="圆角半径（像素）"
+    onMouseDown={e=>e.stopPropagation()} onDoubleClick={e=>e.stopPropagation()}>
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M1 11V7Q1 1 7 1H11"/></svg>
+    <input type="number" aria-label="截图圆角" min={0} max={max} value={empty?"":value} className="w-[5.5ch] bg-transparent outline-none focus:text-sky-300"
+      onFocus={e=>{original.current=value;e.currentTarget.select()}}
+      onBlur={()=>clear(false)}
+      onChange={e=>{clear(e.target.value==="");set(clamp(Math.round(Number(e.target.value)||0),0,max))}}
+      onKeyDown={e=>{e.stopPropagation();if(e.key==="Escape")set(original.current);if(e.key==="Escape"||e.key==="Enter"){e.preventDefault();e.currentTarget.blur()}}}/>
+  </label>
+}
+
 function WatermarkStrip({config,update,close}:{config:WatermarkConfig;update:(patch:Partial<WatermarkConfig>)=>void;close:()=>void}){
   const sizes=Array.from(new Set([12,14,16,18,22,26,32,config.fontSize])).sort((a,b)=>a-b)
   return <div data-watermark-strip className="flex h-11 items-center gap-2 [color-scheme:dark]">
@@ -3735,6 +3830,6 @@ function WatermarkStrip({config,update,close}:{config:WatermarkConfig;update:(pa
     <select aria-label="水印字号" className="h-7 rounded-lg bg-white/10 px-1" value={config.fontSize} onChange={e=>update({fontSize:+e.target.value})}>
       {sizes.map(size=><option key={size} value={size}>{size}px</option>)}
     </select>
-    <button title="收起水印参数" onClick={close} className="p-1 rounded-lg hover:bg-white/10"><X size={15}/></button>
+    <button title="收起水印设置" onClick={close} className="p-1 rounded-lg hover:bg-white/10"><X size={15}/></button>
   </div>
 }

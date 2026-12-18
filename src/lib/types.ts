@@ -84,7 +84,7 @@ export interface SettingsDto {
   vlmModel: string;
   hasVlmApiKey: boolean;
   vlmMaxEdgePx: number;
-  incognitoMode: boolean; clipboardHistoryEnabled:boolean; clipboardLimit:number; clipboardMb:number;
+  incognitoMode: boolean; paperPins:boolean; clipboardHistoryEnabled:boolean; clipboardLimit:number; clipboardMb:number;
   historyMaxMb: number;
   historyRetentionDays: number;
   strictHotkeyHook: boolean;
@@ -121,7 +121,7 @@ export interface UpdateSettingsPayload {
   vlmApiKeyPlain?: string;
   clearVlmApiKey?: boolean;
   vlmMaxEdgePx: number;
-  incognitoMode: boolean; clipboardHistoryEnabled:boolean; clipboardLimit:number; clipboardMb:number;
+  incognitoMode: boolean; paperPins:boolean; clipboardHistoryEnabled:boolean; clipboardLimit:number; clipboardMb:number;
   historyMaxMb: number;
   historyRetentionDays: number;
   strictHotkeyHook: boolean;
@@ -281,6 +281,9 @@ export interface ColorPinInfo {
 }
 
 export interface PinMetaDto {
+  frost?:number[];
+  cornerRadius?: number;
+  tack?: string; quickPin?:boolean;
   id: string;
   kind: PinKind;
   width: number;

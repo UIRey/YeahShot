@@ -60,7 +60,7 @@ pub fn hide(app: &AppHandle, label: &str) {
     tauri::async_runtime::spawn(async move {
         tokio::select! {
             _ = token.cancelled() => return,
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
         }
         let copy = w.clone();
         let _ = w.run_on_main_thread(move || {
@@ -83,6 +83,84 @@ pub fn blur(app: &AppHandle, label: &str) {
         }
     });
 }
+// A short-lived native owner lets the tray work even before any WebView exists.
+pub fn native_tray(app: &AppHandle) {
+    match select_tray_action(app) {
+        Ok(Some(action)) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = dispatch(app, action.into(), None).await {
+                    tracing::warn!("Tray action {action} failed: {err}");
+                }
+            });
+        }
+        Ok(None) => {}
+        Err(_) => open(app, true), // Keep the existing menu as a fallback.
+    }
+}
+
+fn select_tray_action(app: &AppHandle) -> windows::core::Result<Option<&'static str>> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::Foundation::POINT;
+    let state = app.state::<AppState>();
+    let (k, private) = {
+        let settings = state.settings.read();
+        (settings.hotkeys.clone(), settings.incognito_mode)
+    };
+    let mut rows = vec![
+        ("screenshot", format!("截图\t{}", k.screenshot_capture)),
+        ("translate", format!("截屏翻译\t{}", k.translate_capture)),
+        ("ocr", "提取文字".into()),
+        ("workbench", format!("翻译剪贴板\t{}", k.clipboard_translate)),
+        ("color_picker", format!("屏幕取色\t{}", k.color_picker)),
+        ("delay", "延时截图\t3s".into()),
+        ("", String::new()),
+        ("history", "历史记录".into()),
+        ("home", "工作台".into()),
+        ("clipboard", "剪贴板".into()),
+    ];
+    if commands::gif_active(&state) {
+        rows.push(("gif", "停止 GIF 录制".into()));
+    }
+    if crate::pin::picture::visibility(None) + crate::pin::card::visibility(None) > 0
+        || !state.pins.read().is_empty()
+    {
+        rows.push(("pins", if HIDDEN.load(SeqCst) { "显示全部贴图" } else { "隐藏全部贴图" }.into()));
+        rows.push(("restore", "恢复交互".into()));
+    }
+    rows.extend([
+        ("", String::new()),
+        ("private", "无痕模式".into()),
+        ("folder", "截图目录".into()),
+        ("general", "偏好设置".into()),
+        ("quit", "退出".into()),
+    ]);
+    unsafe {
+        let mut pos = POINT::default();
+        GetCursorPos(&mut pos)?;
+        let menu = CreatePopupMenu()?;
+        let result = (|| {
+            for (i, (action, text)) in rows.iter().enumerate() {
+                let flags = match *action {
+                    "" => MF_SEPARATOR,
+                    "private" if private => MF_CHECKED,
+                    _ => MF_STRING,
+                };
+                AppendMenuW(menu, flags, i + 1, &HSTRING::from(text.as_str()))?;
+            }
+            let owner = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP,
+                pos.x, pos.y, 0, 0, None, None, None, None)?;
+            let _ = SetForegroundWindow(owner);
+            let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                pos.x, pos.y, 0, owner, None).0;
+            let _ = DestroyWindow(owner);
+            Ok(rows.get((id - 1) as usize).map(|row| row.0))
+        })();
+        let _ = DestroyMenu(menu);
+        result
+    }
+}
+
 pub fn open(app: &AppHandle, tray: bool) {
     let a = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -230,7 +308,6 @@ pub async fn panel_action(
     app: AppHandle,
     action: String,
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
     if !matches!(window.label(), "tray-menu" | "clipboard-popup" | "settings") {
         return Err("不支持此窗口".into());
     }
@@ -238,6 +315,11 @@ pub async fn panel_action(
     {
         return Err("不支持此操作".into());
     }
+    dispatch(app, action, Some(window)).await
+}
+
+async fn dispatch(app: AppHandle, action: String, source: Option<tauri::WebviewWindow>) -> Result<serde_json::Value, String> {
+    let state = app.state::<AppState>();
     if action == "state" || action == "private" {
         if action == "private" {
             {
@@ -268,7 +350,7 @@ pub async fn panel_action(
             serde_json::json!({"keys":s.hotkeys,"private":s.incognito_mode,"enabled":s.clipboard_history_enabled,"gif":commands::gif_active(&state),"pins":pins,"hidden":HIDDEN.load(SeqCst)}),
         );
     }
-    if matches!(window.label(), "tray-menu" | "clipboard-popup") {
+    if let Some(window) = source.filter(|w| matches!(w.label(), "tray-menu" | "clipboard-popup")) {
         hide(&app, window.label())
     }
     match action.as_str() {
@@ -328,7 +410,7 @@ pub async fn panel_action(
                 .map_err(|e| e.to_string())?;
                 commands::disable_dwm_window_chrome(&w);
                 let _ = w.set_ignore_cursor_events(true);
-                if let Ok(Some(m)) = window.current_monitor() {
+                if let Ok(Some(m)) = app.cursor_position().and_then(|p| app.monitor_from_point(p.x,p.y)) {
                     let a = m.work_area();
                     let _ = w.set_position(PhysicalPosition::new(
                         a.position.x + a.size.width as i32 - (76. * m.scale_factor()) as i32,

@@ -163,7 +163,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex flex-col overflow-hidden bg-[#050914]/95 backdrop-blur-xl select-none ${
+      className={`fixed inset-0 z-50 flex flex-col overflow-hidden bg-[#131416]/95 backdrop-blur-xl select-none ${
         framelessWindow ? "rounded-2xl border border-white/15" : ""
       }`}
       onMouseDown={(e) => e.stopPropagation()}
@@ -171,7 +171,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
       {/* Top Floating Liquid Glass Toolbar (draggable when hosted in frameless window, responsive at any width) */}
       <div
         data-tauri-drag-region={framelessWindow ? true : undefined}
-        className={`flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-white/10 bg-[#0B1222]/90 px-3 py-2 ${
+        className={`flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-white/10 bg-[#242528]/90 px-3 py-2 ${
           framelessWindow ? "cursor-move" : ""
         }`}
       >
@@ -316,7 +316,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
         />
       </div>
 
-      <div className="shrink-0 border-t border-white/[0.06] bg-[#070C18]/90 px-4 py-1.5 text-center text-[11px] text-slate-400">
+      <div className="shrink-0 border-t border-white/[0.06] bg-[#171819]/90 px-4 py-1.5 text-center text-[11px] text-slate-400">
         滚轮缩放 · 左键拖拽平移 · 双击切换 1:1 原寸 · Esc 关闭
       </div>
     </div>

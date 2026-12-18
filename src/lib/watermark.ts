@@ -262,31 +262,28 @@ export function drawWatermarkOnCanvas(
   const stepY = Math.max(Math.round(fontPx * 4.2 * densityScale), Math.round(68 * scaleFactor * densityScale));
   const rad = (cfg.angle * Math.PI) / 180;
 
-  // Overscan bounds slightly so rotated text near corners is never abruptly missing
-  const diagPad = Math.hypot(textW * 0.5, fontPx) + 20 * scaleFactor;
-  const startY = ry - diagPad;
-  const endY = ry + rh + diagPad;
-  const startX = rx - diagPad;
-  const endX = rx + rw + diagPad;
-
-  ctx.lineWidth = Math.max(0.8, 1.1 * scaleFactor);
-  let rowIdx = 0;
-  for (let cy = startY; cy <= endY; cy += stepY) {
-    const stagger = (rowIdx % 2) * (stepX * 0.5);
-    for (let cx = startX - stagger; cx <= endX; cx += stepX) {
-      const lum = sampleLum ? sampleLum(cx, cy) : 0.5;
-      const { fill, stroke } = resolveFillAndStroke(cfg, lum);
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(rad);
-      ctx.strokeStyle = stroke;
-      ctx.fillStyle = fill;
-      ctx.strokeText(label, 0, 0);
-      ctx.fillText(label, 0, 0);
-      ctx.restore();
+  // Tile in text space. Rotating the grid as a unit preserves the gaps at every angle.
+  const cos = Math.cos(rad), sin = Math.sin(rad)
+  const halfX = (Math.abs(cos)*rw + Math.abs(sin)*rh + textW)/2
+  const halfY = (Math.abs(sin)*rw + Math.abs(cos)*rh + fontPx*1.6)/2
+  const centerX = rx + rw/2, centerY = ry + rh/2
+  ctx.translate(centerX, centerY)
+  ctx.rotate(rad)
+  ctx.lineWidth = Math.max(0.8, 1.1 * scaleFactor)
+  const rows = Math.floor(halfY / stepY)
+  for(let row=-rows;row<=rows;row++){
+    const y=row*stepY
+    const shift=(Math.abs(row)%2)*stepX/2
+    for(let col=Math.ceil((-halfX-shift)/stepX);col*stepX+shift<=halfX;col++){
+      const x=col*stepX+shift
+      const cx=Math.max(rx, Math.min(rx+rw-1, centerX+x*cos-y*sin))
+      const cy=Math.max(ry, Math.min(ry+rh-1, centerY+x*sin+y*cos))
+      const {fill,stroke}=resolveFillAndStroke(cfg,sampleLum?.(cx,cy)??0.5)
+      ctx.strokeStyle=stroke
+      ctx.fillStyle=fill
+      ctx.strokeText(label,x,y)
+      ctx.fillText(label,x,y)
     }
-    rowIdx += 1;
   }
-
-  ctx.restore();
+  ctx.restore()
 }

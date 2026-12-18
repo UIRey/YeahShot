@@ -17,12 +17,19 @@ $rows=while(!$proc.WaitForExit(350)){
  $stage=(Get-Content "$dir/out" | Select-String "^stage " | Select-Object -Last 1)
  if(!$stage){continue}
  $tree=Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,PrivatePageCount,Name
+ # CIM enumeration can span a transition from idle to reopening.
+ $after=(Get-Content "$dir/out" | Select-String "^stage " | Select-Object -Last 1)
+ if($after.Line -ne $stage.Line){continue}
  $ids=@($proc.Id)
  foreach($level in 1..4){$ids+=@(($tree|Where-Object ParentProcessId -in $ids).ProcessId)}
  $all=@($tree|Where-Object ProcessId -in $ids)
- [pscustomobject]@{ms=$watch.ElapsedMilliseconds;stage=$stage.Line.Split(" ")[1];processes=$all.Count;privateMiB=[math]::Round(($all|Measure-Object -Property PrivatePageCount -Sum).Sum/1MB,2)}
+ [pscustomobject]@{ms=$watch.ElapsedMilliseconds;stage=$stage.Line.Split(" ")[1];processes=$all.Count;webviews=@($all | Where-Object Name -eq "msedgewebview2.exe").Count;privateMiB=[math]::Round(($all|Measure-Object -Property PrivatePageCount -Sum).Sum/1MB,2)}
 }
 Get-Content "$dir/out"
 if($proc.ExitCode -ne 0){Get-Content "$dir/err" -Tail 10;throw "Trial failed $dir"}
 $rows|Export-Csv -NoTypeInformation ".memory-$Mode.csv"
-$rows|Where-Object stage -eq idle|Format-Table
+$idle=@($rows | Where-Object stage -eq idle)
+$idle | Format-Table
+if($Mode -ne "baseline" -and (!$idle.Count -or $idle[-1].webviews -ne 0)){
+ throw "No idle sample without WebView2 in $dir"
+}

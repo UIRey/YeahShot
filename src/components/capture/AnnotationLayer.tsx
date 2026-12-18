@@ -102,6 +102,7 @@ interface AnnotationLayerProps {
   loupeShape?: LoupeShapeKind;
   eraserRadius?: number;
   watermark?: WatermarkConfig;
+  watermarkRect?: LogicalRect;
   shapes: AnnotationShape[];
   onOutsideChange?:(outside:boolean)=>void;
   onAddShape: (shape: AnnotationShape) => void;
@@ -857,7 +858,8 @@ export function compositeExportWithBackdrop(
   backdropIsLight: boolean,
   backdropOpacity: number,
   shapes: AnnotationShape[],
-  watermark?: WatermarkConfig
+  watermark?: WatermarkConfig,
+  radiusPx = 0
 ): string {
   const sx = frameW / Math.max(1, viewportW);
   const sy = frameH / Math.max(1, viewportH);
@@ -953,6 +955,14 @@ export function compositeExportWithBackdrop(
     );
   }
 
+  if (radiusPx > 0) {
+    ctx.setTransform(1,0,0,1,0,0)
+    ctx.globalCompositeOperation = "destination-in"
+    ctx.fillStyle = "#fff"
+    ctx.beginPath()
+    ctx.roundRect(0,0,ew,eh,Math.min(radiusPx,ew/2,eh/2))
+    ctx.fill()
+  }
   return off.toDataURL("image/png");
 }
 
@@ -970,6 +980,7 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
   loupeShape = "rect",
   eraserRadius = 14,
   watermark,
+  watermarkRect = selection,
   shapes,
   onOutsideChange,onAddShape,
   onUpdateShape,
@@ -1056,10 +1067,10 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
       const sy = frameHeight / Math.max(1, viewportHeight);
       drawWatermarkOnCanvas(
         ctx,
-        selection.x,
-        selection.y,
-        selection.width,
-        selection.height,
+        watermarkRect.x,
+        watermarkRect.y,
+        watermarkRect.width,
+        watermarkRect.height,
         watermark,
         1,
         (cx, cy) => sampleRgbaLuminance(rgba, frameWidth, frameHeight, cx * sx, cy * sy)
@@ -1078,6 +1089,7 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
     activeTool,
     hoveredShapeId,
     watermark,
+    watermarkRect,
     patchRev,
   ]);
 

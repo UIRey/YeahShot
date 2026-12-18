@@ -18,7 +18,10 @@ import {
 import type { HistoryItem, HistoryKind, HistoryQueryResult, HistoryStats } from "@/lib/types";
 import { ImageLightbox } from "@/components/common/ImageLightbox";
 
+export type HistoryFilters = { kindFilter: HistoryKind | "all"; favoritesOnly: boolean; search: string };
+
 interface HistoryPanelProps {
+  filters?: React.MutableRefObject<HistoryFilters | null>;
   canRelease: React.MutableRefObject<boolean>;
   incognitoMode: boolean;
 }
@@ -41,18 +44,20 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRelease }) => {
-  const [kindFilter, setKindFilter] = useState<HistoryKind | "all">("all");
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
-  const [search, setSearch] = useState("");
+export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRelease, filters }) => {
+  const [kindFilter, setKindFilter] = useState<HistoryKind | "all">(filters?.current?.kindFilter ?? "all");
+  const [favoritesOnly, setFavoritesOnly] = useState(filters?.current?.favoritesOnly ?? false);
+  const [search, setSearch] = useState(filters?.current?.search ?? "");
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [stats, setStats] = useState<HistoryStats | null>(null);
   const [writeFailed, setWriteFailed] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [savingOriginal, setSavingOriginal] = useState(false);
   const [previewItem, setPreviewItem] = useState<HistoryItem | null>(null);
 
   React.useLayoutEffect(()=>{
-    canRelease.current=!search&&!favoritesOnly&&kindFilter==="all"&&!previewItem;
+    if (filters) filters.current = { kindFilter, favoritesOnly, search };
+    canRelease.current = !previewItem && !savingOriginal;
     return ()=>{canRelease.current=false};
   });
   const loadHistory = useCallback(async () => {
@@ -86,6 +91,8 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
   };
 
   const handleSaveOriginal = async (item: HistoryItem) => {
+    setSavingOriginal(true);
+    try {
     const isGif = item.kind === "gif";
     const picked = await saveDialog({
       defaultPath: isGif ? `YeahShot_GIF_${item.id}.gif` : `YeahShot_${item.id}.png`,
@@ -95,6 +102,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
     });
     if (!picked) return;
     await invoke("save_history_original", { id: item.id, customPath: picked });
+    } finally { setSavingOriginal(false); }
   };
 
   const handleToggleFav = async (id: string) => {
@@ -185,8 +193,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
       {/* Stats + Cleanup Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-2 text-[11px] text-slate-400">
         <span>
-          本地占用：{formatBytes(stats?.storageBytes ?? 0)} · 共 {stats?.totalCount ?? 0} 条记录（收藏{" "}
-          {stats?.favoriteCount ?? 0} 条不受自动过期清理影响）
+          {stats?.totalCount ?? 0} 条 · {formatBytes(stats?.storageBytes ?? 0)} · 已收藏 {stats?.favoriteCount ?? 0} 条
         </span>
         <div className="flex items-center gap-2">
           <button
@@ -211,7 +218,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
         <div className="flex flex-col items-center justify-center rounded-2xl border border-white/[0.06] bg-white/[0.015] py-14 text-center text-xs text-slate-500">
           <p className="font-medium text-slate-400">暂无匹配的历史记录</p>
           <p className="mt-1 text-[11px] text-slate-600">
-            进行截图翻译、普通截图保存/复制或取色后，将自动收纳至此
+            截图、翻译和取色后可在这里查看
           </p>
         </div>
       ) : (
@@ -219,7 +226,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
           {items.map((item) => (
             <div
               key={item.id}
-              className="rounded-2xl border border-white/[0.07] bg-white/[0.025] p-3.5 transition hover:border-white/15"
+              className="history-item rounded-2xl border border-white/[0.07] bg-white/[0.025] p-3.5 transition hover:border-white/15"
             >
               {/* Item Header */}
               <div className="mb-2 flex items-center justify-between gap-2">
@@ -248,16 +255,16 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
                       色板
                     </span>
                   )}
-                  <span className="text-slate-500">{item.engineLabel}</span>
+
                   <span className="font-mono text-slate-500">{item.createdLabel}</span>
                 </div>
 
-                <div className="flex items-center gap-1">
+                <div className={"flex items-center gap-1 "+(item.favorite?"":"record-actions")}>
                   <button
                     type="button"
                     onClick={() => void handleToggleFav(item.id)}
                     className="rounded-lg p-1 text-slate-400 hover:bg-white/[0.08]"
-                    title={item.favorite ? "取消收藏" : "收藏（永久保留）"}
+                    title={item.favorite ? "取消收藏" : "收藏"}
                   >
                     <Star
                       className={`h-3.5 w-3.5 ${
@@ -284,7 +291,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
                       type="button"
                       onClick={() => setPreviewItem(item)}
                       className="group relative h-20 w-28 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-black/40 transition hover:border-sky-400/60"
-                      title="点击查看无损大图"
+                      title="查看原图"
                     >
                       <img
                         src={getThumbUrl(item.id)}
@@ -334,7 +341,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
                       type="button"
                       onClick={() => setPreviewItem(item)}
                       className="group relative h-20 w-32 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-black/40 transition hover:border-sky-400/60"
-                      title="点击查看无损大图"
+                      title="查看原图"
                     >
                       <img
                         src={getThumbUrl(item.id)}
@@ -352,7 +359,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
                         {item.savedPath}
                       </div>
                     ) : (
-                      <div className="text-xs text-slate-400">已复制到系统剪贴板</div>
+                      <div className="text-xs text-slate-400">已复制</div>
                     )}
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
@@ -459,7 +466,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
                           key={fmt}
                           type="button"
                           onClick={() => void handleCopyText(`${item.id}-${fmt}`, val)}
-                          className="rounded-lg border border-white/10 bg-[#070B14] px-2 py-0.5 font-mono text-[11px] text-slate-200 hover:border-sky-400/50 hover:text-sky-200"
+                          className="rounded-lg border border-white/10 bg-[#161719] px-2 py-0.5 font-mono text-[11px] text-slate-200 hover:border-sky-400/50 hover:text-sky-200"
                           title={`点击复制 ${fmt}`}
                         >
                           {copiedId === `${item.id}-${fmt}` ? "✓ 已复制" : val}
@@ -468,10 +475,10 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
                     </div>
                     <div className="flex items-center gap-2 text-[11px] text-slate-400">
                       <span className="rounded bg-white/90 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-900">
-                        白底 WCAG {item.contrastWhite || "--"}
+                        白底对比度 {item.contrastWhite || "--"}
                       </span>
                       <span className="rounded bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white ring-1 ring-white/15">
-                        黑底 WCAG {item.contrastBlack || "--"}
+                        黑底对比度 {item.contrastBlack || "--"}
                       </span>
                     </div>
                   </div>

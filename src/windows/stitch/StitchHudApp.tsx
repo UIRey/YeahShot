@@ -1,3 +1,4 @@
+import {Assist} from "./Assist";
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
@@ -171,7 +172,7 @@ export const StitchHudApp: React.FC = () => {
       distScreens,
       dragArrow: arrow,
       dragText: aligned
-        ? "已对准缺口！停顿 0.5 秒或点「补拍高清」"
+        ? "已对准缺口！停顿 0.5 秒或点「补拍」"
         : `${arrow} 按住${label}拖动约 ${Math.max(0.2, distScreens).toFixed(1)} 屏`,
     };
   }, [isPan, status, lockedHoleIdx, navigableHoles]);
@@ -241,7 +242,7 @@ export const StitchHudApp: React.FC = () => {
     setReplayNotice(null);
     try {
       await invoke<string>("save_stitch_recording", { autoCrop });
-      setReplayNotice("已导出 A/B 对比图与帧序列回放包");
+      setReplayNotice("已保存对比图和原始截图");
       window.setTimeout(() => setReplayNotice(null), 3500);
     } catch (err) {
       console.error("Save stitch recording failed:", err);
@@ -288,7 +289,7 @@ export const StitchHudApp: React.FC = () => {
 
       {/* Live Fog-of-War Panorama Minimap */}
       <div className="flex flex-1 flex-col gap-2 overflow-auto p-3">
-        <div className="relative flex flex-1 items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#050812] p-2">
+        <div className="group relative flex min-h-[152px] flex-1 items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#101112] p-2">
           {status ? (
             <div className="relative inline-flex max-h-full max-w-full items-center justify-center">
               <img
@@ -323,8 +324,8 @@ export const StitchHudApp: React.FC = () => {
                       onClick={() => {
                         if (navIdx >= 0) setLockedHoleIdx(navIdx);
                       }}
-                      title="点击定位此缺口，导航拖回补拍"
-                      className={`absolute rounded-[2px] border transition ${
+                      title="定位缺口"
+                      className={`absolute z-[15] rounded-[2px] border transition ${
                         isLocked
                           ? "z-20 scale-110 border-2 border-yellow-300 bg-rose-500/55 shadow-[0_0_12px_rgba(253,224,71,0.95)]"
                           : h.repairable
@@ -384,9 +385,10 @@ export const StitchHudApp: React.FC = () => {
               />
             </div>
           ) : (
-            <span className="text-xs text-slate-500">正在初始化拼接画布…</span>
+            <span className="text-xs text-slate-500">正在准备…</span>
           )}
 
+          {status&&<Assist status={status} busy={busy}/>}
           {/* Legend pill at bottom-right of minimap for Pan2d */}
           {isPan && status && status.frameCount >= 2 && (
             <div className="pointer-events-none absolute bottom-1.5 right-2 flex items-center gap-2 rounded-md bg-slate-950/75 px-1.5 py-0.5 text-[9px] text-slate-300 backdrop-blur-sm">
@@ -412,7 +414,7 @@ export const StitchHudApp: React.FC = () => {
           {status?.paused && (
             <div className="absolute inset-0 flex items-center justify-center bg-slate-950/60 backdrop-blur-[2px]">
               <span className="rounded-full border border-amber-400/40 bg-amber-500/20 px-3 py-1 text-xs font-medium text-amber-200">
-                已暂停采样（按 Space 恢复）
+                已暂停，按空格继续
               </span>
             </div>
           )}
@@ -461,7 +463,7 @@ export const StitchHudApp: React.FC = () => {
             type="button"
             onClick={cycleLockedHole}
             className="flex w-full items-center justify-between gap-1.5 rounded-lg border border-rose-400/40 bg-rose-500/16 px-2.5 py-1.5 text-[11px] text-rose-100 transition hover:bg-rose-500/26"
-            title="点击立即定位缺口并显示拖动方向引导"
+            title="查看补拍方向"
           >
             <span className="flex min-w-0 items-center gap-1.5">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-300" />
@@ -497,7 +499,7 @@ export const StitchHudApp: React.FC = () => {
                     ? "bg-amber-400/20 text-amber-200 shadow-sm ring-1 ring-amber-300/45"
                     : "text-slate-400 hover:bg-white/[0.05] hover:text-slate-200"
                 }`}
-                title="自动裁切为无锯齿最大内接矩形，并平滑修补纯色区域小空洞"
+                title="裁掉不规则边缘"
               >
                 <Crop className="h-3.5 w-3.5" />
                 <span>裁齐矩形</span>
@@ -510,7 +512,7 @@ export const StitchHudApp: React.FC = () => {
                     ? "bg-emerald-500/20 text-emerald-200 shadow-sm ring-1 ring-emerald-400/45"
                     : "text-slate-400 hover:bg-white/[0.05] hover:text-slate-200"
                 }`}
-                title="保留 L 形等完整漫游轮廓（保存 PNG 时未覆盖角落为透明背景）"
+                title="保留全部内容，空白处透明"
               >
                 <Maximize2 className="h-3.5 w-3.5" />
                 <span>完整轮廓</span>
@@ -527,10 +529,10 @@ export const StitchHudApp: React.FC = () => {
                     ? "border-violet-400/55 bg-violet-500/20 text-violet-200"
                     : "border-white/10 bg-white/[0.03] text-slate-400 hover:bg-white/[0.07] hover:text-slate-200"
                 }`}
-                title="实验性引擎：32×32 分块 MRF 单帧选择 + 局部微调 + 色差补偿 + DP 低梯度拼缝（默认关闭走稳定逐像素共识）"
+                title="减轻拼接处的错位和色差"
               >
                 <FlaskConical className="h-3.5 w-3.5" />
-                <span>{experimentalSeam ? "分块拼缝：开" : "分块拼缝（实验）"}</span>
+                <span>{experimentalSeam ? "优化接缝 ✓" : "优化接缝"}</span>
               </button>
 
               <button
@@ -538,15 +540,15 @@ export const StitchHudApp: React.FC = () => {
                 onClick={() => void handleSaveReplay()}
                 disabled={savingReplay || !status || status.frameCount < 2}
                 className="flex shrink-0 items-center justify-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1 text-slate-300 transition hover:bg-white/[0.1] disabled:opacity-35"
-                title="保存当前帧序列回放包，并同时生成旧版/实验版 A/B 对比图"
+                title="保存两种拼接效果和原始截图"
               >
                 <HardDriveDownload className="h-3.5 w-3.5 text-sky-300" />
-                <span>{savingReplay ? "导出中…" : "A/B 回放"}</span>
+                <span>{savingReplay ? "导出中…" : "导出对比图"}</span>
               </button>
             </div>
             {isPan && autoCrop && status && status.frameCount >= 2 && status.cropAreaPct < 40 && (
               <div className="rounded-lg border border-amber-400/30 bg-amber-500/12 px-2 py-1 text-center text-[10px] text-amber-200">
-                轨迹较不规则（裁齐仅占 {Math.round(status.cropAreaPct)}%），导出将保留完整拼接并自动匹配画布底色
+                裁齐后仅保留 {Math.round(status.cropAreaPct)}%，将导出完整图片
               </div>
             )}
             {exportSuccess && (
@@ -585,10 +587,10 @@ export const StitchHudApp: React.FC = () => {
             type="button"
             onClick={() => void invoke("stitch_manual_capture")}
             className="flex items-center justify-center gap-1 rounded-xl border border-white/10 bg-white/[0.05] py-1.5 text-slate-200 transition hover:bg-white/[0.1]"
-            title="等地图高清瓦片加载清晰后点此手动补拍覆写"
+            title="画面清晰后重新拍摄当前区域"
           >
             <Camera className="h-3.5 w-3.5 text-emerald-300" />
-            <span>补拍高清</span>
+            <span>补拍</span>
           </button>
 
           <button
@@ -645,7 +647,7 @@ export const StitchHudApp: React.FC = () => {
           className="flex items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.03] py-1.5 text-[11px] text-slate-300 transition hover:bg-white/[0.08] disabled:opacity-50"
         >
           <FolderDown className="h-3.5 w-3.5" />
-          <span>{isPan && !autoCrop ? "另存为透明背景 PNG..." : "另存为无损 PNG..."}</span>
+          <span>{isPan && !autoCrop ? "另存为透明背景 PNG..." : "另存为 PNG…"}</span>
         </button>
       </div>
     </div>

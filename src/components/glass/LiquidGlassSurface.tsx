@@ -93,10 +93,10 @@ void main() {
   }
 
   // Deepen frost tint for crisp foreground droplet & text readability + specular edge sheen
-  col = mix(col, vec3(0.055, 0.085, 0.155), 0.64);
+  col = mix(col, vec3(0.105, 0.108, 0.112), 0.64);
   float rim = smoothstep(-0.09, 0.0, dist) * 0.20;
   float topSheen = smoothstep(0.65, 1.0, v_uv.y) * 0.09;
-  col += vec3(0.84, 0.92, 1.0) * (rim + topSheen);
+  col += vec3(0.94, 0.945, 0.95) * (rim + topSheen);
 
   outColor = vec4(col, 0.97);
 }`;

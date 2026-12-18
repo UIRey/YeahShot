@@ -32,6 +32,7 @@ const GHOST: i32 = 3;
 const CLOSE: i32 = 4;
 const BUTTONS: [&str; 4] = ["复制", "重置", "穿透", "关闭"];
 const TIP: usize = 1;
+const CHECK_DOCK: usize = 2;
 
 pub(crate) fn supported(p: &PinData) -> bool {
     matches!(p.kind, PinKind::Image)
@@ -99,6 +100,7 @@ pub(crate) unsafe fn blit_rgba(
 }
 
 struct Picture {
+    paper:Cell<HWND>,
     data: Arc<PinData>,
     image: HWND,
     dock: HWND,
@@ -142,7 +144,14 @@ unsafe fn work_area(hwnd: HWND) -> Result<RECT> {
     Ok(m.rcWork)
 }
 
-fn dock_bounds(r: RECT, work: RECT, dpi: u32) -> RECT {
+fn dock_bounds(mut r: RECT, work: RECT, dpi: u32, glass:bool) -> RECT {
+    // The decorative edges use physical pixels, the buttons scale with DPI.
+    if glass {
+        r.top-=40;
+        r.bottom+=12;
+        r.left-=12;
+        r.right+=12;
+    }
     let (w, h) = (px(252, dpi), px(32, dpi));
     let mut left = r.left.min(work.right - w).max(work.left);
     let top = if r.top - h >= work.top {
@@ -166,20 +175,29 @@ fn dock_bounds(r: RECT, work: RECT, dpi: u32) -> RECT {
     }
 }
 
+fn dock_bridge(image:RECT,dock:RECT,p:POINT)->bool{
+    if dock.bottom<=image.top || dock.top>=image.bottom {
+        let (a,b)=if dock.bottom<=image.top {(dock.bottom,image.top)}else{(image.bottom,dock.top)};
+        return (a..b).contains(&p.y) && (dock.left.min(image.left)..dock.right.max(image.right)).contains(&p.x)
+    }
+    let (a,b)=if dock.right<=image.left{(dock.right,image.left)}else{(image.right,dock.left)};
+    (a..b).contains(&p.x)&&(dock.top.min(image.top)..dock.bottom.max(image.bottom)).contains(&p.y)
+}
+
 impl Picture {
     unsafe fn arrange(&self) -> Result<()> {
         let mut rect = RECT::default();
         GetWindowRect(self.image, &mut rect)?;
         let dpi = GetDpiForWindow(self.image);
-        let r = dock_bounds(rect, work_area(self.image)?, dpi);
+        let r = dock_bounds(rect, work_area(self.image)?, dpi, self.data.tack.is_some());
         SetWindowPos(
             self.dock,
-            None,
+            HWND_TOPMOST,
             r.left,
             r.top,
             r.right - r.left,
             r.bottom - r.top,
-            SWP_NOACTIVATE | SWP_NOZORDER,
+            SWP_NOACTIVATE,
         )?;
         // Position follows every move, but button geometry changes only with DPI.
         if self.dock_dpi.get() == dpi {
@@ -246,6 +264,7 @@ impl Picture {
         .is_ok()
         {
             self.alpha.set(percent);
+            super::paper::opacity(self.paper.get(),percent);
         }
     }
 
@@ -307,6 +326,16 @@ impl Picture {
         let mut p = POINT::default();
         if self.tip.get().is_none() && GetCursorPos(&mut p).is_ok() {
             let hit = WindowFromPoint(p);
+            // A transparent mat is click-through. Keep the dock open while the
+            // pointer crosses it, then recheck even if no more mouse events arrive.
+            let (mut image,mut dock)=(RECT::default(),RECT::default());
+            if IsWindowVisible(self.dock).as_bool()
+                && GetWindowRect(self.image,&mut image).is_ok()
+                && GetWindowRect(self.dock,&mut dock).is_ok()
+                && dock_bridge(image,dock,p) {
+                let _=SetTimer(self.image,CHECK_DOCK,90,None);
+                return;
+            }
             if hit != self.image
                 && hit != self.dock
                 && !IsChild(self.dock, hit).as_bool()
@@ -396,14 +425,18 @@ impl Picture {
 // Draw the native dock only when exposed. A cool top highlight and rounded
 // region match the capture controls without a permanent renderer per pin.
 unsafe fn dock_background(dc: HDC, r: &RECT, pressed: bool) {
-    fill(dc, r, COLORREF(if pressed { 0x695044 } else { 0x302013 }));
+    if crate::commands::LIGHT_UI.load(std::sync::atomic::Ordering::Relaxed){
+        fill(dc,r,COLORREF(if pressed {0xe1dedb}else{0xfaf9f8}));
+        return;
+    }
+    fill(dc, r, COLORREF(if pressed { 0x545250 } else { 0x242220 }));
     fill(
         dc,
         &RECT {
             bottom: r.top + 1,
             ..*r
         },
-        COLORREF(0x927a67),
+        COLORREF(0x837f7d),
     );
     fill(
         dc,
@@ -412,7 +445,7 @@ unsafe fn dock_background(dc: HDC, r: &RECT, pressed: bool) {
             bottom: r.top + 3,
             ..*r
         },
-        COLORREF(0x463224),
+        COLORREF(0x363433),
     );
     fill(
         dc,
@@ -420,7 +453,7 @@ unsafe fn dock_background(dc: HDC, r: &RECT, pressed: bool) {
             top: r.bottom - 1,
             ..*r
         },
-        COLORREF(0x584635),
+        COLORREF(0x484644),
     );
 }
 unsafe extern "system" fn tools(
@@ -453,7 +486,7 @@ unsafe extern "system" fn tools(
                         Some(false) => "复制失败".to_owned(),
                         None => format!("{:.0}%", pin.zoom() * 100.),
                     };
-                    text(dc, r, &label, COLORREF(0xf8bd38), px(12, dpi), DT_CENTER);
+                    text(dc, r, &label, COLORREF(if crate::commands::LIGHT_UI.load(std::sync::atomic::Ordering::Relaxed){0x914c00}else{0xf8bd38}), px(12, dpi), DT_CENTER);
                 }
                 let _ = EndPaint(hwnd, &ps);
                 return LRESULT(0);
@@ -465,6 +498,7 @@ unsafe extern "system" fn tools(
                 let r = item.rcItem;
                 dock_background(dc, &r, down);
                 let fg = match wp.0 as i32 {
+                    id if crate::commands::LIGHT_UI.load(std::sync::atomic::Ordering::Relaxed)=>if id==CLOSE{0x3232c4}else{0x302e2c},
                     GHOST => 0x24bffb,
                     CLOSE => 0x9999ff,
                     _ => 0xfcfaf8,
@@ -580,13 +614,23 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 );
             }
         }
+        WM_TIMER if wp.0 == CHECK_DOCK => {
+            let _=KillTimer(hwnd,CHECK_DOCK);
+            pin.hide_if_outside();
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == TIP => {
             let _ = KillTimer(hwnd, TIP);
             pin.tip.set(None);
             let _ = InvalidateRect(pin.dock, None, false);
             pin.hide_if_outside();
         }
+        WM_SHOWWINDOW => {
+            super::paper::show(pin.paper.get(),wp.0!=0);
+            return DefWindowProcW(hwnd,msg,wp,lp);
+        }
         WM_SIZE | WM_MOVE | WM_DPICHANGED => {
+            super::paper::place(hwnd,pin.paper.get());
             // Zoom is defined in physical pixels, even across monitors.
             if msg == WM_SIZE {
                 let _ = InvalidateRect(hwnd, None, false);
@@ -701,6 +745,7 @@ pub(crate) fn create(
                 (area.left + (aw - w) / 2, area.top + (ah - h) / 2, w, h)
             };
             let pin = Rc::new(Picture {
+                paper:Cell::new(HWND::default()),
                 data,
                 image,
                 dock,
@@ -723,6 +768,7 @@ pub(crate) fn create(
             pin.arrange()?;
             if show {
                 let _ = ShowWindow(image, SW_SHOW);
+                pin.paper.set(super::paper::create(image,Some(&pin.data)));
                 let _ = SetFocus(image);
             }
             Ok(())
@@ -746,6 +792,7 @@ mod tests {
             }
         }
         PinData {
+            corner_radius:0, tack:None,
             id: "test".into(),
             kind: PinKind::Image,
             width: w,
@@ -785,7 +832,9 @@ mod tests {
                     top,
                     bottom: top + 300,
                 };
-                let d = dock_bounds(r, work, dpi);
+                let d = dock_bounds(r, work, dpi,true);
+                assert!(d.bottom <= r.top-40 || d.top>=r.bottom+12 || d.left>=r.right+12 || d.right<=r.left-12);
+                if d.bottom<=r.top{assert!(dock_bridge(r,d,POINT{x:d.left+5,y:d.bottom+3}));}
                 assert!(
                     d.left >= work.left
                         && d.right <= work.right

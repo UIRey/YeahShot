@@ -84,6 +84,8 @@ pub struct IdleWindows {
     overlay_delay: Option<Duration>,
     settings: Mutex<Gate<()>>,
     overlay: Mutex<Gate<Capture>>,
+    draft: Mutex<Option<serde_json::Value>>,
+    maximized: Mutex<bool>,
     placement: Mutex<Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>>,
 }
 
@@ -117,7 +119,27 @@ impl IdleWindows {
                 let _ = win.set_size(size);
             }
         }
+        if *self.maximized.lock() {
+            let _ = win.maximize();
+        }
     }
+}
+
+// Record only lifecycle metadata. Never log IPC payloads, text or images.
+fn log_idle(label: &str, reason: &str) {
+    use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let bytes = std::mem::size_of_val(&counters) as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, bytes) };
+    let memory = if ok.as_bool() {
+        format!(
+            ", host working set={} MiB",
+            counters.WorkingSetSize / 1048576
+        )
+    } else {
+        String::new()
+    };
+    crate::diagnostics::append_log("DEBUG", &format!("Idle {label}: {reason}{memory}"));
 }
 
 pub fn hidden(app: &AppHandle, surface: Surface) {
@@ -138,29 +160,67 @@ pub fn hidden(app: &AppHandle, surface: Surface) {
     };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::select! {
-            _=token.cancelled()=>{},
-            _=tokio::time::sleep(delay)=>{
-                match surface{
-                    Surface::Settings=>{
-                        // No reply (unloaded UI, drafts, work in progress) means keep it.
-                        let _=handle.emit_to("settings","settings-idle-check",ticket);
-                    }
-                    Surface::Overlay=>release(&handle,surface,ticket,None),
-                }
+        let mut wait = delay;
+        let mut attempts = 0u32;
+        loop {
+            tokio::select! {
+                _ = token.cancelled() => break,
+                _ = tokio::time::sleep(wait) => {}
             }
+            if token.is_cancelled() {
+                break;
+            }
+            attempts = attempts.saturating_add(1);
+            if attempts == 2 {
+                log_idle(
+                    surface.label(),
+                    match surface {
+                        Surface::Settings => {
+                            "retry after pending work, protected edits or no acknowledgement"
+                        }
+                        Surface::Overlay => "retry after active capture or pending frame",
+                    },
+                );
+            }
+            match surface {
+                Surface::Settings => {
+                    // No reply means busy, unsaved settings or a page still loading.
+                    let _ = handle.emit_to("settings", "settings-idle-check", ticket);
+                }
+                Surface::Overlay => release(&handle, surface, ticket, None, None),
+            }
+            wait = delay.min(Duration::from_secs(15));
         }
     });
 }
 
 #[tauri::command]
-pub fn release_clean_settings(window: WebviewWindow, ticket: u32, tab: Option<String>) {
+pub fn take_idle_draft(window: WebviewWindow) -> Option<serde_json::Value> {
+    if window.label() != "settings" {
+        return None;
+    }
+    window.state::<AppState>().idle.draft.lock().take()
+}
+
+#[tauri::command]
+pub fn release_clean_settings(
+    window: WebviewWindow,
+    ticket: u32,
+    tab: Option<String>,
+    draft: Option<serde_json::Value>,
+) {
     if window.label() == "settings" {
-        release(window.app_handle(), Surface::Settings, ticket, tab);
+        release(window.app_handle(), Surface::Settings, ticket, tab, draft);
     }
 }
 
-fn release(app: &AppHandle, surface: Surface, ticket: u32, tab: Option<String>) {
+fn release(
+    app: &AppHandle,
+    surface: Surface,
+    ticket: u32,
+    tab: Option<String>,
+    draft: Option<serde_json::Value>,
+) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let state = handle.state::<AppState>();
@@ -179,7 +239,6 @@ fn release(app: &AppHandle, surface: Surface, ticket: u32, tab: Option<String>) 
                     || state
                         .pending_workbench
                         .load(std::sync::atomic::Ordering::Acquire)
-                    || win.is_maximized().unwrap_or(true)
                     || win.is_minimized().unwrap_or(true)
                 {
                     return;
@@ -187,10 +246,18 @@ fn release(app: &AppHandle, surface: Surface, ticket: u32, tab: Option<String>) 
                 let (Ok(origin), Ok(size)) = (win.outer_position(), win.inner_size()) else {
                     return;
                 };
+                let Ok(maximized) = win.is_maximized() else {
+                    return;
+                };
                 if !idle.settings.lock().begin(ticket) {
                     return;
                 }
-                *idle.placement.lock() = Some((origin, size));
+                // Commit only after the gate rejects stale acknowledgements from earlier hides.
+                *idle.draft.lock() = draft;
+                *idle.maximized.lock() = maximized;
+                if !maximized {
+                    *idle.placement.lock() = Some((origin, size));
+                }
                 if let Some(tab) = tab {
                     crate::popup::remember_tab(tab);
                 }
@@ -211,6 +278,13 @@ fn release(app: &AppHandle, surface: Surface, ticket: u32, tab: Option<String>) 
         if let Err(err) = win.destroy() {
             tracing::warn!("Unable to release idle {} window: {err}", surface.label());
             destroyed(&handle, surface.label());
+            if !win.is_visible().unwrap_or(true) {
+                hidden(&handle, surface);
+            }
+        } else {
+            tauri::async_runtime::spawn_blocking(move || {
+                log_idle(surface.label(), "destruction requested")
+            });
         }
     });
 }

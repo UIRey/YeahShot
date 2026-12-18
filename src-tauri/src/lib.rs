@@ -79,6 +79,22 @@ pub fn keep_tray_alive(event: tauri::RunEvent) {
     }
 }
 
+// Only upgrade the old, argument-free entry pointing at this installed binary.
+// Preserve custom arguments and the user's Task Manager enable/disable choice.
+fn migrate_tray_startup() {
+    if storage::is_portable_mode() { return; }
+    let Ok(exe) = std::env::current_exe() else { return; };
+    let Ok(key) = windows_registry::CURRENT_USER.options().read().write()
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Run") else { return; };
+    let Ok(command) = key.get_string("YeahShot") else { return; };
+    let expected = format!("\"{}\"", exe.display());
+    if command.eq_ignore_ascii_case(&expected) {
+        if let Err(err) = key.set_string("YeahShot", format!("{expected} --tray")) {
+            tracing::warn!("Could not migrate tray startup: {err}");
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -97,7 +113,7 @@ pub fn run() {
     // Default to native first selection. Only explicit prewarming keeps the editor alive.
     let fast_idle = std::env::args_os().any(|s| s == "--release-idle");
     let keep_overlay = std::env::args_os().any(|s| s == "--keep-overlay");
-    let delay = std::time::Duration::from_secs(if fast_idle {30} else {45});
+    let delay = std::time::Duration::from_secs(if fast_idle {5} else {15});
     let mut state = AppState::new();
     state.idle = commands::idle::IdleWindows::new(Some(delay), (!keep_overlay).then_some(delay));
     let tray_only = std::env::args_os().skip(1).any(|s| s == "--tray");
@@ -116,7 +132,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--tray"]),
         ))
         .manage(state)
         // Binary protocol for capture frames, pinned images and history thumbnails.
@@ -247,7 +263,7 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle();
 
-            if let Some(win)=handle.get_webview_window("settings"){commands::apply_dark_dwm_titlebar(&win);}
+            if let Some(win)=handle.get_webview_window("settings"){commands::sync_titlebar(&win);}
             if !tray_only {
                 commands::settings_watchdog(handle);
             }
@@ -273,6 +289,7 @@ pub fn run() {
             });
 
             let settings = app.state::<AppState>().settings.read().clone();
+            if settings.autostart { migrate_tray_startup(); }
             let warnings = commands::register_all_hotkeys(handle, &settings);
             for w in &warnings {
                 tracing::warn!("{w}");
@@ -283,7 +300,7 @@ pub fn run() {
             let mut tray_builder=TrayIconBuilder::with_id("main-tray")
                 .tooltip(if settings.incognito_mode{"YeahShot · 无痕模式"}else{"YeahShot — 截图与翻译助手"})
                 .on_tray_icon_event(|tray,event|{
-                    if let TrayIconEvent::Click{button:MouseButton::Right,button_state:MouseButtonState::Up,..}=event{popup::open(tray.app_handle(),true);}
+                    if let TrayIconEvent::Click{button:MouseButton::Right,button_state:MouseButtonState::Up,..}=event{popup::native_tray(tray.app_handle());}
 
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -305,6 +322,7 @@ pub fn run() {
         .on_window_event(handle_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::idle::release_clean_settings,
+            commands::idle::take_idle_draft,
             commands::get_pending_capture,
             commands::reveal_overlay,
             shared_frame::post_capture_frame,
@@ -360,6 +378,7 @@ pub fn run() {
             commands::export_diagnostics,
             commands::open_logs_folder,
             commands::settings_ready,
+            commands::sync_appearance,
             commands::get_settings,clipboard::list_clipboard_entries,clipboard::search_clipboard_entries,clipboard::clipboard_action,popup::panel_action,popup::tray_height,popup::take_tab,
             commands::get_hotkey_warnings,
             commands::save_settings,
@@ -376,6 +395,9 @@ pub fn run() {
             commands::align_bilingual_phrases,
             commands::start_stitch_session,
             commands::get_stitch_status,
+            commands::assist::stitch_quality,
+            commands::assist::stitch_step,
+            commands::assist::stitch_detail,
             commands::toggle_stitch_pause,
             commands::stitch_manual_capture,
             commands::stitch_undo,

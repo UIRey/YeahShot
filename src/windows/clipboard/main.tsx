@@ -1,3 +1,4 @@
+import "@/lib/appearance";
 import { FloatingGlass } from "@/components/glass/FloatingGlass";
 import { createRoot } from "react-dom/client";
 import "@/styles/index.css";
@@ -11,7 +12,7 @@ function ClipboardPopupApp() {
       <FloatingGlass />
       <main
         className="ys-hud-shell h-screen p-3 rounded-2xl"
-        style={{ backgroundColor: "rgba(10,18,34,.96)" }}
+        style={{ backgroundColor: "rgba(32,33,35,.96)" }}
       >
         <ClipboardPanel quick />
       </main>

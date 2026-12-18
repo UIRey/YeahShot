@@ -9,12 +9,13 @@ const d = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'PrismShot-pointe
 
 let src=fs.readFileSync(process.argv[2] || path.join(dir,'OverlayApp.tsx'),'utf8')
 .replace('import { fetchFrame } from "./fetchFrame";',`const fetchFrame=async()=>{const data=new Uint8ClampedArray(1000*600*4);for(let j=0;j<data.length;j+=4){data[j]=j/4%1000>=500?255:0;data[j+3]=255;}return data.buffer;};`)
-.replace('import { invoke } from "@tauri-apps/api/core";',`class Channel{};let copied='';const invoke=async(cmd,arg)=>{if(cmd==='copy_text')copied=arg.text;return null;};`)
+.replace('import { Channel, invoke } from "@tauri-apps/api/core";',`class Channel{};let copied='';const invoke=async(cmd,arg)=>{if(cmd==='copy_text')copied=arg.text;return null;};`)
 .replace('import { listen } from "@tauri-apps/api/event";',`const callbacks={};const listen=async (name,fn)=>{callbacks[name]=fn;return ()=>{};};`)
 .replace('export const OverlayApp: React.FC = () => {','export const OverlayApp: React.FC = () => { renders++;')
-.replace('  const isFramePainted =','  view={regionsAt,selection,mode,isDragging,cursorCss,cursorMonitorRect,showMagnifier,toast,session,setSelection,setMode,setNestDepth,setStagedClips,setToast}; const isFramePainted =');
+.replace('  const isFramePainted =','  view={radiusPx,regionsAt,selection,mode,isDragging,cursorCss,cursorMonitorRect,showMagnifier,toast,session,setSelection,setMode,setNestDepth,setStagedClips,setToast}; const isFramePainted =');
 src+=`
 import {createRoot} from 'react-dom/client';
+import {drawWatermarkOnCanvas} from '@/lib/watermark';
 import {flushSync} from 'react-dom';
 let renders=0, view;
 const result={};
@@ -49,11 +50,62 @@ flushSync(()=>view.setMode('screenshot'));
 document.querySelector('main>div').dispatchEvent(new MouseEvent('mousedown',{bubbles:true,clientX:20,clientY:20,buttons:1}));
 move(320,190,1);flush();window.dispatchEvent(new MouseEvent('mouseup',{clientX:320,clientY:190}));await tick();
 result.drag=view.selection?.width===300&&view.selection?.height===170;
+const input=document.querySelector('[aria-label="截图圆角"]')
+const grip=document.querySelector('[aria-label="拖动调整圆角"]')
+if(!input||!grip)throw Error("radius controls")
+const enterRadius=async n=>{
+ Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,n)
+ input.dispatchEvent(new Event("input",{bubbles:true}));await tick()
+}
+const grips=document.querySelectorAll('[data-corner]')
+if(grips.length!==4)throw Error('expected four grips')
+for(const btn of grips){
+ const corner=btn.dataset.corner
+ btn.setPointerCapture=()=>{};btn.hasPointerCapture=()=>true
+ const moveGrip=(type,x,y)=>btn.dispatchEvent(new PointerEvent(type,{pointerId:3,clientX:x,clientY:y,bubbles:true}))
+ moveGrip('pointerdown',100,100)
+ moveGrip('pointermove',corner.endsWith('r')?90:110,corner.startsWith('b')?90:110)
+ await tick()
+ if(view.radiusPx<=0)throw Error('inward drag '+corner)
+ moveGrip('pointermove',100,100)
+ await tick()
+ if(view.radiusPx!==0)throw Error('outward drag '+corner)
+ moveGrip('lostpointercapture',100,100)
+}
+await enterRadius(28)
+const handle=document.querySelector('[data-resize="ne"]')
+if(!handle||parseFloat(handle.style.right)<=-5||handle.style.right!==handle.style.top)throw Error('handle off arc')
+if(view.radiusPx!==28)throw Error("radius input "+view.radiusPx)
+await enterRadius(9999)
+if(view.radiusPx!==Number(input.max))throw Error("radius bound")
+grip.dispatchEvent(new MouseEvent("dblclick",{bubbles:true}));await tick()
+if(view.radiusPx!==0)throw Error("radius reset")
 root.unmount();
 const rgba=new Uint8ClampedArray(400*200*4).fill(255);
 for(let y=0;y<200;y++)for(let x=160;x<400;x++)rgba.fill(0,(y*400+x)*4+1,(y*400+x)*4+3);
 const selection={x:0,y:0,width:160,height:200};
 const shape={id:1,tool:'loupe',x1:130,y1:60,x2:190,y2:120,loupeZoom:2,calloutX:300,calloutY:100,color:'#0088ff',strokeWidth:2};
+const wm={enabled:true,mode:'tile',text:'仅用于业务办理 · 他用无效 · 2026-12-18',opacity:.5,density:5,fontSize:16,angle:-30,colorMode:'light'}
+for(const angle of [-45,-30,0,27,45])for(const density of [1,3,5]){
+ const ctx=document.createElement('canvas').getContext('2d'),marks=[]
+ ctx.fillText=(label,x,y)=>{
+   const t=ctx.getTransform().translate(x,y)
+   const rad=angle*Math.PI/180,dx=t.e-600,dy=t.f-400
+   const u=dx*Math.cos(rad)+dy*Math.sin(rad),v=-dx*Math.sin(rad)+dy*Math.cos(rad)
+   const width=ctx.measureText(label).width
+   if(marks.some(([a,b])=>Math.abs(a-u)<width+5&&Math.abs(b-v)<22))throw Error('watermark collision')
+   marks.push([u,v])
+ }
+ drawWatermarkOnCanvas(ctx,0,0,1200,800,{...wm,angle,density})
+ if(marks.length<2)throw Error("empty grid")
+}
+const rounded=new Image()
+rounded.src=compositeExportWithBackdrop(rgba,400,200,400,200,selection,selection,false,false,.6,[],wm,48)
+await rounded.decode()
+const roundCtx=document.createElement('canvas').getContext('2d')
+roundCtx.canvas.width=160;roundCtx.canvas.height=200;roundCtx.drawImage(rounded,0,0)
+const alphaAt=(x,y)=>roundCtx.getImageData(x,y,1,1).data[3]
+if(alphaAt(0,0)||alphaAt(159,199)||alphaAt(0,100)!==255||alphaAt(80,125)!==255)throw Error("alpha mask")
 const sample=async shapes=>{
  const img=new Image(); img.src=compositeExportWithBackdrop(rgba,400,200,400,200,selection,{x:0,y:0,width:400,height:200},true,false,0.6,shapes);
  await img.decode();const c=document.createElement('canvas');c.width=400;c.height=200;

@@ -64,7 +64,7 @@ pub async fn clipboard_action(
         let img = image::open(p).map_err(|e| e.to_string())?.into_rgba8();
         let pin = std::sync::Arc::new(crate::pin::PinData {
             id,
-            kind: crate::pin::PinKind::Image,
+            kind: crate::pin::PinKind::Image, corner_radius:0, tack:crate::pin::tack::reserve(action=="desktop"&&state.settings.read().paper_pins),
             width: img.width(),
             height: img.height(),
             rgba: img.into_raw(),
