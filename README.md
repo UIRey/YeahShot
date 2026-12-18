@@ -4,9 +4,11 @@
 
 # YeahShot
 
-**你能看到的全截下来！**
+**1D上下滚动截图，2D全景截图，视频，你能看到的全都能截下来！**
 
-**克制、极简、易用，轻量，免费开源**
+**精准OCR，大爆炸分词，无束缚的标注体验**
+
+**极简·易用·轻量，免费开源**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/UIRey/YeahShot/releases)
