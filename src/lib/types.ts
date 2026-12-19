@@ -364,6 +364,7 @@ export interface AlignedPhraseUnit {
 
 export interface AlignedPairDto {
   id: number;
+  links?: [number[], number[]][];
   units: AlignedPhraseUnit[];
 }
 

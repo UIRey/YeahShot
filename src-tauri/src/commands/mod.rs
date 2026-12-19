@@ -3618,33 +3618,51 @@ pub fn save_settings(
     state: State<'_, AppState>,
     payload: UpdateSettingsPayload,
 ) -> Result<(SettingsDto, Vec<String>), String> {
-    let updated_settings = {
+    let (previous, updated_settings) = {
         let mut settings_lock = state.settings.write();
         let mut updated = settings_lock.clone();
         updated.apply_update(payload)?;
         storage::save_settings(&updated)?;
-        *settings_lock = updated.clone();
-        updated
+        (std::mem::replace(&mut *settings_lock, updated.clone()), updated)
     };
 
-    translate::clear_http_client();
-    ocr::set_active_tier(ocr::OcrTier::from_str_lossy(&updated_settings.ocr_tier));
-    *state.runtime_glass_tier.write() = updated_settings.glass_tier.clone();
-    state
-        .history
-        .prune(updated_settings.history_max_mb, updated_settings.history_retention_days);
-
-    let autostart_mgr = app.autolaunch();
-    if updated_settings.autostart {
-        let _ = autostart_mgr.enable();
-    } else {
-        let _ = autostart_mgr.disable();
+    let current = &updated_settings;
+    if previous.proxy_url != current.proxy_url {
+        translate::clear_http_client();
     }
-
-    let _=crate::clipboard::store::change("prune","",updated_settings.clipboard_limit,updated_settings.clipboard_mb);
-    if let Some(tray)=app.tray_by_id("main-tray"){let _=tray.set_tooltip(Some(if updated_settings.incognito_mode{"YeahShot · 无痕模式"}else{"YeahShot · 截图与翻译助手"}));}
-    let _=app.emit("settings-updated",());
-    let warnings = register_all_hotkeys(&app, &updated_settings);
+    if previous.ocr_tier != current.ocr_tier {
+        ocr::set_active_tier(ocr::OcrTier::from_str_lossy(&current.ocr_tier));
+    }
+    if previous.glass_tier != current.glass_tier || previous.adaptive_glass != current.adaptive_glass {
+        *state.runtime_glass_tier.write() = current.glass_tier.clone();
+    }
+    if previous.history_max_mb != current.history_max_mb
+        || previous.history_retention_days != current.history_retention_days
+    {
+        state.history.prune(current.history_max_mb, current.history_retention_days);
+    }
+    if previous.autostart != current.autostart {
+        let manager = app.autolaunch();
+        let _ = if current.autostart { manager.enable() } else { manager.disable() };
+    }
+    if previous.clipboard_limit != current.clipboard_limit || previous.clipboard_mb != current.clipboard_mb {
+        let _ = crate::clipboard::store::change("prune", "", current.clipboard_limit, current.clipboard_mb);
+    }
+    if previous.incognito_mode != current.incognito_mode {
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            let _ = tray.set_tooltip(Some(if current.incognito_mode {
+                "YeahShot · 无痕模式"
+            } else {
+                "YeahShot · 截图与翻译助手"
+            }));
+        }
+    }
+    let _ = app.emit("settings-updated", ());
+    let warnings = if previous.hotkeys != current.hotkeys || previous.strict_hotkey_hook != current.strict_hotkey_hook {
+        register_all_hotkeys(&app, current)
+    } else {
+        state.hotkey_warnings.read().clone()
+    };
     Ok((updated_settings.to_dto(), warnings))
 }
 
@@ -3827,6 +3845,15 @@ pub fn show_settings_window(app: AppHandle) -> Result<(), String> {
 }
 
 /// L2 Async AI Semantic Phrase Alignment (only runs when enabled in settings & an LLM API is configured).
+#[tauri::command]
+pub async fn lookup_bilingual_selection(
+    state: State<'_, AppState>,
+    request: translate::lookup::Selection,
+) -> Result<translate::lookup::Gloss, String> {
+    let proxy = state.settings.read().proxy_url.clone();
+    translate::lookup::lookup(request, &proxy).await
+}
+
 #[tauri::command]
 pub async fn align_bilingual_phrases(
     state: State<'_, AppState>,

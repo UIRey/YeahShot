@@ -219,7 +219,7 @@ export function ClipboardPanel({
     <section
       className={
         "relative flex h-full min-h-0 flex-col text-xs text-slate-100 " +
-        (quick ? "gap-2" : "gap-3")
+        (quick ? "gap-2" : "mx-auto w-full max-w-3xl gap-4")
       }
       onKeyDown={(e) => {
         if (!quick || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -242,11 +242,12 @@ export function ClipboardPanel({
         e.preventDefault();
       }}
     >
+      <div className={quick ? "contents" : "prism-glass-card flex flex-col-reverse gap-3 rounded-2xl p-4"}>
       <div className="flex gap-2">
         <input
           ref={input}
           placeholder="搜索剪贴板"
-          className="flex-1 bg-white/10 p-2 rounded-[10px] outline-sky-400"
+          className="min-w-0 flex-1 bg-white/10 p-2 rounded-[10px] outline-sky-400"
           value={q}
           onChange={(e) => {
             query(e.target.value);
@@ -271,7 +272,7 @@ export function ClipboardPanel({
             <button
               key={k}
               aria-pressed={k === filter}
-              className="px-2 py-1 hover:bg-white/10 aria-pressed:bg-sky-500 rounded-lg"
+              className={quick ? "px-2 py-1 hover:bg-white/10 aria-pressed:bg-sky-500 rounded-lg" : "px-3 py-1.5 "+(k===filter?"ys-pill-btn-active":"ys-pill-btn text-slate-400")}
               onClick={() => {
                 choose(k);
                 select(0);
@@ -281,6 +282,7 @@ export function ClipboardPanel({
               {filters[k]}
             </button>
           ))}
+      </div>
       </div>
       {(status || notice) && (
         <small

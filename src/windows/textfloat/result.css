@@ -509,3 +509,21 @@
 }
 
 @media(min-width:680px){.rs .both article + article{padding-top:0}.rs .both article .rsPane{padding-block:8px}}
+
+.rs .rsGlossBar {
+  display:flex;align-items:center;gap:6px;flex:none;min-width:0;height:34px;
+  padding:0 10px;border-top:1px solid var(--line);background:var(--soft);
+  font-size:12px;color:var(--muted);
+}
+.rs .rsGlossBar :is(span,strong,small) {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.rs .rsGlossBar > span:first-child {max-width:24%}
+.rs .rsGlossBar strong {flex:1;color:var(--accent);font-weight:600}
+.rs .rsGlossBar small {max-width:32%;font-size:11px}
+.rs .rsGlossBar button {height:26px;min-width:26px;flex:none;padding:0 5px}
+.rs .rsGlossBar svg {height:14px;width:14px;flex:none}
+.rs .rsGlossBar .rsExpand {max-width:28%;color:var(--accent);background:var(--active);font-size:11px}
+@media(max-width:480px){
+  .rs .rsGlossBar small {display:none}
+  .rs .rsGlossBar {gap:3px;padding:0 5px}
+  .rs .rsGlossBar .rsExpand {max-width:21%}
+}

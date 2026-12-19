@@ -396,6 +396,7 @@ pub fn run() {
             commands::unload_ocr_engine,
             commands::show_settings_window,
             commands::take_workbench_trigger,
+            commands::lookup_bilingual_selection,
             commands::align_bilingual_phrases,
             commands::start_stitch_session,
             commands::get_stitch_status,

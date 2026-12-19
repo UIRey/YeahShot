@@ -1,6 +1,6 @@
 [package]
 name = "yeahshot"
-version = "2.11.8"
+version = "2.11.9"
 description = "Windows screenshot, color picker, scrolling stitch & in-place AI translation tool"
 authors = ["YeahShot Contributors"]
 license = "GPL-3.0-or-later"

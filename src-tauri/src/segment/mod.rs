@@ -374,6 +374,10 @@ fn merge_natural_phrases(raw_tokens: Vec<String>) -> Vec<String> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairInput {
+    #[serde(default)]
+    pub src: Vec<String>,
+    #[serde(default)]
+    pub dst: Vec<String>,
     pub id: usize,
     pub original: String,
     pub translated: String,
@@ -391,6 +395,9 @@ pub struct AlignedPhraseUnit {
 #[serde(rename_all = "camelCase")]
 pub struct AlignedPairDto {
     pub id: usize,
+    #[serde(default)]
+    pub links: Vec<(Vec<usize>, Vec<usize>)>,
+    #[serde(default)]
     pub units: Vec<AlignedPhraseUnit>,
 }
 

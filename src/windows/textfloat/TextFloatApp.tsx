@@ -1,4 +1,5 @@
-import { localLinks } from "../../lib/phraseLinks";
+import { GlossBar, type Gloss } from "./GlossBar";
+import { localLinks, senses } from "../../lib/phraseLinks";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -435,6 +436,10 @@ function Result({
   const local = useMemo(() => both && done && split
     ? localLinks(all.original, all.translated) : new Map<Word, Set<Word>>(),
     [all, both, done, split]);
+  const alignmentFor=useRef<typeof rows | null>(null);
+  const alignmentPending=useRef<{rows:typeof rows;promise:Promise<AlignedPairDto[]>}|null>(null);
+  const [querying,setQuerying]=useState("");
+  const glossCache=useRef(new Map<string,Gloss>());
   const cache = useRef(new Map<string, string>());
   const inFlight = useRef(new Map<string, Promise<string>>());
   const [, refreshLinks] = useState(0);
@@ -462,6 +467,30 @@ function Result({
         };
       } else groups.push(token);
     }
+  const chosenWords=groups.length ? all[side].filter(w=>selected.has(w.key)) : [];
+  const single=groups.length===1 ? groups[0] : undefined;
+  const queryKey=single?JSON.stringify([t.id,rev.current,lang,side,single.block,single.utf16Start,single.utf16End,single.text]):"";
+  const gloss=glossCache.current.get(queryKey);
+  const omitted=single && /^(does|did|the|an|a)$/i.test(norm(single.text));
+  const freeResults:string[]=[];
+  const destination=side==="original"?translation:original;
+  const targetLang=!single?"auto":side==="original"&&lang!=="auto"?lang:
+    /\p{Script=Hiragana}|\p{Script=Katakana}/u.test(destination)?"ja":/\p{Script=Hangul}/u.test(destination)?"ko":
+    /\p{Script=Han}/u.test(destination)?"zh":"en";
+  async function lookup(){
+    if(!single || querying===queryKey || gloss?.contextualTranslation || gloss?.literalTranslation)return;
+    const version=rev.current;
+    setQuerying(queryKey);
+    try{
+      const result=await invoke<Gloss>("lookup_bilingual_selection",{request:{
+        sentence:single.raw, selected:single.text,utf16Start:single.utf16Start,utf16End:single.utf16End,targetLang
+      }});
+      if(version!==rev.current||!result)return;
+      if(glossCache.current.size>=64)glossCache.current.delete(glossCache.current.keys().next().value!);
+      glossCache.current.set(queryKey,result);
+    }catch{/* Keep local links if the online service is unavailable. */}
+    finally{setQuerying(current=>current===queryKey?"":current);refreshLinks(v=>v+1)}
+  }
   for (const w of groups) {
     if (!selected.has(w.key) || !norm(w.text)) continue;
     const row = rows.find((r) => r.id === w.block)!;
@@ -498,13 +527,22 @@ function Result({
       best.forEach((v) => related.add(v.key));
       return !!best.length;
     };
-    const units = alignment.find((p) => p.id === w.block)?.units ?? [];
+    if(gloss?.contextualTranslation){match(gloss.contextualTranslation);continue}
+    const pair=alignmentFor.current===rows && granularity==="smart" && !expanded.size?alignment.find(p=>p.id===w.block):undefined;
+    const units = pair?.units ?? [];
     const parts = all[side].filter(
       (v) => v.block === w.block && v.utf16Start >= w.utf16Start && v.utf16End <= w.utf16End,
     );
     // Each occurrence has its own anchor even when the entire sentence is selected.
     const matched = parts.map((part) => {
       const center = (part.utf16Start + part.utf16End) / 2 / row[side].length;
+      let indexed=false;
+      for(const [a,b] of pair?.links??[]){
+        const [from,to]=side==="original"?[a,b]:[b,a];
+        if(!from.includes(part.index))continue;
+        for(const index of to)if(tokens[index]){related.add(tokens[index].key);indexed=true}
+      }
+      if(indexed)return true;
       for (const u of units) {
         const from = norm(side === "original" ? u.orig : u.trans);
         const sentence = row[side].toLowerCase();
@@ -524,6 +562,8 @@ function Result({
       return match(part.text,false,center);
     });
     if (matched.every(Boolean) || (parts.length > 1 && match(w.text))) continue;
+    if(omitted&&!gloss)continue;
+    if(gloss && [gloss.literalTranslation,...gloss.candidates].some(term=>match(term)))continue;
     const key = JSON.stringify([
       t.id,
       rev.current,
@@ -535,10 +575,11 @@ function Result({
       row[other],
     ]);
     const value = cache.current.get(key);
-    if (value === undefined) missing.set(key, w.text);
-    else if (!match(value, true))
+    if(value)freeResults.push(value);
+    if (value === undefined && !gloss && w.text.length<=300 && groups.length<=8) missing.set(key, w.text);
+    else if (value && !match(value))
       for (const part of norm(value).split(/[\s-]+/)) {
-        if (match(part, true)) continue;
+        if (match(part)) continue;
         if (/^[a-z]{4,}$/.test(part))
           match(part.replace(/(es|s|ed|ing)$/, ""), true);
         else
@@ -550,6 +591,11 @@ function Result({
     if (!missing.size) return;
     const version = rev.current;
     let live = true;
+    const remember=(key:string,value:string)=>{
+      if(version!==rev.current)return;
+      if(cache.current.size>=128)cache.current.delete(cache.current.keys().next().value!);
+      cache.current.set(key,value);
+    };
     const timer = setTimeout(async () => {
       const queue = [...missing].values();
       await Promise.all(
@@ -572,9 +618,9 @@ function Result({
                 inFlight.current.set(key, pending);
               }
               const value = await pending;
-              if (value && version === rev.current) cache.current.set(key, value);
+              remember(key,value||"");
             } catch {
-              /* Leave uncertain matches unmarked. */
+              remember(key,"");
             }
           }
         }),
@@ -588,19 +634,37 @@ function Result({
   }, [JSON.stringify([...missing])]);
 
   useEffect(() => {
-    if (!done || !both || !t.align || !t.ai || !split || alignment.length)
+    if (!done || !both || strategy!=="llm" || !t.align || !t.ai || !split || granularity!=="smart" || expanded.size || alignmentFor.current===rows || rows.some(r=>!spans[r.original]||!spans[r.translated]))
       return;
     let live = true;
-    void invoke<AlignedPairDto[]>("align_bilingual_phrases", { pairs: rows })
+    const pairs=rows.map(row=>({...row,
+      src:all.original.filter(w=>w.block===row.id).map(w=>w.text),
+      dst:all.translated.filter(w=>w.block===row.id).map(w=>w.text),
+    })).filter(p=>p.src.length&&p.dst.length);
+    if(!pairs.length)return;
+    if(alignmentPending.current?.rows!==rows){
+      alignmentPending.current={rows,promise:invoke<AlignedPairDto[]>("align_bilingual_phrases",{pairs})};
+    }
+    void alignmentPending.current.promise
       .then((r) => {
-        if (live) align(r);
+        if (live && Array.isArray(r)) {alignmentFor.current=rows;align(r);}
       })
       .catch(() => {});
     return () => {
       live = false;
     };
-  }, [done, both, split, rows, t.align, t.ai, alignment.length]);
+  }, [done, both, split, rows, t.align, t.ai, all, strategy, granularity, expanded, spans]);
 
+  const counterpart=related.size?selectedString(all[other],related):"";
+  const phrase=new Set<string>();
+  if(chosenWords.length===1 && /^[a-z]/i.test(chosenWords[0].text)){
+    for(const target of local.get(chosenWords[0])??[])
+      for(const part of local.get(target)??[])phrase.add(part.key);
+  }
+  const meaning=gloss?.contextualTranslation||counterpart||gloss?.literalTranslation||freeResults.join(" ");
+  const detail=gloss?[gloss.phonetic,...gloss.posGloss].filter(Boolean).join(" · ")||(!meaning?"未查到译义":""):
+    omitted&&!meaning?(/^(does|did)$/i.test(norm(picked))?"助动词（可能省译）":"冠词（通常省译）"):
+    !meaning&&single?senses(single.text).slice(0,3).join("、"):"";
   const has = !!picked || invalid || !!selected.size;
   const selectable = !!blocks.length && !visual;
   const inflight = phase === "ocr" || phase === "translating";
@@ -759,6 +823,9 @@ function Result({
     expand(empty());
     undo.current = [];
     cache.current.clear();
+    glossCache.current.clear();
+    alignmentFor.current=null;
+    alignmentPending.current=null;
     align([]);
     hold(false);
     result("");
@@ -1872,6 +1939,13 @@ function Result({
         <div style={{ position: "fixed", ...point, zIndex: 8 }}>
           {popup("context", ctx)}
         </div>
+      )}
+      {both&&done&&split&&selected.size>0&&picked&&!picture&&!editing&&(
+        <GlossBar source={picked} meaning={meaning} detail={detail}
+          pending={!!queryKey&&querying===queryKey || !!missing.size&&!meaning&&!detail}
+          lookup={single&&single.text.length<=120&&!gloss?.contextualTranslation&&!gloss?.literalTranslation?lookup:undefined}
+          expand={phrase.size>1?{label:selectedString(all[side],phrase),apply:()=>select(phrase)}:undefined}
+          copy={copy}/>
       )}
       <footer>
         {has ? (

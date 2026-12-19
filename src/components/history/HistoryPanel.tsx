@@ -121,7 +121,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
   };
 
   return (
-    <div className="space-y-4">
+    <div className="mx-auto max-w-3xl space-y-4">
       {writeFailed && <p role="alert" className="text-sm text-rose-300">历史记录未能更新，请检查存储目录和可用空间后重试。</p>}
       {incognitoMode && (
         <div className="flex items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
@@ -131,6 +131,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
       )}
 
       {/* Filter + Search Bar */}
+      <section className="prism-glass-card space-y-3 rounded-2xl p-4">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
           {(
@@ -191,7 +192,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
       </div>
 
       {/* Stats + Cleanup Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-2 text-[11px] text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-3 text-[11px] text-slate-400">
         <span>
           {stats?.totalCount ?? 0} 条 · {formatBytes(stats?.storageBytes ?? 0)} · 已收藏 {stats?.favoriteCount ?? 0} 条
         </span>
@@ -214,8 +215,9 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
       </div>
 
       {/* History Items List */}
+      </section>
       {items.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-2xl border border-white/[0.06] bg-white/[0.015] py-14 text-center text-xs text-slate-500">
+        <div className="flex flex-col items-center justify-center prism-glass-card rounded-2xl py-14 text-center text-xs text-slate-500">
           <p className="font-medium text-slate-400">暂无匹配的历史记录</p>
           <p className="mt-1 text-[11px] text-slate-600">
             截图、翻译和取色后可在这里查看
@@ -226,7 +228,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({ incognitoMode, canRe
           {items.map((item) => (
             <div
               key={item.id}
-              className="history-item rounded-2xl border border-white/[0.07] bg-white/[0.025] p-3.5 transition hover:border-white/15"
+              className="history-item prism-glass-card rounded-2xl p-3.5 transition hover:border-white/15"
             >
               {/* Item Header */}
               <div className="mb-2 flex items-center justify-between gap-2">

@@ -70,7 +70,7 @@ fn default_export_scale_mode() -> String {
     "physical".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HotkeySettings {
     pub translate_capture: String,

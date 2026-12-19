@@ -14,7 +14,6 @@ import {
   Camera,
   CheckCircle2,
   ChevronDown,
-  ChevronUp,
   Clock,
   Cpu,
   Download,
@@ -24,6 +23,8 @@ import {
   History,
   Keyboard,
   Languages,
+  Palette,
+  Layers,
   LayoutGrid,
   Loader2,
   Monitor,
@@ -31,7 +32,9 @@ import {
   Plus,
   RefreshCw,
   Repeat,
-  Save,
+  Globe,
+  ScanText,
+  TextQuote,
   ScanEye,
   ShieldCheck,
 
@@ -71,6 +74,26 @@ type IdleDraft = {
 
 type SettingsTab = "home" | "clipboard" | "history" | "model" | "general";
 
+
+function SettingGroup({ icon: Icon, title, value, children }: {
+  icon: typeof Cpu;
+  title: string;
+  value: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <details className="group">
+      <summary className="flex cursor-pointer list-none items-center gap-3 rounded-xl px-5 py-4 text-[13px] text-slate-100 hover:bg-white/5 focus-visible:outline-sky-400">
+        <Icon className="h-4 w-4 shrink-0 text-sky-400" />
+        <span className="shrink-0 font-medium">{title}</span>
+        <span className="ml-auto truncate text-xs text-slate-400">{value}</span>
+        <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />
+      </summary>
+      <div className="space-y-4 px-5 pb-5 pt-1">{children}</div>
+    </details>
+  );
+}
+
 export const SettingsApp: React.FC = () => {
   const [historyVersion, refreshHistory] = useState(0);
   const [activeTab, setActiveTab] = useState<SettingsTab>("home");
@@ -86,9 +109,9 @@ export const SettingsApp: React.FC = () => {
   const [clearVlmApiKey, setClearVlmApiKey] = useState(false);
 
   const [newProfileName, setNewProfileName] = useState("");
-  const [profilesExpanded, setProfilesExpanded] = useState(false);
-  const [llmDetailsExpanded, setLlmDetailsExpanded] = useState(true);
   const [proxyEnabled, setProxyEnabled] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testingApi, setTestingApi] = useState(false);
   const [apiTestResult, setApiTestResult] = useState<ApiTestResult | null>(null);
@@ -127,7 +150,7 @@ export const SettingsApp: React.FC = () => {
     cleanTab.current =
       !!settings && settings === persisted.current &&
       !apiKeyInput && !clearApiKey && !vlmApiKeyInput && !clearVlmApiKey &&
-      !newProfileName && !saving && !testingApi && !testingVlm && !downloadingTier && !ocrBusyTier &&
+      !newProfileName && !profileBusy && !saving && !testingApi && !testingVlm && !downloadingTier && !ocrBusyTier &&
       !recordingField ? activeTab : null;
     return () => { cleanTab.current = null; };
   });
@@ -146,7 +169,7 @@ export const SettingsApp: React.FC = () => {
       void invoke("release_clean_settings", { ticket: payload, tab, draft: snapshot });
     });
     const hidden = listen("settings-hidden", () => {
-      if (active) setRecordingField(null);
+      if (active) { setRecordingField(null); setEditing(false); }
     });
     const ocrProg = listen<OcrModelDownloadProgress>("ocr-model-download-progress", ({ payload }) => {
       if (!active) return;
@@ -196,8 +219,6 @@ export const SettingsApp: React.FC = () => {
       }
       restore.current = Promise.resolve(null);
       setProxyEnabled(Boolean(s.proxyUrl?.trim()));
-      setProfilesExpanded(Boolean(s.modelProfiles?.length));
-      setLlmDetailsExpanded(s.providerId !== "builtin_free" && !s.hasApiKey);
       persisted.current = s;
       setSettings(s);
     } catch {
@@ -223,6 +244,7 @@ export const SettingsApp: React.FC = () => {
   // Always exit hotkey recording if user switches tabs so strict hook can never stay paused
   useEffect(() => {
     setRecordingField(null);
+    setEditing(false);
   }, [activeTab]);
 
   // Refresh adaptive glass status when viewing General tab
@@ -256,6 +278,7 @@ export const SettingsApp: React.FC = () => {
     const nav=listen("navigate-tab",go);
     void nav.then(go).catch(()=>{});
     const update=listen("settings-updated",async()=>{
+      if (writing.current) return;
       const next=await invoke<SettingsDto>("get_settings");
       setSettings(s=>{
         if(!s||s.incognitoMode===next.incognitoMode)return s;
@@ -281,10 +304,19 @@ export const SettingsApp: React.FC = () => {
     };
   }, []);
 
-  const handleSave = async () => {
-    if (!settings) return;
+  const [saveError, setSaveError] = useState("");
+  useEffect(() => setSaveError(""), [settings, apiKeyInput, clearApiKey, vlmApiKeyInput, clearVlmApiKey]);
+
+  const writing = useRef(false);
+  const dirty = !!settings && (settings !== persisted.current || !!apiKeyInput.trim() ||
+    clearApiKey || !!vlmApiKeyInput.trim() || clearVlmApiKey);
+
+  const handleSave = useCallback(async () => {
+    if (!settings || !dirty) return true;
+    if (writing.current) return false;
+    writing.current = true;
     setSaving(true);
-    setStatusMsg(null);
+    setSaveError("");
     try {
       const payload: UpdateSettingsPayload = {
         hotkeys: settings.hotkeys,
@@ -324,21 +356,30 @@ export const SettingsApp: React.FC = () => {
         payload,
       });
       persisted.current = updated;
-      setSettings(updated);
+      // Keep edits made while the native command was in flight.
+      setSettings(current => current === settings ? updated : current);
       setWarnings(newWarnings);
-      setApiKeyInput("");
-      setClearApiKey(false);
-      setVlmApiKeyInput("");
-      setClearVlmApiKey(false);
-      const gs = await invoke<RuntimeGlassStatus>("get_runtime_glass_status");
-      setGlassStatus(gs);
-      flashStatus(newWarnings.length === 0 ? "已保存" : "已保存（存在热键冲突）");
+      setApiKeyInput(current => current === apiKeyInput ? "" : current);
+      setVlmApiKeyInput(current => current === vlmApiKeyInput ? "" : current);
+      if (clearApiKey) setClearApiKey(false);
+      if (clearVlmApiKey) setClearVlmApiKey(false);
+      void invoke<RuntimeGlassStatus>("get_runtime_glass_status").then(setGlassStatus).catch(() => {});
+      return true;
     } catch (err) {
-      flashStatus(`保存失败：${String(err)}`, 4500);
+      setSaveError("自动保存失败，" + String(err));
+      return false;
     } finally {
+      writing.current = false;
       setSaving(false);
     }
-  };
+  }, [settings, dirty, apiKeyInput, clearApiKey, vlmApiKeyInput, clearVlmApiKey]);
+
+  // Never commit half a password or a transient retention limit while typing.
+  useEffect(() => {
+    if (!dirty || editing || saving || profileBusy || ocrBusyTier || saveError) return;
+    const timer = window.setTimeout(() => void handleSave(), 180);
+    return () => window.clearTimeout(timer);
+  }, [dirty, editing, handleSave, profileBusy, ocrBusyTier, saving, saveError]);
 
   const handleTestApi = async () => {
     if (!settings) return;
@@ -473,12 +514,14 @@ export const SettingsApp: React.FC = () => {
 
   const handleSaveProfile = async () => {
     if (!settings || !newProfileName.trim()) return;
+    if (saving || profileBusy) return;
+    setProfileBusy(true);
     try {
-      // Save current fields first so profile snapshots latest URL/model
-      await handleSave();
+      if (!(await handleSave())) return;
+
       const updated = await invoke<SettingsDto>("save_model_profile", {
         name: newProfileName.trim(),
-        apiKeyPlain: apiKeyInput.trim() ? apiKeyInput.trim() : null,
+        apiKeyPlain: null,
       });
       persisted.current = updated;
       setSettings(updated);
@@ -486,11 +529,16 @@ export const SettingsApp: React.FC = () => {
       flashStatus("已保存预设");
     } catch (err) {
       flashStatus(`保存预设失败：${String(err)}`);
+    } finally {
+      setProfileBusy(false);
     }
   };
 
   const handleActivateProfile = async (profileId: string) => {
+    if (saving || profileBusy) return;
+    setProfileBusy(true);
     try {
+      if (!(await handleSave())) return;
       const updated = await invoke<SettingsDto>("activate_model_profile", { profileId });
       persisted.current = updated;
       setSettings(updated);
@@ -498,17 +546,24 @@ export const SettingsApp: React.FC = () => {
       flashStatus("已切换预设");
     } catch (err) {
       flashStatus(`切换失败：${String(err)}`);
+    } finally {
+      setProfileBusy(false);
     }
   };
 
   const handleDeleteProfile = async (profileId: string) => {
+    if (saving || profileBusy) return;
+    setProfileBusy(true);
     try {
+      if (!(await handleSave())) return;
       const updated = await invoke<SettingsDto>("delete_model_profile", { profileId });
       persisted.current = updated;
       setSettings(updated);
       flashStatus("已删除预设");
     } catch (err) {
       flashStatus(`删除失败：${String(err)}`);
+    } finally {
+      setProfileBusy(false);
     }
   };
 
@@ -609,12 +664,16 @@ export const SettingsApp: React.FC = () => {
         <div className="space-y-6">
           {/* Brand Identity */}
           <div className="flex items-center gap-3 px-1.5">
-<img src={new URL("../../../src-tauri/icons/128x128.png",import.meta.url).href} alt="" className="size-9 shrink-0" />
+            <img
+              src={new URL("../../../src-tauri/icons/128x128.png", import.meta.url).href}
+              alt=""
+              className="size-9 shrink-0"
+            />
             <div>
               <div className="flex items-center gap-1.5">
                 <span className="text-sm font-semibold tracking-tight text-white">YeahShot</span>
                 <span className="rounded-md border border-sky-400/25 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-sky-300">
-                  V{settings.appVersion || "2.11.8"}
+                  V{settings.appVersion || "2.11.9"}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400">截图 · 标注 · 文字与翻译</p>
@@ -654,10 +713,11 @@ export const SettingsApp: React.FC = () => {
           <div className="flex items-center justify-between text-slate-400">
             <span>AI 精翻</span>
             <span className="max-w-[100px] truncate font-medium text-slate-200">
-              {settings.providerId === "builtin_free" ||
-              (!settings.hasApiKey && settings.providerId !== "ollama")
-                ? "未配置"
-                : activePreset.name}
+              {settings.providerId === "builtin_free"
+                ? "未开启"
+                : activePreset.requiresKey && !settings.hasApiKey
+                  ? "待配置"
+                  : activePreset.name}
             </span>
           </div>
           <div className="flex items-center justify-between text-slate-400">
@@ -673,11 +733,7 @@ export const SettingsApp: React.FC = () => {
           <div className="flex items-center justify-between text-slate-400">
             <span>运行模式</span>
             <span className="text-slate-300">
-              {settings.incognitoMode
-                ? "无痕模式"
-                : settings.isPortable
-                  ? "便携版"
-                  : "安装版"}
+              {settings.incognitoMode ? "无痕模式" : settings.isPortable ? "便携版" : "安装版"}
             </span>
           </div>
         </div>
@@ -685,44 +741,28 @@ export const SettingsApp: React.FC = () => {
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Unified Liquid Glass Top Header */}
-        <header className="ys-hud-bar flex shrink-0 items-center justify-between border-b px-7 py-4 backdrop-blur-xl">
-          <div>
-            <h1 className="text-base font-semibold tracking-tight text-white">
-              {activeTab === "home" && "工作台"}
-              {activeTab === "history" && "历史记录"}{activeTab==="clipboard"&&"剪贴板"}
-              {activeTab === "model" && "翻译与视觉"}
-              {activeTab === "general" && "通用设置"}
-            </h1>
-
+        {statusMsg && (
+          <div role="status" className="px-7 pt-3 text-xs text-sky-300">
+            {statusMsg}
           </div>
-
-          <div className="flex items-center gap-3">
-            {statusMsg && (
-              <span className="max-w-[260px] truncate rounded-xl bg-emerald-500/15 px-3 py-1.5 text-xs text-emerald-300 ring-1 ring-emerald-400/30">
-                {statusMsg}
-              </span>
-            )}
-            {(activeTab === "model" || activeTab === "general") && (
-              <button
-                type="button"
-                onClick={() => void handleSave()}
-                disabled={saving}
-                className="glass-btn-sky flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium disabled:opacity-50"
-              >
-                {saving ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Save className="h-3.5 w-3.5" />
-                )}
-                <span>保存更改</span>
-              </button>
-            )}
-          </div>
-        </header>
-
+        )}
         {/* Scrollable Body */}
-        <main className="flex-1 overflow-y-auto px-7 py-5">
+        {saveError && (
+          <div role="alert" className="px-7 pt-3 text-xs text-rose-300">
+            {saveError}{" "}
+            <button className="underline" onClick={() => void handleSave()}>
+              重试
+            </button>
+          </div>
+        )}
+        <main
+          className="flex-1 overflow-y-auto px-7 py-5"
+          onFocusCapture={(e) => setEditing(e.target.matches("input[type=password],input[type=number]"))}
+          onBlurCapture={() => setEditing(false)}
+          onKeyDown={(e) => {
+            if (editing && e.key === "Enter" && e.target instanceof HTMLInputElement) e.target.blur();
+          }}
+        >
           {warnings.length > 0 && (
             <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-xs text-amber-200">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
@@ -735,8 +775,8 @@ export const SettingsApp: React.FC = () => {
           )}
 
           {/* TAB 1: WORKBENCH & QUICK LAUNCH */}
-          <div hidden={activeTab !== "home"} className="space-y-5">
-              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div hidden={activeTab !== "home"} className="mx-auto max-w-3xl space-y-5">
+              <div className="grid grid-cols-2 gap-3 min-[920px]:grid-cols-4">
                 <button
                   type="button"
                   onClick={() => void triggerMode("translate")}
@@ -760,7 +800,7 @@ export const SettingsApp: React.FC = () => {
                   className="prism-glass-card group rounded-2xl p-3.5 text-left transition hover:border-sky-400/45 hover:bg-sky-500/[0.08]"
                 >
                   <div className="mb-2 flex items-center justify-between">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/12 bg-white/[0.07] text-slate-200 transition group-hover:border-sky-400/30 group-hover:bg-sky-500/18 group-hover:text-sky-300">
+                    <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/15 text-sky-300">
                       <Repeat className="h-4 w-4" />
                     </div>
                     <kbd className="rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
@@ -777,7 +817,7 @@ export const SettingsApp: React.FC = () => {
                   className="prism-glass-card group rounded-2xl p-3.5 text-left transition hover:border-sky-400/45 hover:bg-sky-500/[0.08]"
                 >
                   <div className="mb-2 flex items-center justify-between">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/12 bg-white/[0.07] text-slate-200 transition group-hover:border-sky-400/30 group-hover:bg-sky-500/18 group-hover:text-sky-300">
+                    <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/15 text-sky-300">
                       <Camera className="h-4 w-4" />
                     </div>
                     <kbd className="rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
@@ -794,7 +834,7 @@ export const SettingsApp: React.FC = () => {
                   className="prism-glass-card group rounded-2xl p-3.5 text-left transition hover:border-sky-400/45 hover:bg-sky-500/[0.08]"
                 >
                   <div className="mb-2 flex items-center justify-between">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/12 bg-white/[0.07] text-slate-200 transition group-hover:border-sky-400/30 group-hover:bg-sky-500/18 group-hover:text-sky-300">
+                    <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/15 text-sky-300">
                       <Pipette className="h-4 w-4" />
                     </div>
                     <kbd className="rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
@@ -818,15 +858,12 @@ export const SettingsApp: React.FC = () => {
               />
 
               {/* Compact Monitor Topology */}
-              <section className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
-                <div className="mb-2.5 flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-medium text-slate-300">
-                    <Monitor className="h-3.5 w-3.5 text-sky-400" />
-                    <span>显示器 · {monitors.length} 台</span>
-                  </div>
+              <section className="prism-glass-card divide-y divide-white/10 rounded-2xl">
+                <SettingGroup icon={Monitor} title="显示器" value={monitors.length+" 台"}>
+                <div className="flex justify-end">
                   <button
                     type="button"
-                    onClick={() => void loadAll()}
+                    onClick={() => void invoke<MonitorInfo[]>("get_monitors_info").then(setMonitors).catch(() => flashStatus("显示器刷新失败"))}
                     className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
                   >
                     <RefreshCw className="h-3 w-3" />
@@ -848,6 +885,7 @@ export const SettingsApp: React.FC = () => {
                     </div>
                   ))}
                 </div>
+                </SettingGroup>
               </section>
           </div>
 
@@ -857,344 +895,49 @@ export const SettingsApp: React.FC = () => {
 
           {/* TAB 3: TRANSLATION ENGINE, PROFILES, PROMPTS & VLM */}
           {activeTab === "model" && (
-            <div className="max-w-3xl space-y-5">
-              {/* Local Offline OCR Engine & 3-Tier Model Switcher */}
-              <section className="space-y-3.5 rounded-2xl prism-glass-card p-5">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="flex items-start gap-2.5">
-                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/15 text-sky-300">
-                      <Cpu className="h-4 w-4" />
-                    </div>
-                    <div>
-                      <div className="text-xs font-semibold text-slate-100">
-                        文字识别
-                      </div>
-                      <p className="mt-0.5 text-[11px] text-slate-400">
-                        在本机识别文字，无需联网。
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[11px] ${
-                        ocrModels?.engineLoaded
-                          ? "border-emerald-400/30 bg-emerald-500/12 text-emerald-300"
-                          : "border-white/10 bg-white/[0.04] text-slate-400"
-                      }`}
-                    >
-                      {ocrModels?.engineLoaded ? "就绪" : "待机"}
-                    </span>
-                    {ocrModels?.engineLoaded && (
-                      <button
-                        type="button"
-                        onClick={() => void handleUnloadOcrEngine()}
-                        className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
-                      >
-                        释放内存
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                  {(ocrModels?.tiers ?? [
-                    {
-                      tier: "fast" as OcrTier,
-                      title: "轻量",
-                      summary: "适合日常截图",
-                      memoryHint: "约 150 MB",
-                      bundled: true,
-                      installed: true,
-                      active: (settings.ocrTier || "fast") === "fast",
-                      totalBytes: 15_629_724,
-                      diskBytes: 15_629_724,
-                    },
-                    {
-                      tier: "balanced" as OcrTier,
-                      title: "均衡",
-                      summary: "适合中英混排和生僻字",
-                      memoryHint: "约 260 MB",
-                      bundled: false,
-                      installed: false,
-                      active: settings.ocrTier === "balanced",
-                      totalBytes: 31_114_837,
-                      diskBytes: 0,
-                    },
-                    {
-                      tier: "ultra" as OcrTier,
-                      title: "精细",
-                      summary: "适合小字和密集文档",
-                      memoryHint: "约 520 MB",
-                      bundled: false,
-                      installed: false,
-                      active: settings.ocrTier === "ultra",
-                      totalBytes: 138_662_763,
-                      diskBytes: 0,
-                    },
-                  ]).map((item) => {
-                    const isDownloading = downloadingTier === item.tier;
-                    const isBusy = ocrBusyTier === item.tier;
-                    const prog = isDownloading && ocrDownload?.tier === item.tier ? ocrDownload : null;
-                    return (
-                      <div
-                        key={item.tier}
-                        className={`flex flex-col justify-between rounded-xl border p-3.5 transition ${
-                          item.active
-                            ? "border-sky-400/55 bg-sky-500/[0.12] shadow-[0_0_20px_rgba(56,189,248,0.12)]"
-                            : "border-white/10 bg-white/[0.03] hover:border-white/20"
-                        }`}
-                      >
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-1.5">
-                            <span className="text-xs font-semibold text-white">{item.title}</span>
-                            {item.active ? (
-                              <span className="shrink-0 rounded-md bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
-                                当前使用
-                              </span>
-                            ) : item.bundled ? (
-                              <span className="shrink-0 rounded-md bg-white/[0.07] px-1.5 py-0.5 text-[10px] text-slate-300">
-                                内置
-                              </span>
-                            ) : item.installed ? (
-                              <span className="shrink-0 rounded-md bg-emerald-500/18 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                                已下载
-                              </span>
-                            ) : (
-                              <span className="shrink-0 rounded-md bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-slate-400">
-                                {formatMb(item.totalBytes)}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[11px] leading-relaxed text-slate-400">{item.summary}</p>
-                          <div className="text-[10px] text-slate-500">
-                            内存 {item.memoryHint}
-                          </div>
-                        </div>
-
-                        <div className="mt-3 pt-2.5 border-t border-white/[0.06]">
-                          {isDownloading ? (
-                            <div className="space-y-1.5">
-                              <div className="flex items-center justify-between text-[10px] text-sky-200">
-                                <span className="truncate">
-                                  {prog?.phase === "verifying"
-                                    ? "正在验证文件…"
-                                    : `下载中 ${prog?.percent ?? 0}%`}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleCancelOcrDownload()}
-                                  className="flex items-center gap-0.5 text-slate-400 hover:text-rose-300"
-                                >
-                                  <X className="h-3 w-3" />
-                                  <span>取消</span>
-                                </button>
-                              </div>
-                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/40">
-                                <div
-                                  className="h-full rounded-full bg-gradient-to-r from-sky-400 to-cyan-300 transition-all duration-150"
-                                  style={{ width: `${Math.max(4, prog?.percent ?? 0)}%` }}
-                                />
-                              </div>
-                              {prog && prog.totalBytes > 0 && (
-                                <div className="font-mono text-[10px] text-slate-500">
-                                  {formatMb(prog.downloadedBytes)} / {formatMb(prog.totalBytes)}
-                                </div>
-                              )}
-                            </div>
-                          ) : item.installed ? (
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={item.active || Boolean(downloadingTier) || isBusy}
-                                onClick={() => void handleSelectOcrTier(item.tier)}
-                                className={`flex-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
-                                  item.active
-                                    ? "cursor-default bg-sky-500/20 text-sky-200"
-                                    : "bg-white/[0.07] text-slate-200 hover:bg-sky-500/25 hover:text-white disabled:opacity-50"
-                                }`}
-                              >
-                                {isBusy ? "切换中..." : item.active ? "已启用" : "启用"}
-                              </button>
-                              {!item.bundled && (
-                                <button
-                                  type="button"
-                                  disabled={Boolean(downloadingTier) || isBusy}
-                                  onClick={() => void handleDeleteOcrTier(item.tier)}
-                                  title="删除模型"
-                                  className="rounded-lg border border-white/10 bg-white/[0.03] p-1.5 text-slate-400 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={Boolean(downloadingTier) || Boolean(ocrBusyTier)}
-                              onClick={() => void handleDownloadOcrTier(item.tier)}
-                              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-100 transition hover:bg-sky-500/28 disabled:opacity-40"
-                            >
-                              <Download className="h-3.5 w-3.5" />
-                              <span>下载并启用（{formatMb(item.totalBytes)}）</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-
-              {/* Saved Multi-Model Profiles (Collapsible when empty) */}
-              <section className="space-y-3 rounded-2xl prism-glass-card p-4">
-                <button
-                  type="button"
-                  onClick={() => setProfilesExpanded((v) => !v)}
-                  className="flex w-full items-center justify-between text-left"
+            <fieldset disabled={profileBusy} className="mx-auto min-w-0 max-w-3xl space-y-5">
+              <section className="prism-glass-card divide-y divide-white/10 rounded-2xl">
+                <label className="flex items-center justify-between gap-3 px-5 py-4 text-[13px] font-medium text-slate-100">
+                  <span className="flex items-center gap-3">
+                    <Languages className="h-4 w-4 text-sky-400" />
+                    默认目标语言
+                  </span>
+                  <select
+                    value={settings.targetLang}
+                    onChange={(e) => setSettings({ ...settings, targetLang: e.target.value })}
+                    className="min-w-36 rounded-xl border border-white/10 bg-[#202123] px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                  >
+                    <option value="auto">中英互译</option>
+                    <option value="zh">简体中文</option>
+                    <option value="en">English</option>
+                    <option value="ja">日本語</option>
+                    <option value="ko">한국어</option>
+                  </select>
+                </label>
+                <SettingGroup
+                  icon={Cpu}
+                  title="AI 精翻"
+                  value={
+                    settings.providerId === "builtin_free"
+                      ? "未开启"
+                      : activePreset.name + (activePreset.requiresKey && !settings.hasApiKey ? " · 待配置" : "")
+                  }
                 >
-                  <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
-                    <Bookmark className="h-3.5 w-3.5 text-sky-400" />
-                    <span>翻译预设</span>
-                    <span className="text-[11px] font-normal text-slate-500">
-                      {settings.modelProfiles.length > 0
-                        ? `已保存 ${settings.modelProfiles.length} 组配置`
-                        : "保存常用的翻译配置"}
-                    </span>
-                  </div>
-                  {profilesExpanded ? (
-                    <ChevronUp className="h-4 w-4 text-slate-400" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4 text-slate-400" />
-                  )}
-                </button>
-
-                {profilesExpanded && (
-                  <div className="space-y-3 border-t border-white/[0.06] pt-3">
-                    {settings.modelProfiles.length > 0 && (
-                      <div className="flex flex-wrap gap-2">
-                        {settings.modelProfiles.map((prof) => {
-                          const active = settings.activeProfileId === prof.id;
-                          return (
-                            <div
-                              key={prof.id}
-                              className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs transition ${
-                                active
-                                  ? "border-sky-400/50 bg-sky-500/18 text-sky-100"
-                                  : "border-white/10 bg-[#151618] text-slate-300 hover:border-white/25"
-                              }`}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => void handleActivateProfile(prof.id)}
-                                className="flex items-center gap-1.5"
-                              >
-                                <span className="font-medium">{prof.name}</span>
-                                <span className="font-mono text-[10px] text-slate-400">
-                                  ({prof.apiModel || prof.providerId})
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteProfile(prof.id)}
-                                className="ml-1 rounded p-0.5 text-slate-500 hover:text-rose-300"
-                                title="删除此预设"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={newProfileName}
-                        onChange={(e) => setNewProfileName(e.target.value)}
-                        placeholder="预设名称"
-                        className="flex-1 rounded-xl border border-white/10 bg-[#151618] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400/60"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleSaveProfile()}
-                        disabled={!newProfileName.trim()}
-                        className="flex items-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-40"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        <span>存为预设</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </section>
-
-              {/* Main LLM Provider Config (Progressive Disclosure: default is ultra-fast built-in; LLM is manual AI 精翻) */}
-              <section className="space-y-4 rounded-2xl prism-glass-card p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                      <span>翻译服务</span>
-                      {settings.providerId !== "builtin_free" &&
-                        !settings.hasApiKey &&
-                        !apiKeyInput.trim() &&
-                        settings.providerId !== "ollama" && (
-                          <span className="rounded-md bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200 ring-1 ring-amber-400/35">
-                            请填写密钥
-                          </span>
-                        )}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-slate-400">
-                      {settings.providerId === "builtin_free"
-                        ? "默认使用内置翻译，配置后可使用 AI 精翻。"
-                        : `精翻服务 · ${activePreset.name}`}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    {settings.providerId !== "builtin_free" && (
-                      <button
-                        type="button"
-                        onClick={() => setLlmDetailsExpanded((v) => !v)}
-                        className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-slate-300 transition hover:bg-white/[0.09]"
-                      >
-                        <span>{llmDetailsExpanded ? "收起参数" : "展开参数"}</span>
-                        {llmDetailsExpanded ? (
-                          <ChevronUp className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    )}
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-sky-200">
-                      <input
-                        type="checkbox"
-                        checked={settings.providerId !== "builtin_free"}
-                        onChange={(e) => {
-                          if (e.target.checked) {
-                            handleSelectProvider("deepseek");
-                            setLlmDetailsExpanded(true);
-                          } else {
-                            handleSelectProvider("builtin_free");
-                            setLlmDetailsExpanded(false);
-                          }
-                        }}
-                        className="h-4 w-4 accent-sky-500"
-                      />
-                      <span>启用 AI 精翻</span>
-                    </label>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-slate-200">
+                    <span>启用 AI 精翻</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.providerId !== "builtin_free"}
+                      onChange={(e) => handleSelectProvider(e.target.checked ? "deepseek" : "builtin_free")}
+                      className="h-4 w-4 accent-sky-500"
+                    />
+                  </label>
                   {settings.providerId !== "builtin_free" && (
-                    <label className="space-y-1.5 text-xs">
+                    <label className="block space-y-1.5 text-xs">
                       <span className="font-medium text-slate-300">翻译服务商</span>
                       <select
                         value={settings.providerId}
-                        onChange={(e) => {
-                          handleSelectProvider(e.target.value);
-                          setLlmDetailsExpanded(true);
-                        }}
+                        onChange={(e) => handleSelectProvider(e.target.value)}
                         className="w-full rounded-xl border border-white/10 bg-[#202123] px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400/60"
                       >
                         <optgroup label="国内服务">
@@ -1225,430 +968,645 @@ export const SettingsApp: React.FC = () => {
                       </select>
                     </label>
                   )}
+                  {settings.providerId !== "builtin_free" && (
+                    <div className="space-y-4 border-t border-white/[0.06] pt-4">
+                      <p className="rounded-xl bg-black/25 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
+                        {activePreset.hint}
+                      </p>
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <label className="space-y-1.5 text-xs">
+                          <span className="font-medium text-slate-300">服务地址</span>
+                          <input
+                            type="text"
+                            value={settings.apiBaseUrl}
+                            onChange={(e) => setSettings({ ...settings, apiBaseUrl: e.target.value })}
+                            placeholder="https://api.deepseek.com/v1"
+                            className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                          />
+                        </label>
 
-                  <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-slate-300">默认目标语言</span>
-                    <select
-                      value={settings.targetLang}
-                      onChange={(e) => setSettings({ ...settings, targetLang: e.target.value })}
-                      className="w-full rounded-xl border border-white/10 bg-[#202123] px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400/60"
-                    >
-                      <option value="auto">中英互译</option>
-                      <option value="zh">始终翻译为 简体中文</option>
-                      <option value="en">始终翻译为 English</option>
-                      <option value="ja">始终翻译为 日本語</option>
-                      <option value="ko">始终翻译为 한국어</option>
-                    </select>
-                  </label>
-                </div>
+                        <label className="space-y-1.5 text-xs">
+                          <span className="font-medium text-slate-300">模型名称</span>
+                          <input
+                            type="text"
+                            value={settings.apiModel}
+                            onChange={(e) => setSettings({ ...settings, apiModel: e.target.value })}
+                            placeholder="deepseek-chat"
+                            className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                          />
+                        </label>
+                      </div>
 
-                {settings.providerId !== "builtin_free" && llmDetailsExpanded && (
-                  <div className="space-y-4 border-t border-white/[0.06] pt-4">
-                    <p className="rounded-xl bg-black/25 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
-                      {activePreset.hint}
-                    </p>
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                      <label className="space-y-1.5 text-xs">
-                        <span className="font-medium text-slate-300">服务地址</span>
+                      {activePreset.suggestedModels.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="text-slate-500">常用模型：</span>
+                          {activePreset.suggestedModels.map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => setSettings({ ...settings, apiModel: m })}
+                              className={`rounded-lg px-2 py-0.5 font-mono transition ${
+                                settings.apiModel === m
+                                  ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/40"
+                                  : "bg-white/[0.04] text-slate-400 hover:text-slate-200"
+                              }`}
+                            >
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="flex items-center gap-1.5 font-medium text-slate-300">
+                            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                            API 密钥
+                          </span>
+                          {settings.hasApiKey && !clearApiKey && (
+                            <span className="flex items-center gap-2 text-[11px] text-emerald-300">
+                              已安全加密存储
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setApiKeyInput("");
+                                  setClearApiKey(true);
+                                }}
+                                className="text-rose-300 underline hover:text-rose-200"
+                              >
+                                清除
+                              </button>
+                            </span>
+                          )}
+                        </div>
                         <input
-                          type="text"
-                          value={settings.apiBaseUrl}
-                          onChange={(e) =>
-                            setSettings({ ...settings, apiBaseUrl: e.target.value })
+                          type="password"
+                          value={apiKeyInput}
+                          onChange={(e) => {
+                            setApiKeyInput(e.target.value);
+                            setClearApiKey(false);
+                          }}
+                          placeholder={
+                            settings.hasApiKey && !clearApiKey
+                              ? "已保存，留空不更改"
+                              : activePreset.requiresKey
+                                ? "填写服务商提供的密钥"
+                                : "本地服务可留空"
                           }
-                          placeholder="https://api.deepseek.com/v1"
                           className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
                         />
-                      </label>
+                      </div>
 
-                      <label className="space-y-1.5 text-xs">
-                        <span className="font-medium text-slate-300">模型名称</span>
-                        <input
-                          type="text"
-                          value={settings.apiModel}
-                          onChange={(e) => setSettings({ ...settings, apiModel: e.target.value })}
-                          placeholder="deepseek-chat"
-                          className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
-                        />
-                      </label>
-                    </div>
+                      <div className="flex flex-wrap items-center gap-3 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleTestApi()}
+                          disabled={testingApi}
+                          className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-1.5 text-xs text-slate-200 transition hover:bg-white/[0.1] disabled:opacity-50"
+                        >
+                          {testingApi ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                          ) : (
+                            <Zap className="h-3.5 w-3.5 text-sky-400" />
+                          )}
+                          <span>测试连接</span>
+                        </button>
 
-                    {activePreset.suggestedModels.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                        <span className="text-slate-500">常用模型：</span>
-                        {activePreset.suggestedModels.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => setSettings({ ...settings, apiModel: m })}
-                            className={`rounded-lg px-2 py-0.5 font-mono transition ${
-                              settings.apiModel === m
-                                ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/40"
-                                : "bg-white/[0.04] text-slate-400 hover:text-slate-200"
+                        {apiTestResult && (
+                          <span
+                            className={`flex items-center gap-1.5 text-xs ${
+                              apiTestResult.ok ? "text-emerald-300" : "text-rose-300"
                             }`}
                           >
-                            {m}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="space-y-1.5 text-xs">
-                      <div className="flex items-center justify-between">
-                        <span className="flex items-center gap-1.5 font-medium text-slate-300">
-                          <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                          API 密钥
-                        </span>
-                        {settings.hasApiKey && !clearApiKey && (
-                          <span className="flex items-center gap-2 text-[11px] text-emerald-300">
-                            已安全加密存储
-                            <button
-                              type="button"
-                              onClick={() => setClearApiKey(true)}
-                              className="text-rose-300 underline hover:text-rose-200"
-                            >
-                              清除
-                            </button>
+                            {apiTestResult.ok && <CheckCircle2 className="h-3.5 w-3.5" />}
+                            <span>{apiTestResult.message}</span>
                           </span>
                         )}
                       </div>
-                      <input
-                        type="password"
-                        value={apiKeyInput}
-                        onChange={(e) => {
-                          setApiKeyInput(e.target.value);
-                          setClearApiKey(false);
-                        }}
-                        placeholder={
-                          settings.hasApiKey && !clearApiKey
-                            ? "已保存，留空不更改"
-                            : activePreset.requiresKey
-                              ? "填写服务商提供的密钥"
-                              : "本地服务可留空"
-                        }
-                        className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
-                      />
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-3 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => void handleTestApi()}
-                        disabled={testingApi}
-                        className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-1.5 text-xs text-slate-200 transition hover:bg-white/[0.1] disabled:opacity-50"
-                      >
-                        {testingApi ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
-                        ) : (
-                          <Zap className="h-3.5 w-3.5 text-sky-400" />
-                        )}
-                        <span>测试连接</span>
-                      </button>
-
-                      {apiTestResult && (
-                        <span
-                          className={`flex items-center gap-1.5 text-xs ${
-                            apiTestResult.ok ? "text-emerald-300" : "text-rose-300"
+                  )}
+                </SettingGroup>
+                <SettingGroup
+                  icon={TextQuote}
+                  title="翻译场景"
+                  value={PROMPT_TEMPLATES.find((t) => t.id === settings.promptTemplateId)?.name ?? "通用"}
+                >
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {PROMPT_TEMPLATES.map((tpl) => {
+                      const active = settings.promptTemplateId === tpl.id;
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => setSettings({ ...settings, promptTemplateId: tpl.id })}
+                          className={`rounded-xl border p-2.5 text-left transition ${
+                            active
+                              ? "border-sky-400/50 bg-sky-500/15 text-sky-100"
+                              : "border-white/[0.06] bg-[#151618] text-slate-400 hover:border-white/20 hover:text-slate-200"
                           }`}
                         >
-                          {apiTestResult.ok && <CheckCircle2 className="h-3.5 w-3.5" />}
-                          <span>{apiTestResult.message}</span>
-                        </span>
+                          <div className="text-xs font-medium">{tpl.name}</div>
+                          <div className="mt-0.5 line-clamp-2 text-[10px] opacity-75">{tpl.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {settings.promptTemplateId === "custom" && (
+                    <textarea
+                      value={settings.customPrompt}
+                      onChange={(e) => setSettings({ ...settings, customPrompt: e.target.value })}
+                      placeholder="例如，保留英文技术术语"
+                      className="min-h-[80px] w-full rounded-xl border border-white/10 bg-[#151618] p-3 text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                    />
+                  )}
+
+                  <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs">
+                    <div>
+                      <div className="font-medium text-slate-100">双语对照时启用词级高亮联动</div>
+                      <div className="mt-0.5 text-[11px] text-slate-400">仅在 AI 精翻时请求模型对齐，可能产生额外费用。</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.aiPhraseAlign}
+                      onChange={(e) => setSettings({ ...settings, aiPhraseAlign: e.target.checked })}
+                      className="h-4 w-4 accent-sky-400"
+                    />
+                  </label>
+                </SettingGroup>
+                <SettingGroup
+                  icon={Bookmark}
+                  title="翻译预设"
+                  value={
+                    settings.modelProfiles.find((p) => p.id === settings.activeProfileId)?.name ||
+                    (settings.modelProfiles.length ? settings.modelProfiles.length + " 组" : "暂无预设")
+                  }
+                >
+                  {settings.modelProfiles.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {settings.modelProfiles.map((prof) => {
+                        const active = settings.activeProfileId === prof.id;
+                        return (
+                          <div
+                            key={prof.id}
+                            className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs transition ${
+                              active
+                                ? "border-sky-400/50 bg-sky-500/18 text-sky-100"
+                                : "border-white/10 bg-[#151618] text-slate-300 hover:border-white/25"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => void handleActivateProfile(prof.id)}
+                              className="flex items-center gap-1.5"
+                            >
+                              <span className="font-medium">{prof.name}</span>
+                              <span className="font-mono text-[10px] text-slate-400">
+                                ({prof.apiModel || prof.providerId})
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => void handleDeleteProfile(prof.id)}
+                              className="ml-1 rounded p-0.5 text-slate-500 hover:text-rose-300"
+                              title="删除此预设"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newProfileName}
+                      onChange={(e) => setNewProfileName(e.target.value)}
+                      placeholder="预设名称"
+                      className="flex-1 rounded-xl border border-white/10 bg-[#151618] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveProfile()}
+                      disabled={saving || !newProfileName.trim()}
+                      className="flex items-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-40"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>存为预设</span>
+                    </button>
+                  </div>
+                </SettingGroup>
+              </section>
+
+              <section className="prism-glass-card divide-y divide-white/10 rounded-2xl">
+                <SettingGroup
+                  icon={ScanText}
+                  title="文字识别"
+                  value={
+                    downloadingTier
+                      ? "下载中"
+                      : "本地 · " + ({ fast: "轻量", balanced: "均衡", ultra: "精细" }[settings.ocrTier] || "轻量")
+                  }
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-slate-400">在本机识别文字，无需联网</span>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`rounded-full border px-2.5 py-0.5 text-[11px] ${
+                          ocrModels?.engineLoaded
+                            ? "border-emerald-400/30 bg-emerald-500/12 text-emerald-300"
+                            : "border-white/10 bg-white/[0.04] text-slate-400"
+                        }`}
+                      >
+                        {ocrModels?.engineLoaded ? "就绪" : "待机"}
+                      </span>
+                      {ocrModels?.engineLoaded && (
+                        <button
+                          type="button"
+                          onClick={() => void handleUnloadOcrEngine()}
+                          className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                        >
+                          释放内存
+                        </button>
                       )}
                     </div>
                   </div>
-                )}
-              </section>
 
-              {/* Scene Prompt Templates */}
-              <section className="space-y-3.5 rounded-2xl prism-glass-card p-5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-200">
-                    翻译场景
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {PROMPT_TEMPLATES.map((tpl) => {
-                    const active = settings.promptTemplateId === tpl.id;
-                    return (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        onClick={() => setSettings({ ...settings, promptTemplateId: tpl.id })}
-                        className={`rounded-xl border p-2.5 text-left transition ${
-                          active
-                            ? "border-sky-400/50 bg-sky-500/15 text-sky-100"
-                            : "border-white/[0.06] bg-[#151618] text-slate-400 hover:border-white/20 hover:text-slate-200"
-                        }`}
-                      >
-                        <div className="text-xs font-medium">{tpl.name}</div>
-                        <div className="mt-0.5 line-clamp-2 text-[10px] opacity-75">{tpl.desc}</div>
-                      </button>
-                    );
-                  })}
-                </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    {(
+                      ocrModels?.tiers ?? [
+                        {
+                          tier: "fast" as OcrTier,
+                          title: "轻量",
+                          summary: "适合日常截图",
+                          memoryHint: "约 150 MB",
+                          bundled: true,
+                          installed: true,
+                          active: (settings.ocrTier || "fast") === "fast",
+                          totalBytes: 15_629_724,
+                          diskBytes: 15_629_724,
+                        },
+                        {
+                          tier: "balanced" as OcrTier,
+                          title: "均衡",
+                          summary: "适合中英混排和生僻字",
+                          memoryHint: "约 260 MB",
+                          bundled: false,
+                          installed: false,
+                          active: settings.ocrTier === "balanced",
+                          totalBytes: 31_114_837,
+                          diskBytes: 0,
+                        },
+                        {
+                          tier: "ultra" as OcrTier,
+                          title: "精细",
+                          summary: "适合小字和密集文档",
+                          memoryHint: "约 520 MB",
+                          bundled: false,
+                          installed: false,
+                          active: settings.ocrTier === "ultra",
+                          totalBytes: 138_662_763,
+                          diskBytes: 0,
+                        },
+                      ]
+                    ).map((item) => {
+                      const isDownloading = downloadingTier === item.tier;
+                      const isBusy = ocrBusyTier === item.tier;
+                      const prog = isDownloading && ocrDownload?.tier === item.tier ? ocrDownload : null;
+                      return (
+                        <div
+                          key={item.tier}
+                          className={`flex flex-col justify-between rounded-xl border p-3.5 transition ${
+                            item.active
+                              ? "border-sky-400/55 bg-sky-500/[0.12] shadow-[0_0_20px_rgba(56,189,248,0.12)]"
+                              : "border-white/10 bg-white/[0.03] hover:border-white/20"
+                          }`}
+                        >
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-xs font-semibold text-white">{item.title}</span>
+                              {item.active ? (
+                                <span className="shrink-0 rounded-md bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
+                                  当前使用
+                                </span>
+                              ) : item.bundled ? (
+                                <span className="shrink-0 rounded-md bg-white/[0.07] px-1.5 py-0.5 text-[10px] text-slate-300">
+                                  内置
+                                </span>
+                              ) : item.installed ? (
+                                <span className="shrink-0 rounded-md bg-emerald-500/18 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                  已下载
+                                </span>
+                              ) : (
+                                <span className="shrink-0 rounded-md bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-slate-400">
+                                  {formatMb(item.totalBytes)}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] leading-relaxed text-slate-400">{item.summary}</p>
+                            <div className="text-[10px] text-slate-500">内存 {item.memoryHint}</div>
+                          </div>
 
-                {settings.promptTemplateId === "custom" && (
-                  <textarea
-                    value={settings.customPrompt}
-                    onChange={(e) => setSettings({ ...settings, customPrompt: e.target.value })}
-                    placeholder="例如，保留英文技术术语"
-                    className="min-h-[80px] w-full rounded-xl border border-white/10 bg-[#151618] p-3 text-xs text-slate-100 outline-none focus:border-sky-400/60"
-                  />
-                )}
-
-                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs">
-                  <div>
-                    <div className="font-medium text-slate-100">
-                      双语对照时启用词级高亮联动
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-slate-400">
-                      选词后高亮对应译文，需配置 AI 精翻。
-                    </div>
+                          <div className="mt-3 pt-2.5 border-t border-white/[0.06]">
+                            {isDownloading ? (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between text-[10px] text-sky-200">
+                                  <span className="truncate">
+                                    {prog?.phase === "verifying"
+                                      ? "正在验证文件…"
+                                      : `下载中 ${prog?.percent ?? 0}%`}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCancelOcrDownload()}
+                                    className="flex items-center gap-0.5 text-slate-400 hover:text-rose-300"
+                                  >
+                                    <X className="h-3 w-3" />
+                                    <span>取消</span>
+                                  </button>
+                                </div>
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/40">
+                                  <div
+                                    className="h-full rounded-full bg-gradient-to-r from-sky-400 to-cyan-300 transition-all duration-150"
+                                    style={{ width: `${Math.max(4, prog?.percent ?? 0)}%` }}
+                                  />
+                                </div>
+                                {prog && prog.totalBytes > 0 && (
+                                  <div className="font-mono text-[10px] text-slate-500">
+                                    {formatMb(prog.downloadedBytes)} / {formatMb(prog.totalBytes)}
+                                  </div>
+                                )}
+                              </div>
+                            ) : item.installed ? (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={item.active || Boolean(downloadingTier) || isBusy}
+                                  onClick={() => void handleSelectOcrTier(item.tier)}
+                                  className={`flex-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
+                                    item.active
+                                      ? "cursor-default bg-sky-500/20 text-sky-200"
+                                      : "bg-white/[0.07] text-slate-200 hover:bg-sky-500/25 hover:text-white disabled:opacity-50"
+                                  }`}
+                                >
+                                  {isBusy ? "切换中..." : item.active ? "已启用" : "启用"}
+                                </button>
+                                {!item.bundled && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(downloadingTier) || isBusy}
+                                    onClick={() => void handleDeleteOcrTier(item.tier)}
+                                    title="删除模型"
+                                    className="rounded-lg border border-white/10 bg-white/[0.03] p-1.5 text-slate-400 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={Boolean(downloadingTier) || Boolean(ocrBusyTier)}
+                                onClick={() => void handleDownloadOcrTier(item.tier)}
+                                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-100 transition hover:bg-sky-500/28 disabled:opacity-40"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                <span>下载并启用</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.aiPhraseAlign}
-                    onChange={(e) => setSettings({ ...settings, aiPhraseAlign: e.target.checked })}
-                    className="h-4 w-4 accent-sky-400"
-                  />
-                </label>
-              </section>
+                </SettingGroup>
+                <SettingGroup
+                  icon={ScanEye}
+                  title="视觉翻译"
+                  value={settings.vlmEnabled ? activeVlmPreset.name : "未开启"}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs text-slate-400">识别失败时，将截图发送给所选服务商翻译。</span>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={settings.vlmEnabled}
+                        onChange={(e) => setSettings({ ...settings, vlmEnabled: e.target.checked })}
+                        className="h-4 w-4 accent-sky-400"
+                      />
+                      <span>识别失败时自动使用</span>
+                    </label>
+                  </div>
 
-              {/* Visual Translation Fallback (Only expands full config when enabled!) */}
-              <section className="prism-glass-card space-y-4 rounded-2xl p-5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <ScanEye className="h-4 w-4 text-sky-300" />
-                    <div>
-                      <div className="text-xs font-semibold text-white">
-                        视觉翻译
+                  {settings.vlmEnabled && (
+                    <div className="space-y-4 border-t border-white/10 pt-4">
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <label className="space-y-1.5 text-xs">
+                          <span className="font-medium text-slate-300">视觉模型服务商</span>
+                          <select
+                            value={settings.vlmProviderId}
+                            onChange={(e) => handleSelectVlmProvider(e.target.value)}
+                            className="ys-glass-input w-full px-3 py-2 text-xs"
+                          >
+                            <optgroup label="国内服务">
+                              {vlmCnPresets.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                  {p.badge ? ` (${p.badge})` : ""}
+                                </option>
+                              ))}
+                            </optgroup>
+                            <optgroup label="海外服务">
+                              {vlmGlobalPresets.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                </option>
+                              ))}
+                            </optgroup>
+                            <optgroup label="本地服务">
+                              {vlmLocalPresets.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                </option>
+                              ))}
+                            </optgroup>
+                          </select>
+                        </label>
+
+                        <label className="space-y-1.5 text-xs">
+                          <span className="font-medium text-slate-300">上传图片最长边</span>
+                          <select
+                            value={settings.vlmMaxEdgePx}
+                            onChange={(e) =>
+                              setSettings({ ...settings, vlmMaxEdgePx: Number(e.target.value) || 1280 })
+                            }
+                            className="w-full rounded-xl border border-white/10 bg-[#202123] px-3 py-2 text-xs text-slate-100 outline-none focus:border-violet-400/60"
+                          >
+                            <option value={1024}>1024 px（节省流量）</option>
+                            <option value={1280}>1280 px（推荐平衡）</option>
+                            <option value={1600}>1600 px（小字和公式）</option>
+                          </select>
+                        </label>
                       </div>
-                      <div className="text-[11px] text-slate-400">
-                        识别失败时，将截图发送给所选服务商进行翻译。
+
+                      <p className="rounded-xl bg-black/25 px-3 py-2 text-[11px] text-slate-400">
+                        {activeVlmPreset.hint}
+                      </p>
+
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <label className="space-y-1.5 text-xs">
+                          <span className="font-medium text-slate-300">服务地址</span>
+                          <input
+                            type="text"
+                            value={settings.vlmBaseUrl}
+                            onChange={(e) => setSettings({ ...settings, vlmBaseUrl: e.target.value })}
+                            className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
+                          />
+                        </label>
+                        <label className="space-y-1.5 text-xs">
+                          <span className="font-medium text-slate-300">模型名称</span>
+                          <input
+                            type="text"
+                            value={settings.vlmModel}
+                            onChange={(e) => setSettings({ ...settings, vlmModel: e.target.value })}
+                            className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
+                          />
+                        </label>
                       </div>
-                    </div>
-                  </div>
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
-                    <input
-                      type="checkbox"
-                      checked={settings.vlmEnabled}
-                      onChange={(e) => setSettings({ ...settings, vlmEnabled: e.target.checked })}
-                      className="h-4 w-4 accent-sky-400"
-                    />
-                    <span>识别失败时自动使用</span>
-                  </label>
-                </div>
 
-                {settings.vlmEnabled && (
-                  <div className="space-y-4 border-t border-white/10 pt-4">
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-slate-300">视觉模型服务商</span>
-                    <select
-                      value={settings.vlmProviderId}
-                      onChange={(e) => handleSelectVlmProvider(e.target.value)}
-                      className="ys-glass-input w-full px-3 py-2 text-xs"
-                    >
-                      <optgroup label="国内服务">
-                        {vlmCnPresets.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                            {p.badge ? ` (${p.badge})` : ""}
-                          </option>
-                        ))}
-                      </optgroup>
-                      <optgroup label="海外服务">
-                        {vlmGlobalPresets.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                      <optgroup label="本地服务">
-                        {vlmLocalPresets.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    </select>
-                  </label>
+                      {activeVlmPreset.suggestedModels.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="text-slate-500">常用模型</span>
+                          {activeVlmPreset.suggestedModels.map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => setSettings({ ...settings, vlmModel: m })}
+                              className={`rounded-lg px-2 py-0.5 font-mono transition ${
+                                settings.vlmModel === m
+                                  ? "bg-violet-500/25 text-violet-200 ring-1 ring-violet-400/40"
+                                  : "bg-white/[0.04] text-slate-400 hover:text-slate-200"
+                              }`}
+                            >
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+                      )}
 
-                  <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-slate-300">上传图片最长边</span>
-                    <select
-                      value={settings.vlmMaxEdgePx}
-                      onChange={(e) =>
-                        setSettings({ ...settings, vlmMaxEdgePx: Number(e.target.value) || 1280 })
-                      }
-                      className="w-full rounded-xl border border-white/10 bg-[#202123] px-3 py-2 text-xs text-slate-100 outline-none focus:border-violet-400/60"
-                    >
-                      <option value={1024}>1024 px（节省流量）</option>
-                      <option value={1280}>1280 px（推荐平衡）</option>
-                      <option value={1600}>1600 px（小字和公式）</option>
-                    </select>
-                  </label>
-                </div>
+                      <div className="space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-medium text-slate-300">API 密钥</span>
+                          {settings.hasVlmApiKey && !clearVlmApiKey && (
+                            <span className="flex items-center gap-2 text-[11px] text-emerald-300">
+                              已加密存储
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setVlmApiKeyInput("");
+                                  setClearVlmApiKey(true);
+                                }}
+                                className="text-rose-300 underline"
+                              >
+                                清除
+                              </button>
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          type="password"
+                          value={vlmApiKeyInput}
+                          onChange={(e) => {
+                            setVlmApiKeyInput(e.target.value);
+                            setClearVlmApiKey(false);
+                          }}
+                          placeholder={
+                            settings.hasVlmApiKey && !clearVlmApiKey
+                              ? "已保存，留空不更改"
+                              : "地址相同时可留空，使用翻译密钥"
+                          }
+                          className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
+                        />
+                      </div>
 
-                <p className="rounded-xl bg-black/25 px-3 py-2 text-[11px] text-slate-400">
-                  {activeVlmPreset.hint}
-                </p>
-
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-slate-300">服务地址</span>
-                    <input
-                      type="text"
-                      value={settings.vlmBaseUrl}
-                      onChange={(e) => setSettings({ ...settings, vlmBaseUrl: e.target.value })}
-                      className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
-                    />
-                  </label>
-                  <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-slate-300">模型名称</span>
-                    <input
-                      type="text"
-                      value={settings.vlmModel}
-                      onChange={(e) => setSettings({ ...settings, vlmModel: e.target.value })}
-                      className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
-                    />
-                  </label>
-                </div>
-
-                {activeVlmPreset.suggestedModels.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="text-slate-500">常用模型</span>
-                    {activeVlmPreset.suggestedModels.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setSettings({ ...settings, vlmModel: m })}
-                        className={`rounded-lg px-2 py-0.5 font-mono transition ${
-                          settings.vlmModel === m
-                            ? "bg-violet-500/25 text-violet-200 ring-1 ring-violet-400/40"
-                            : "bg-white/[0.04] text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                <div className="space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-slate-300">
-                      API 密钥
-                    </span>
-                    {settings.hasVlmApiKey && !clearVlmApiKey && (
-                      <span className="flex items-center gap-2 text-[11px] text-emerald-300">
-                        已加密存储
+                      <div className="flex flex-wrap items-center gap-3">
                         <button
                           type="button"
-                          onClick={() => setClearVlmApiKey(true)}
-                          className="text-rose-300 underline"
+                          onClick={() => void handleTestVlm()}
+                          disabled={testingVlm}
+                          className="flex items-center gap-1.5 rounded-xl border border-violet-400/30 bg-violet-500/15 px-3.5 py-1.5 text-xs text-violet-200 transition hover:bg-violet-500/25 disabled:opacity-50"
                         >
-                          清除
+                          {testingVlm ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Zap className="h-3.5 w-3.5" />
+                          )}
+                          <span>测试连接</span>
                         </button>
-                      </span>
-                    )}
-                  </div>
-                  <input
-                    type="password"
-                    value={vlmApiKeyInput}
-                    onChange={(e) => {
-                      setVlmApiKeyInput(e.target.value);
-                      setClearVlmApiKey(false);
-                    }}
-                    placeholder={
-                      settings.hasVlmApiKey && !clearVlmApiKey
-                        ? "已保存，留空不更改"
-                        : "地址相同时可留空，使用翻译密钥"
-                    }
-                    className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-violet-400/60"
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => void handleTestVlm()}
-                    disabled={testingVlm}
-                    className="flex items-center gap-1.5 rounded-xl border border-violet-400/30 bg-violet-500/15 px-3.5 py-1.5 text-xs text-violet-200 transition hover:bg-violet-500/25 disabled:opacity-50"
-                  >
-                    {testingVlm ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Zap className="h-3.5 w-3.5" />
-                    )}
-                    <span>测试连接</span>
-                  </button>
-                  {vlmTestResult && (
-                    <span
-                      className={`text-xs ${vlmTestResult.ok ? "text-emerald-300" : "text-rose-300"}`}
-                    >
-                      {vlmTestResult.message}
-                    </span>
-                  )}
-                </div>
-                  </div>
-                )}
-              </section>
-
-              {/* Network Proxy (Collapsible until enabled!) */}
-              <section className="space-y-3 rounded-2xl prism-glass-card p-5">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-xs font-medium text-slate-200">自定义网络代理（HTTP / SOCKS5）</div>
-                    <div className="mt-0.5 text-[11px] text-slate-500">
-                      无法直接连接服务时再开启
+                        {vlmTestResult && (
+                          <span className={`text-xs ${vlmTestResult.ok ? "text-emerald-300" : "text-rose-300"}`}>
+                            {vlmTestResult.message}
+                          </span>
+                        )}
+                      </div>
                     </div>
+                  )}
+                </SettingGroup>
+                <SettingGroup
+                  icon={Globe}
+                  title="网络代理"
+                  value={proxyEnabled ? (settings.proxyUrl.trim() ? "已开启" : "待配置") : "未开启"}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-slate-400">支持 HTTP 和 SOCKS5</span>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-sky-200">
+                      <input
+                        type="checkbox"
+                        checked={proxyEnabled}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setProxyEnabled(checked);
+                          if (!checked) {
+                            setSettings({ ...settings, proxyUrl: "" });
+                          }
+                        }}
+                        className="h-4 w-4 accent-sky-500"
+                      />
+                      <span>启用代理</span>
+                    </label>
                   </div>
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-sky-200">
+                  {proxyEnabled && (
                     <input
-                      type="checkbox"
-                      checked={proxyEnabled}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setProxyEnabled(checked);
-                        if (!checked) {
-                          setSettings({ ...settings, proxyUrl: "" });
-                        }
-                      }}
-                      className="h-4 w-4 accent-sky-500"
+                      type="text"
+                      value={settings.proxyUrl}
+                      onChange={(e) => setSettings({ ...settings, proxyUrl: e.target.value })}
+                      placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+                      className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
                     />
-                    <span>启用代理</span>
-                  </label>
-                </div>
-                {proxyEnabled && (
-                  <input
-                    type="text"
-                    value={settings.proxyUrl}
-                    onChange={(e) => setSettings({ ...settings, proxyUrl: e.target.value })}
-                    placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
-                    className="w-full rounded-xl border border-white/10 bg-[#151618] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-sky-400/60"
-                  />
-                )}
+                  )}
+                </SettingGroup>
               </section>
-            </div>
+            </fieldset>
           )}
 
           {/* TAB 4: HOTKEYS, ADAPTIVE GLASS, PRIVACY & DIAGNOSTICS */}
           {activeTab === "general" && (
-            <div className="max-w-3xl space-y-5">
-              <section className="prism-glass-card flex items-center justify-between gap-3 rounded-2xl p-5 text-xs">
-                <h2 className="font-medium">外观</h2>
+            <div className="mx-auto max-w-3xl space-y-5">
+              <section className="prism-glass-card divide-y divide-white/10 rounded-2xl">
+                <div className="flex items-center justify-between gap-3 px-5 py-4 text-xs">
+                  <h2 className="flex items-center gap-3 text-[13px] font-medium text-slate-100"><Palette className="h-4 w-4 text-sky-400" />外观</h2>
                 <div className="ys-theme flex gap-1 rounded-xl p-1" role="group" aria-label="外观">
                   {([["light","浅色"],["dark","深色"],["auto","自动"]] as const).map(([mode,name])=>
                     <button type="button" key={mode} title={mode==="auto"?"跟随系统":name}
                       aria-pressed={theme===mode} className="rounded-lg px-4 py-2"
                       onClick={()=>{chooseAppearance(mode);setTheme(mode)}}>{name}</button>)}
                 </div>
-              </section>
-              {/* 5 Global Hotkeys */}
-              <section className="space-y-3 rounded-2xl prism-glass-card p-5">
-                <h2 className="text-xs font-medium text-slate-300">快捷键</h2>
+                </div>
+                <SettingGroup icon={Keyboard} title="快捷键" value={settings.hotkeys.screenshotCapture ? "截图 · "+settings.hotkeys.screenshotCapture : "未设置"}>
                 <div className="divide-y divide-white/[0.05]">
                   {(
                     [
@@ -1718,19 +1676,9 @@ export const SettingsApp: React.FC = () => {
                     className="h-4 w-4 shrink-0 accent-sky-500"
                   />
                 </label>
-              </section>
-
-              {/* Screenshot Export Format, Quality & HiDPI Resolution Settings */}
-              <section className="space-y-4 rounded-2xl prism-glass-card p-5">
-                <div>
-                  <div className="text-xs font-medium text-slate-200">
-                    图片导出
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    保留透明圆角请选择 PNG 或 WebP。
-                  </div>
-                </div>
-
+                </SettingGroup>
+                <SettingGroup icon={FileDown} title="图片导出" value={(settings.imageFormat || "png").toUpperCase()}>
+                  <p className="text-xs text-slate-400">保留透明圆角请选择 PNG 或 WebP。</p>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div className="space-y-1.5 text-xs">
                     <span className="text-slate-300">默认保存格式</span>
@@ -1807,10 +1755,8 @@ export const SettingsApp: React.FC = () => {
                     />
                   </div>
                 )}
-              </section>
-
-              {/* Liquid Glass & Adaptive GPU Downgrade */}
-              <section className="space-y-4 rounded-2xl prism-glass-card p-5">
+                </SettingGroup>
+                <SettingGroup icon={Layers} title="浮窗与贴图" value={settings.glassTier==="L2"?"玻璃":settings.glassTier==="L1"?"磨砂":"纯色"}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-medium text-slate-200">
@@ -1861,22 +1807,22 @@ export const SettingsApp: React.FC = () => {
                     className="h-4 w-4 accent-sky-500"
                   />
                 </label>
-              </section>
-
-              <section className="prism-glass-card flex items-center justify-between rounded-2xl p-5 text-xs">
+              <section className="flex items-center justify-between border-t border-white/10 pt-4 text-xs">
                 <div><div className="font-medium text-slate-100">贴图外观</div><div className="mt-1 text-slate-400">应用于新钉住的截图</div></div>
                 <div className="flex rounded-xl bg-slate-950/50 p-1">
                   {[false,true].map(paper=><button key={String(paper)} type="button" aria-pressed={settings.paperPins===paper}
                     className="rounded-lg px-3 py-1.5 hover:bg-white/10 aria-pressed:bg-sky-500" onClick={()=>setSettings({...settings,paperPins:paper})}>{paper?"玻璃":"简洁"}</button>)}
                 </div>
               </section>
-              {/* Privacy & History Storage Governance */}
-              <section className="space-y-4 rounded-2xl prism-glass-card p-5">
+                </SettingGroup>
+              </section>
+              <section className="prism-glass-card divide-y divide-white/10 rounded-2xl">
+                <SettingGroup icon={ShieldCheck} title="隐私与历史记录" value={settings.incognitoMode?"无痕模式":"本地存储"}>
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <EyeOff className="h-4 w-4 text-amber-300" />
                     <div>
-                      <div className="text-xs font-medium text-slate-200">隐私与历史记录</div>
+                      <div className="text-xs font-medium text-slate-200">无痕模式</div>
                       <div className="text-[11px] text-slate-500">
                         开启无痕模式后不保存任何历史译文、截图缩略图与取色记录
                       </div>
@@ -1939,10 +1885,8 @@ export const SettingsApp: React.FC = () => {
                   </label>
                 </div>
                 )}
-              </section>
-
-              {/* General Storage, OCR Idle & Diagnostics */}
-              <section className="space-y-4 rounded-2xl prism-glass-card p-5">
+                </SettingGroup>
+                <SettingGroup icon={FolderOpen} title="存储与系统" value={settings.autostart?"开机启动":"手动启动"}>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <label className="space-y-1.5 text-xs">
                     <span className="text-slate-300">默认色值格式</span>
@@ -2007,10 +1951,11 @@ export const SettingsApp: React.FC = () => {
                     className="h-4 w-4 accent-sky-500"
                   />
                 </label>
-
+                </SettingGroup>
+                <SettingGroup icon={Activity} title="关于与诊断" value={"v"+(settings.appVersion || "2.11.9")}>
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
                   <div className="text-[11px] text-slate-400">
-                    YeahShot v{settings.appVersion || "2.9.0"} ·{" "}
+                    YeahShot v{settings.appVersion || "2.11.9"} ·{" "}
                     {settings.isPortable ? "便携版" : "安装版"}
                   </div>
                   <div className="flex items-center gap-2">
@@ -2032,6 +1977,7 @@ export const SettingsApp: React.FC = () => {
                     </button>
                   </div>
                 </div>
+                </SettingGroup>
               </section>
             </div>
           )}

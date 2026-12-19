@@ -14,7 +14,7 @@ const probe=async()=>{
  root.render(React.createElement(TrayMenuApp));
  await tick();await tick();
  check(document.querySelectorAll("main .grid:first-of-type svg").length===6,"cards");
- for(const k of ["历史库","工作台","剪贴板"])check(btn(k),k);
+ for(const k of ["历史记录","工作台","剪贴板"])check(btn(k),k);
  const initial=document.querySelector("main").offsetHeight;check(!!document.querySelector("header img")&&initial<400,"compact");check(!btn("恢复交互"),"conditional");
  document.querySelector('[role=switch]').click();await tick();
  check(document.querySelector('[aria-checked=true]')&&btn("恢复交互")&&document.body.textContent.includes("停止 GIF"),"private");

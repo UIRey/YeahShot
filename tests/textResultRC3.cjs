@@ -36,7 +36,11 @@ async function invoke(cmd, a) {
   if(cmd==="translate_text_snippet" && a.text==="Zorble") {
     await new Promise(resolve=>setTimeout(resolve,240));return "术语";
   }
-  if(cmd==="align_bilingual_phrases")return [{id:1,units:[{orig:"zorble",trans:"术语"}]}]
+  if(cmd==="lookup_bilingual_selection")return {contextualTranslation:"术语",literalTranslation:"例词",candidates:[],phonetic:"abc",posGloss:[]}
+  if(cmd==="align_bilingual_phrases"){
+    if(!a.pairs[0].src || !a.pairs[0].dst)throw Error("missing indices")
+    return [{id:1,links:[[[0],[0]]],units:[]}]
+  }
   if(cmd==="translate_text_snippet" && a.useLlm===false)return a.text==="世界"?"world":"hello";
   if (cmd === "pending_text") return initialTask;
   if (cmd === "ack_text") return true;
@@ -216,8 +220,34 @@ const click = (name) => {
   if(document.querySelector(".related")?.textContent!=="时间")throw Error("stale translation overwrote selection")
   await checkLink("Zorble","术语");
   await loadPair({...custom,id:106,ai:true,align:true});
+  if(calls.includes("align_bilingual_phrases"))throw Error("paid alignment in free mode")
+  document.querySelector('[title="翻译选项"]').click();await tick();click("AI 精翻");await tick()
+  const ch=channels.at(-1)
+  ch.onmessage({type:"ocrCompleted",blocks:custom.blocks,engineName:"test"})
+  ch.onmessage({type:"blockDelta",blockId:1,delta:"术语 时间"})
+  ch.onmessage({type:"finished"})
+  await tick();await tick();await tick();
+  if(!calls.includes("align_bilingual_phrases"))throw Error("missing explicit AI alignment")
+
   await checkLink("Zorble","术语");
   await checkLink("术语","Zorble");
+  if(calls.includes("lookup_bilingual_selection"))throw Error("implicit context upload")
+  document.querySelector('.rsGlossBar button[title^="查语境"]').click();await tick()
+  if(!calls.includes("lookup_bilingual_selection")||document.querySelector('.rsGlossBar strong').textContent!=="术语")throw Error('context lookup')
+  await loadPair({...custom,id:107,blocks:[{...initialTask.blocks[0],rawText:"We look forward to it"}],translations:{1:"我们 期待 它"}})
+  if(document.querySelector('.rsGlossBar'))throw Error('idle gloss')
+  await checkLink("forward","期待")
+  const bar=document.querySelector(".rsGlossBar")
+  if(!bar || bar.scrollWidth>bar.clientWidth || bar.offsetHeight!==34)throw Error('gloss overflow')
+  bar.querySelector('.rsExpand').click();await tick()
+  if(document.querySelectorAll('.rsWord[aria-pressed=true]').length!==3)throw Error('expand')
+  bar.querySelector('[title="复制对应译文"]').click();await tick()
+  if(copies.at(-1)!=="期待")throw Error('gloss copy')
+  document.querySelector('[title="取消选择"]').click();await tick()
+  if(document.querySelector('.rsGlossBar'))throw Error('gloss not cleared')
+  await loadPair({...custom,id:108,blocks:[{...initialTask.blocks[0],rawText:"Does it work"}],translations:{1:"它 有效 吗"}})
+  await checkLink("Does","")
+  if(!document.querySelector('.rsGlossBar')?.textContent.includes('助动词'))throw Error("omitted auxiliary")
   parent.document.title = JSON.stringify({
     width: innerWidth,
     hydratedText,
@@ -267,7 +297,7 @@ try {
         "--disable-extensions",
         "--user-data-dir=" + path.join(d, "profile"),
         "--window-size=" + width + ",400",
-        "--virtual-time-budget=8000",
+        "--virtual-time-budget=12000",
         "--dump-dom",
         require("node:url").pathToFileURL(path.join(d, "host.html")).href,
       ],
