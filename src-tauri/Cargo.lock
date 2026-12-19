@@ -8085,7 +8085,7 @@ dependencies = [
 
 [[package]]
 name = "yeahshot"
-version = "2.11.3"
+version = "2.11.8"
 dependencies = [
  "arboard",
  "base64 0.22.1",

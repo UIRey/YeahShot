@@ -16,6 +16,7 @@ use yeahshot_lib::{
 };
 #[path = "../src/commands/quick_frame.rs"]
 mod early;
+mod commands { pub static LIGHT_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); }
 #[path = "../src/pin/mod.rs"]
 mod pin;
 use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
@@ -78,6 +79,8 @@ fn run(app: AppHandle) {
                     blocks: vec![],
                     translations: Default::default(),
                     color_info: None,
+                    corner_radius: 0,
+                    tack: None,
                 });
                 let weak = Arc::downgrade(&p);
                 let h = pin::picture::create(p, Some((-20000, -20000)), false, |_| false).unwrap();

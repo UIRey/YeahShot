@@ -13,7 +13,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/UIRey/YeahShot/releases)
 [![Built with Tauri 2](https://img.shields.io/badge/Tauri-2.x%20%2B%20Rust-24C8D8?logo=tauri)](https://tauri.app/)
-[![Version](https://img.shields.io/badge/Version-v2.11.3-brightgreen)](https://github.com/UIRey/YeahShot/releases)
+[![Version](https://img.shields.io/badge/Version-v2.11.8-brightgreen)](https://github.com/UIRey/YeahShot/releases)
 
 **简体中文** | [English](README.en.md)
 

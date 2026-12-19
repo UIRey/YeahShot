@@ -470,3 +470,26 @@ html[data-theme=light] .ys-hud-shell .gifRow .glass-btn-sky{color:#fff}
 html[data-theme=light] .ys-hud-shell :is([class*="text-red-300"],[class*="text-red-400"]){color:#a8263b}
 html[data-theme=light] .ys-settings .clip-grid .clip-card header{background:none}
 html[data-theme=light] .ys-settings :is(input,select,textarea)::placeholder{color:#666d77}
+
+/* A single clipped glass layer includes the pointer. The SVG only strokes its edge. */
+[data-ys-tools] .ys-sub-popup {
+  --ys-popup-edge: rgb(255 255 255 / 32%);
+  filter: drop-shadow(0 7px 12px rgb(2 6 23 / 28%));
+}
+html[data-theme=light] [data-ys-tools] .ys-sub-popup { --ys-popup-edge: #15273830; }
+[data-ys-tools] .glass-surface.ys-sub-glass {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+[data-ys-actions] button:not([data-ys-terminal]):not(:disabled) {
+  transition: background-color 120ms ease, color 120ms ease;
+}
+[data-ys-actions] button:not([data-ys-terminal]):not(:disabled):is(:hover,:focus-visible) {
+  background-color: rgb(14 165 233 / 23%);
+  color: var(--color-sky-200);
+}
+[data-ys-tools] [data-ys-actions] button:not([data-ys-terminal]):not(:disabled):is(:active,[aria-pressed=true],[aria-expanded=true],.bg-sky-500) {
+  background-color: #0284c7;
+  color: white;
+}

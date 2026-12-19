@@ -83,19 +83,38 @@ pub fn blur(app: &AppHandle, label: &str) {
         }
     });
 }
-// A short-lived native owner lets the tray work even before any WebView exists.
+mod tray;
 pub fn native_tray(app: &AppHandle) {
-    match select_tray_action(app) {
-        Ok(Some(action)) => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(err) = dispatch(app, action.into(), None).await {
-                    tracing::warn!("Tray action {action} failed: {err}");
-                }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(err) = tray::show(&handle) {
+            tracing::warn!("Native tray drawing failed: {err}");
+            system_tray(&handle);
+        }
+    });
+}
+
+fn run_action(app: &AppHandle, action: &'static str) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = dispatch(app.clone(), action.into(), None).await {
+            tracing::warn!("Tray action {action} failed: {err}");
+        }
+        if action == "private" {
+            let a=app.clone();
+            let _=app.run_on_main_thread(move || {
+                let value=a.state::<AppState>().settings.read().incognito_mode;
+                tray::refresh_private(value);
             });
         }
+    });
+}
+
+fn system_tray(app: &AppHandle) {
+    match select_tray_action(app) {
+        Ok(Some(action)) => run_action(app, action),
         Ok(None) => {}
-        Err(_) => open(app, true), // Keep the existing menu as a fallback.
+        Err(err) => tracing::warn!("System menu failed: {err}"),
     }
 }
 

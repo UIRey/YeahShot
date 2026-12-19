@@ -6,7 +6,7 @@ const fs = require("node:fs"),
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ys-skin-"));
 const write = (name, body) => fs.writeFileSync(path.join(dir, name), body);
 const mock = String.raw`
-export const listen=async()=>()=>{},open=async()=>null,save=open
+export const emit=async()=>{},listen=async()=>()=>{},open=async()=>null,save=open
 const rows=[
  ["Text","截取屏幕上的任意区域，拖动四角的圆点即可调整圆角。"],
  ["Link","https://example.com/guide"],
@@ -18,7 +18,9 @@ const rows=[
  ["Text","The best time for photography is sunset."],
 ]
 export const invoke=async(cmd,args)=>{
- if(cmd==='get_settings')return {modelProfiles:[],providerId:'builtin_free',vlmProviderId:'',hotkeys:{},glassTier:'L1',screenshotDir:'',paperPins:true,apiBaseUrl:'',apiModel:'',vlmModel:'',vlmBaseUrl:'',proxyUrl:''}
+ if(cmd==='start_capture'||cmd==='capture_hotkey')window.routes.push([cmd,args.mode])
+ if(cmd==='capture_hotkey')window.captureCount=(window.captureCount||0)+1
+ if(cmd==='get_settings')return {modelProfiles:[],providerId:'builtin_free',vlmProviderId:'',hotkeys:{screenshotCapture:'F1',nestedCapture:'Alt+F1',repeatTranslate:''},glassTier:'L1',screenshotDir:'',paperPins:true,apiBaseUrl:'',apiModel:'',vlmModel:'',vlmBaseUrl:'',proxyUrl:''}
  if(cmd==='get_hotkey_warnings'||cmd==='get_monitors_info')return []
  if(cmd==='take_tab')return "clipboard"
  if(cmd==='panel_action')return {enabled:true}
@@ -30,14 +32,36 @@ export const invoke=async(cmd,args)=>{
 `;
 const harness = String.raw`
 import {SettingsApp} from "./SettingsApp"
+import {GifHudApp} from "@/windows/gif/GifHudApp"
+import {StitchHudApp} from "@/windows/stitch/StitchHudApp"
 import {createRoot} from "react-dom/client"
 import {chooseAppearance} from "@/lib/appearance"
 const wait=()=>new Promise(r=>setTimeout(r,160))
 const check=(cond,msg)=>{if(!cond)throw Error(msg)}
 const click=label=>[...document.querySelectorAll("button")].find(b=>b.textContent.trim()===label).click()
 ;(async()=>{
- createRoot(document.querySelector('#root')).render(<SettingsApp/>)
+ window.routes=[]
+ window.__TAURI_INTERNALS__={invoke:async()=>null};
+ const root=createRoot(document.querySelector('#root'));root.render(<SettingsApp/>)
  await wait();await wait()
+ click("通用设置");await wait()
+ const buttons=[...document.querySelectorAll('button')]
+ const unset=buttons.find(b=>b.textContent.trim()==='未设置')
+ check(unset && unset.offsetHeight===buttons.find(b=>b.textContent.trim()==='F1').offsetHeight,'empty shortcut sizing')
+ const input=document.createElement('textarea');document.body.append(input);input.focus()
+ const key=(k,altKey=false)=>input.dispatchEvent(new KeyboardEvent('keydown',{key:k,altKey,bubbles:true,cancelable:true}))
+ key('F1');key('F1',true);key('a')
+ check(window.captureCount===1,'focused settings shortcut')
+ check(JSON.stringify(window.routes)==='[["capture_hotkey","screenshot"]]','shortcut must keep settings')
+ input.remove()
+ unset.click();await wait()
+ window.dispatchEvent(new KeyboardEvent('keydown',{key:'F1'}))
+ check(window.captureCount===1,'recording must not capture')
+ unset.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await wait()
+ click("工作台");await wait()
+ const shot=[...document.querySelectorAll('button')].find(b=>b.querySelector('kbd')?.textContent.trim()==='F1')
+ shot.click();await wait()
+ check(JSON.stringify(window.routes[1])==='["start_capture","screenshot"]','button must hide settings')
  click("通用设置");await wait()
  for(const mode of ["浅色","深色","自动"]){
    click(mode);await wait()
@@ -66,6 +90,15 @@ const click=label=>[...document.querySelectorAll("button")].find(b=>b.textConten
  click('全部');await wait()
  document.querySelector('.clip-card [data-action=copy]').focus()
  await wait()
+ if(!location.search.includes('preview')) {
+  for(const Hud of [GifHudApp,StitchHudApp]){
+    root.render(<><Hud/><button id="target">focus</button></>);await wait()
+    const b=document.getElementById("target");b.focus()
+    window.captureCount=0
+    for(const args of [{},{altKey:true},{repeat:true}])b.dispatchEvent(new KeyboardEvent('keydown',{key:'F1',bubbles:true,cancelable:true,...args}))
+    check(window.captureCount===1,'HUD shortcut '+Hud.name)
+  }
+ }
  document.title='passed'
 })().catch(e=>document.title='error '+e.message)
 `;
@@ -133,7 +166,7 @@ try {
             path.resolve("release/YeahShot-" + variant + ".png")
           : "--dump-dom",
         require("url").pathToFileURL(path.join(dir, "index.html")).href +
-          "#" +
+          (preview?"?preview":"") + "#" +
           variant,
       ],
       { windowsHide: true, encoding: "utf8", timeout: 25000 },

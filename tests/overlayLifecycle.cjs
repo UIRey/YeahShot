@@ -241,6 +241,25 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
   const undone=counts()
   await press('长图')
   const long=tools().textContent.includes('全景截图')&&tools().textContent.includes('滚动截图')
+  const popup=tools().querySelector('.ys-sub-popup')
+  for(const theme of ['dark','light']) {
+    document.documentElement.dataset.theme=theme
+    const body=popup.querySelector('.ys-sub-glass')
+    if (!getComputedStyle(body).clipPath.startsWith('path(')||popup.querySelector('.rotate-45')) throw Error('disconnected tip '+theme)
+    if (getComputedStyle(body).borderTopWidth!=='0px') throw Error('bubble seam')
+  }
+  delete document.documentElement.dataset.theme
+  const leave=(from,to)=>from.dispatchEvent(new MouseEvent("mouseout",{bubbles:true,relatedTarget:to}))
+  leave(labelled('长图'),popup);await tick(360)
+  if(!tools().textContent.includes('全景截图'))throw Error('closed crossing gap')
+  leave(popup,labelled('识别文字'));await tick(125)
+  if(!tools().textContent.includes('全景截图'))throw Error('closed too early')
+  await tick(250)
+  if(tools().textContent.includes('全景截图'))throw Error('click menu stuck')
+  await hover(labelled('长图'))
+  leave(labelled('长图'),document.body);await tick(360)
+  if(tools().textContent.includes('全景截图'))throw Error('hover menu stuck')
+  await press('长图')
   window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));await tick()
   results.toolbar={slots,mosaic,eraser,emoji,inside:inside.slice(2),outside:outside.slice(2),undone:undone.slice(2),long,closed:!tools().textContent.includes('全景截图')}
 
@@ -330,7 +349,7 @@ const chrome = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Applic
 const run = spawnSync(chrome, [
   '--headless', '--disable-background-networking', '--no-first-run', '--disable-extensions',
   '--user-data-dir='+path.join(d,'chrome'), '--window-size=1000,700',
-  '--virtual-time-budget=6800', '--dump-dom', pathToFileURL(path.join(d,'probe.html')).href
+  '--virtual-time-budget=9200', '--dump-dom', pathToFileURL(path.join(d,'probe.html')).href
 ], {windowsHide:true, encoding:'utf8', maxBuffer:16*1024*1024, timeout:30000});
 try {
   if(run.error) throw run.error;

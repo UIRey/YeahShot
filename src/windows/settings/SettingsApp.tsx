@@ -614,7 +614,7 @@ export const SettingsApp: React.FC = () => {
               <div className="flex items-center gap-1.5">
                 <span className="text-sm font-semibold tracking-tight text-white">YeahShot</span>
                 <span className="rounded-md border border-sky-400/25 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-sky-300">
-                  V{settings.appVersion || "2.11.3"}
+                  V{settings.appVersion || "2.11.8"}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400">截图 · 标注 · 文字与翻译</p>
@@ -764,7 +764,7 @@ export const SettingsApp: React.FC = () => {
                       <Repeat className="h-4 w-4" />
                     </div>
                     <kbd className="rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                      {settings.hotkeys.repeatTranslate}
+                      {settings.hotkeys.repeatTranslate?.trim() || "未设置"}
                     </kbd>
                   </div>
                   <div className="text-[13px] font-semibold text-white">重译上次选区</div>
@@ -1674,6 +1674,11 @@ export const SettingsApp: React.FC = () => {
                           e.preventDefault();
                           const sc = formatKeyEventToShortcut(e);
                           if (sc) {
+                            if (Object.entries(settings.hotkeys).some(([k,v]) => k !== field && v?.trim().toLowerCase() === sc.toLowerCase())) {
+                              setRecordingField(null);
+                              flashStatus("此快捷键已被其他功能使用，请换一个组合键");
+                              return;
+                            }
                             setSettings({
                               ...settings,
                               hotkeys: { ...settings.hotkeys, [field]: sc },
@@ -1682,13 +1687,13 @@ export const SettingsApp: React.FC = () => {
                           }
                         }}
                         onBlur={() => setRecordingField(null)}
-                        className={`min-w-[126px] rounded-xl border px-3 py-1.5 font-mono text-xs transition ${
+                        className={`min-h-[30px] min-w-[126px] rounded-xl border px-3 py-1.5 font-mono text-xs transition ${
                           recordingField === field
                             ? "border-sky-400 bg-sky-500/20 text-sky-200"
                             : "border-white/10 bg-[#151618] text-slate-200 hover:border-white/25"
                         }`}
                       >
-                        {recordingField === field ? "请按下组合键..." : settings.hotkeys[field]}
+                        {recordingField === field ? "请按下组合键..." : settings.hotkeys[field]?.trim() || "未设置"}
                       </button>
                     </div>
                   ))}

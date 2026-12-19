@@ -1,6 +1,6 @@
 [package]
 name = "yeahshot"
-version = "2.11.3"
+version = "2.11.8"
 description = "Windows screenshot, color picker, scrolling stitch & in-place AI translation tool"
 authors = ["YeahShot Contributors"]
 license = "GPL-3.0-or-later"
@@ -52,6 +52,10 @@ windows-registry = "0.6"
 windows = { version = "0.58", features = [
   "Foundation",
   "Foundation_Collections",
+  "Foundation_Numerics",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi_Common",
   "Globalization",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",

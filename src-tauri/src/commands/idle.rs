@@ -82,6 +82,7 @@ pub struct IdleWindows {
     pub popup_tokens: Mutex<std::collections::HashMap<String, CancellationToken>>,
     settings_delay: Option<Duration>,
     overlay_delay: Option<Duration>,
+    previous_overlay_hide: Mutex<Option<std::time::Instant>>,
     settings: Mutex<Gate<()>>,
     overlay: Mutex<Gate<Capture>>,
     draft: Mutex<Option<serde_json::Value>>,
@@ -151,6 +152,15 @@ pub fn hidden(app: &AppHandle, surface: Surface) {
     }) else {
         return;
     };
+    // Keep the WebView warm for a burst of screenshots. The first screenshot
+    // and explicit short-delay trials retain their normal release deadline.
+    let delay = if matches!(surface, Surface::Overlay) && delay == Duration::from_secs(15) {
+        let now = std::time::Instant::now();
+        let previous = idle.previous_overlay_hide.lock().replace(now);
+        if previous.is_some_and(|t| now.duration_since(t) < Duration::from_secs(45)) {
+            Duration::from_secs(45)
+        } else { delay }
+    } else { delay };
     let armed = match surface {
         Surface::Settings => idle.settings.lock().arm(),
         Surface::Overlay => idle.overlay.lock().arm(),

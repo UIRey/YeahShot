@@ -32,7 +32,10 @@ function formatSize(bytes: number, estimatedKb: number): string {
   return `≈ ${(estimatedKb / 1024).toFixed(2)} MB`;
 }
 
+import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
+
 export const GifHudApp: React.FC = () => {
+  useCaptureHotkeys();
   const [status, setStatus] = useState<GifRecStatusDto | null>(null);
   const [busy, setBusy] = useState(false);
   const locked = React.useRef(false);

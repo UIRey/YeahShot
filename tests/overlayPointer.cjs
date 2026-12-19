@@ -8,11 +8,11 @@ const dir = path.resolve('src/windows/overlay');
 const d = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'PrismShot-pointer-'));
 
 let src=fs.readFileSync(process.argv[2] || path.join(dir,'OverlayApp.tsx'),'utf8')
-.replace('import { fetchFrame } from "./fetchFrame";',`const fetchFrame=async()=>{const data=new Uint8ClampedArray(1000*600*4);for(let j=0;j<data.length;j+=4){data[j]=j/4%1000>=500?255:0;data[j+3]=255;}return data.buffer;};`)
+.replace('import { fetchFrame } from "./fetchFrame";',`const fetchFrame=async()=>{const data=new Uint8ClampedArray(1000*600*4);for(let j=0;j<data.length;j+=4){data[j]=j/4%1000>=500?255:0;data[j+3]=255;}for(let y=400;y<460;y++)for(let x=300;x<360;x++)data[4*(1000*y+x)+1]=195;return data.buffer;};`)
 .replace('import { Channel, invoke } from "@tauri-apps/api/core";',`class Channel{};let copied='';const invoke=async(cmd,arg)=>{if(cmd==='copy_text')copied=arg.text;return null;};`)
 .replace('import { listen } from "@tauri-apps/api/event";',`const callbacks={};const listen=async (name,fn)=>{callbacks[name]=fn;return ()=>{};};`)
 .replace('export const OverlayApp: React.FC = () => {','export const OverlayApp: React.FC = () => { renders++;')
-.replace('  const isFramePainted =','  view={radiusPx,regionsAt,selection,mode,isDragging,cursorCss,cursorMonitorRect,showMagnifier,toast,session,setSelection,setMode,setNestDepth,setStagedClips,setToast}; const isFramePainted =');
+.replace('  const isFramePainted =','  view={hoveredWindow,cycleSnap,radiusPx,regionsAt,selection,mode,isDragging,cursorCss,cursorMonitorRect,showMagnifier,toast,session,setSelection,setMode,setNestDepth,setStagedClips,setToast}; const isFramePainted =');
 src+=`
 import {createRoot} from 'react-dom/client';
 import {drawWatermarkOnCanvas} from '@/lib/watermark';
@@ -29,10 +29,25 @@ const root=createRoot(document.querySelector('main'));
 flushSync(()=>root.render(<OverlayApp/>));
 (async()=>{
 await tick();
-const payload={id:1,width:1000,height:600,cursorX:20,cursorY:20,nestDepth:1,glassTier:'L1',adaptiveGlass:false,colorFormat:'HEX',mode:'screenshot',detectedWindows:[{x:40,y:40,width:120,height:110,source:'visual',kind:'card'},{x:180,y:40,width:120,height:110,source:'visual',kind:'card'},{x:60,y:50,width:90,height:60,source:'uia',kind:'card'}],monitors:[{x:0,y:0,width:500,height:600,isPrimary:true},{x:500,y:0,width:500,height:600}]};
+const payload={id:1,width:1000,height:600,cursorX:20,cursorY:20,nestDepth:1,glassTier:'L1',adaptiveGlass:false,colorFormat:'HEX',mode:'screenshot',detectedWindows:[{x:300,y:400,width:60,height:82,source:'uia',kind:'card'},{x:40,y:40,width:120,height:110,source:'visual',kind:'card'},{x:180,y:40,width:120,height:110,source:'visual',kind:'card'},{x:60,y:50,width:90,height:60,source:'uia',kind:'card'}],monitors:[{x:0,y:0,width:500,height:600,isPrimary:true},{x:500,y:0,width:500,height:600}]};
 callbacks['capture-ready']({payload});await tick();flush();await tick();
 if(!view.session)throw Error('missing frame '+Object.keys(callbacks));
-result.card=view.regionsAt(70,60).map(c=>c.width);const W=innerWidth,H=innerHeight;
+result.icon=view.regionsAt(330,456).map(c=>c.height);result.card=view.regionsAt(70,60).map(c=>c.width);const W=innerWidth,H=innerHeight;
+// The same 60px icon inside an image tile must remain reachable after the tile.
+const grid={x:226,y:315,width:244,height:266,kind:'card',source:'grid',zOrder:0};
+const updateRegions=regions=>flushSync(()=>callbacks['capture-regions-updated']({payload:{sessionId:1,regions}}));
+updateRegions([...payload.detectedWindows,grid]);
+result.grid=view.regionsAt(330,456).map(c=>c.height);
+move(330*W/1000,440*H/600);flush();await tick();
+if(view.hoveredWindow?.height!==266)throw Error('grid not preferred');
+flushSync(()=>view.cycleSnap(1,true));
+if(view.hoveredWindow?.height!==60)throw Error('inner icon not reachable');
+updateRegions([...payload.detectedWindows,grid,{x:320,y:430,width:20,height:25,source:'uia',kind:'panel'}]);
+await tick();
+if(view.hoveredWindow?.height!==60)throw Error('late UIA changed manual choice');
+updateRegions([...payload.detectedWindows,{...grid,zOrder:3}]);
+result.covered=view.regionsAt(330,456).map(c=>c.height);
+updateRegions(payload.detectedWindows);
 const box={x:60,y:50,width:230,height:130};
 flushSync(()=>view.setSelection(box));flush();await tick();
 const base=renders, start=seq;
@@ -139,7 +154,7 @@ try {
   console.log(JSON.stringify(report));
   assert.deepEqual(report, {
     renders:0, raf:0, color:'#FF0000', toastRight:true, nestedLeft:true,
-    nestedRight:true, picker:true, drag:true,card:[120,90],masked:true,spotlight:true
+    nestedRight:true, picker:true, drag:true,icon:[60,82],grid:[266,60,82],covered:[60,82],card:[120,90],masked:true,spotlight:true
   });
 } finally {
   fs.rmSync(d,{recursive:true,force:true,maxRetries:4,retryDelay:200});

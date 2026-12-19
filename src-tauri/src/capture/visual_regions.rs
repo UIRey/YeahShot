@@ -1,4 +1,6 @@
 use super::windows_snap::DetectedWindow;
+#[path = "grid_cards.rs"]
+mod grid_cards;
 
 #[derive(Debug, Clone, Copy)]
 struct HSeg {
@@ -26,7 +28,7 @@ fn rgb_diff(a: [u8; 3], b: [u8; 3]) -> u16 {
     (avg + mx) / 2
 }
 
-/// Engine 3: Pure-pixel Visual Card / Image / Modal Region Detector (< 12ms on 1080p).
+/// Engine 3: Pure-pixel visual card, image and modal region detector.
 ///
 /// Works completely independently of OS accessibility / Win32 HWNDs — detects rounded frosted glass
 /// cards, search bars, embedded photos, code blocks, dialogs, and remote-desktop / VM sub-windows,
@@ -48,6 +50,7 @@ pub(crate) fn detect_visual_regions_while(
     active: &dyn Fn() -> bool,
 ) -> Vec<DetectedWindow> {
     if !active() { return Vec::new(); }
+    const MAX_CARDS: usize = 96;
     const SCALE: usize = 4;
     const EDGE_T: u8 = 11;
     const MIN_H_CELLS: usize = 12; // >= 48px
@@ -358,7 +361,7 @@ pub(crate) fn detect_visual_regions_while(
         }
         if !dup {
             kept.push(cand);
-            if kept.len() >= 96 {
+            if kept.len() >= MAX_CARDS {
                 break;
             }
         }
@@ -375,14 +378,36 @@ pub(crate) fn detect_visual_regions_while(
         ((b.y0-a.y0).abs()<=3 || (b.y1-a.y1).abs()<=3)
     ));
 
+    // Reserve slots for whole grid images before filling the budget with
+    // contrast-ranked controls. Retain smaller nested cards for Tab/wheel.
+    let mut grid = grid_cards::detect(rgba, fw, fh, active);
+    if !active() { return Vec::new(); }
+    grid.sort_by_key(|b| std::cmp::Reverse((b.x1-b.x0) as i64 * (b.y1-b.y0) as i64));
+    grid.truncate(MAX_CARDS);
+    kept.retain(|b| {
+        // Reject a spurious span between the top of one tile and bottom of
+        // another. Real enclosing windows/panels are supplied separately.
+        let mut enclosed = 0;
+        for a in &grid {
+            if box_iou(a, b) >= 0.94 { return false; }
+            if (a.x0-b.x0).abs()<=5 && (a.x1-b.x1).abs()<=5 &&
+                b.y0<=a.y0+4 && b.y1>=a.y1-4 {
+                enclosed += 1;
+                if enclosed >= 2 { return false; }
+            }
+        }
+        true
+    });
     // 7. Attach each visual card to its topmost enclosing non-monitor window's Z-order
     let top_windows: Vec<&DetectedWindow> = existing_windows
         .iter()
         .filter(|w| w.kind == "window")
         .collect();
 
-    let mut out: Vec<DetectedWindow> = Vec::with_capacity(kept.len());
-    for b in kept {
+    let mut out: Vec<DetectedWindow> = Vec::with_capacity(MAX_CARDS);
+    for (b, source) in grid.into_iter().map(|b| (b, "grid"))
+        .chain(kept.into_iter().map(|b| (b, "visual"))) {
+        if out.len() >= MAX_CARDS { break; }
         let cx = (b.x0 + b.x1) / 2;
         let cy = (b.y0 + b.y1) / 2;
 
@@ -427,7 +452,7 @@ pub(crate) fn detect_visual_regions_while(
             title: "视觉卡片".to_string(),
             kind: "card".to_string(),
             z_order,
-            source: "visual".to_string(),
+            source: source.to_string(),
         });
     }
 
@@ -576,6 +601,59 @@ fn box_iou(a: &RawBox, b: &RawBox) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_rows_and_stacked_previews_on_mixed_surfaces() {
+        // Short row, unequal widths, clipped alignment, textured interiors,
+        // detached labels and two stacked previews. No full-height gutters.
+        for (bg,fg) in [(247,219),(22,52)] {
+            let (w,h)=(850,640);
+            let mut data=vec![bg;w*h*4];
+            let cards=[(32,123,74,90),(123,125,123,88),(259,122,163,90),
+                       (630,180,155,110),(632,322,155,160)];
+            for (x,y,cw,ch) in cards {
+                fill_rounded_rect(&mut data,w,h,x,y,cw,ch,15,[fg;3]);
+                for i in 0..cw/8 {
+                    fill_rounded_rect(&mut data,w,h,x+4+i*8,y+20,5,ch-40,0,[90,120,154]);
+                }
+                fill_rounded_rect(&mut data,w,h,x+5,y+ch+7,cw-10,9,0,[130;3]);
+            }
+            let found=detect_visual_regions(&data,w as u32,h as u32,&[]);
+            for (x,y,cw,ch) in cards {
+                assert!(found.iter().any(|b| b.source=="grid" && b.x==x as i32 && b.y==y as i32
+                    && b.width==cw as u32 && b.height==ch as u32), "missing {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn masonry_tiles_survive_dense_controls_and_skip_captions() {
+        let (w, h) = (1080, 740);
+        for (bg, face) in [(255, 245), (25, 37)] {
+            let mut rgba = vec![bg; w * h * 4];
+            let mut expected = vec![];
+            for col in 0..5 {
+                let x = 18 + col * 212;
+                let first = 310 + (col % 3) * 26;
+                for (y, height) in [(12, first), (first + 48, 674 - first)] {
+                    expected.push((x, y, height));
+                    fill_rounded_rect(&mut rgba, w, h, x, y, 196, height, 12, [face; 3]);
+                    for i in 0..12 {
+                        fill_rounded_rect(&mut rgba, w, h, x + 14 + (i % 2)*88,
+                            y + 16 + (i / 2)*46, 76, 36, 4, [125; 3]);
+                    }
+                    fill_rounded_rect(&mut rgba, w, h, x + 5, y + height + 6, 95, 12, 0, [80; 3]);
+                }
+            }
+            let cards = detect_visual_regions(&rgba, w as u32, h as u32, &[]);
+            assert!(cards.len() <= 96);
+            for (x, y, height) in expected {
+                assert!(cards.iter().any(|c| c.source=="grid" && c.x==x as i32 && c.y==y as i32 &&
+                    c.width==196 && c.height==height as u32), "missing tile {x},{y} h={height}");
+            }
+            assert!(cards.iter().any(|c| c.width < 100));
+        }
+    }
 
     #[test]
     fn abandoned_scan_stops_between_strips() {

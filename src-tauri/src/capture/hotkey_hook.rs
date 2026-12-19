@@ -107,7 +107,7 @@ struct HookShared {
     /// Auto-expires after 1800ms so a missed WM_KEYUP (e.g. UAC/VMware/focus switch) can NEVER wedge F1!
     swallowed_at_ms: [std::sync::atomic::AtomicU64; 256],
     epoch: std::time::Instant,
-    tx: mpsc::Sender<HookAction>,
+    tx: mpsc::SyncSender<HookAction>,
 }
 
 impl HookShared {
@@ -176,7 +176,7 @@ where
         return;
     }
 
-    let (tx, rx) = mpsc::channel::<HookAction>();
+    let (tx, rx) = mpsc::sync_channel::<HookAction>(4);
     let shared = Arc::new(HookShared {
         bindings: RwLock::new(Vec::new()),
         vk_mask: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -192,28 +192,13 @@ where
         return;
     }
 
-    struct BusyGuard(Arc<AtomicBool>);
-    impl Drop for BusyGuard {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
-    }
-
-    // Non-blocking action dispatcher: spawns each capture action off-thread with a concurrency guard
-    // so a slow screen/UIA call or panic can NEVER wedge future hotkey triggers!
-    let handler = Arc::new(on_action);
+    // This receiver runs outside the hook thread. Serialize presses instead of
+    // dropping the next distinct action while a previous capture is busy.
     std::thread::spawn(move || {
-        let busy = Arc::new(AtomicBool::new(false));
         while let Ok(action) = rx.recv() {
-            if busy.swap(true, Ordering::AcqRel) {
-                continue;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_action(action))).is_err() {
+                tracing::warn!("Shortcut dispatch failed for {action:?}");
             }
-            let h = Arc::clone(&handler);
-            let guard = BusyGuard(Arc::clone(&busy));
-            std::thread::spawn(move || {
-                let _guard = guard;
-                h(action);
-            });
         }
     });
 
@@ -272,7 +257,7 @@ where
                                         let prev = shared.swallowed_at_ms[vk].swap(now, Ordering::SeqCst);
                                         // Fire on fresh press OR if a prior WM_KEYUP was dropped > 1.8s ago
                                         if prev == 0 || now.saturating_sub(prev) >= 1800 {
-                                            let _ = shared.tx.send(b.action);
+                                            let _ = shared.tx.try_send(b.action);
                                         }
                                         // Completely swallow keydown + auto-repeat so Chrome/Explorer NEVER pop Help!
                                         return LRESULT(1);

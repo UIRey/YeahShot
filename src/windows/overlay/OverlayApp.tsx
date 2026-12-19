@@ -1,4 +1,5 @@
 import {ColorPickerPopover,MosaicIcon,TaperedArrowIcon,LoupeCalloutIcon} from "@/components/capture/ColorPickerPopover";
+import { localCard } from "./localCard";
 import { fetchFrame } from "./fetchFrame";
 
 import { formatKeyEventToShortcut } from "@/lib/shortcut";
@@ -259,7 +260,7 @@ export const OverlayApp: React.FC = () => {
   const [cornerPx,setCornerPx]=useState(0)
   const [selection, setSelection] = useState<LogicalRect | null>(null);
   const [isDragging, setIsDragging] = useState(false);
-  const [snapStackIdx, setSnapStackIdx] = useState<number>(0);
+  const [snapChoice, setSnapChoice] = useState<DetectedWindow | null>(null);
   const [activeSnapGuides, setActiveSnapGuides] = useState<{
     x: number | null;
     y: number | null;
@@ -320,6 +321,16 @@ export const OverlayApp: React.FC = () => {
   const [peek,setPeek]=useState<number|null>(null)
   const [lockedGroup,lockGroup]=useState<number|null>(null)
   const hoverTimer=useRef<number|undefined>(undefined)
+  const longDismiss=useRef<number|undefined>(undefined)
+  function keepLong(){window.clearTimeout(longDismiss.current)}
+  function leaveLong(){
+    keepLong()
+    longDismiss.current=window.setTimeout(()=>{
+      setMenu(current=>current==="long"?null:current)
+      setPeek(current=>current===-1?null:current)
+    },300)
+  }
+  useEffect(()=>()=>keepLong(),[session?.id])
   function cancelHover(){window.clearTimeout(hoverTimer.current)}
   function resetPeek(){cancelHover();setPeek(null);lockGroup(null)}
   function previewGroup(group:number){
@@ -329,6 +340,7 @@ export const OverlayApp: React.FC = () => {
   }
   function leaveTools(){
     hideBtnTip();cancelHover()
+    if(menu==="long"||peek===-1) leaveLong()
     hoverTimer.current=window.setTimeout(()=>setPeek(null),300)
   }
   useEffect(()=>{
@@ -1842,7 +1854,8 @@ export const OverlayApp: React.FC = () => {
       );
       if (idx === -1) {
         deduped.push(cand);
-      } else if (kindRank(cand.kind) > kindRank(deduped[idx].kind)) {
+      } else if (cand.source === "grid" || (deduped[idx].source !== "grid" &&
+                 kindRank(cand.kind) > kindRank(deduped[idx].kind))) {
         deduped[idx] = cand;
       }
     }
@@ -1858,8 +1871,26 @@ export const OverlayApp: React.FC = () => {
     // An aligned dashboard column may itself contain a smaller chat card.
     if (cardIndex > 0 && !deduped.slice(0, cardIndex).some(c => c.source === "visual" && c.kind === "card"))
       deduped.unshift(...deduped.splice(cardIndex,1));
+    const pixels=rgbaRef.current;
+    if (pixels && frameReadyId===session.id) {
+      const local=localCard(pixels,session.width,session.height,cursorPxX,cursorPxY,
+        session.scaleFactor || 1, Number.isFinite(minZ) ? minZ : 0);
+      if (local) {
+        // Keep the larger UIA group containing the label available via Tab/wheel.
+        const duplicate=deduped.findIndex(c=>Math.abs(c.x-local.x)<=3 && Math.abs(c.y-local.y)<=3 &&
+          Math.abs(c.width-local.width)<=4 && Math.abs(c.height-local.height)<=4);
+        if (duplicate < 0 || deduped[duplicate].source !== "grid") {
+          if (duplicate >= 0) deduped.splice(duplicate, 1);
+          deduped.unshift({...local, source:"local"});
+        }
+      }
+    }
+    // A tile in a repeated image grid is the default target, even over a
+    // detailed thumbnail. Keep its inner controls available via Tab/wheel.
+    const tile = deduped.findIndex(c => c.source === "grid");
+    if (tile > 0) deduped.unshift(...deduped.splice(tile, 1));
     return deduped;
-  }, [session]);
+  }, [session,frameReadyId]);
   earlySelection.current=([id,x,y,width,height])=>{
     if(id!==session?.id||frameReadyId!==id||lastSessionIdRef.current!==id||selection||dragRef.current)return;
     const rect=width<4&&height<4?regionsAt(x,y)[0]:{x,y,width,height};
@@ -1870,19 +1901,44 @@ export const OverlayApp: React.FC = () => {
     if(mode==="ocr")void runOcrOnly(logical);
     if(mode==="translate")void runTranslation(logical);
   };
-  const hoveredStack = useMemo(()=>selection || mode==="color_picker" ? [] : regionsAt(cursorPxX,cursorPxY),
-    [selection,mode,regionsAt,cursorPxX,cursorPxY]);
+  // The frame is immutable. A confirmed card cannot disappear merely because
+  // the local scan lines now cross a logo, text or a rounded corner.
+  const lastCard = useRef<{id:number;card:DetectedWindow}|null>(null);
+  const hoveredStack = useMemo(() => {
+    if (!session || selection || mode==="color_picker") return [];
+    const stack=regionsAt(cursorPxX,cursorPxY);
+    const previous=lastCard.current;
+    if (!previous || previous.id!==session.id || stack[0]?.source==="grid") return stack;
+    const c=previous.card;
+    if (cursorPxX<c.x || cursorPxY<c.y || cursorPxX>=c.x+c.width || cursorPxY>=c.y+c.height ||
+        stack.some(w=>w.kind!=="monitor" && (w.zOrder??0)!==(c.zOrder??0))) return stack;
+    const same=stack.findIndex(w=>Math.abs(w.x-c.x)<=3 && Math.abs(w.y-c.y)<=3 &&
+      Math.abs(w.width-c.width)<=4 && Math.abs(w.height-c.height)<=4);
+    if (same>=0) stack.splice(same,1);
+    stack.unshift(c);
+    return stack;
+  },[session,selection,mode,regionsAt,cursorPxX,cursorPxY]);
+  React.useLayoutEffect(()=>{
+    const card=hoveredStack[0];
+    lastCard.current=session && card?.source==="local"
+      ? {id:session.id,card} : null;
+  },[session,hoveredStack]);
 
-  const hoveredStackKey = useMemo(
-    () => hoveredStack.map((w) => `${w.x},${w.y},${w.width},${w.height}`).join("|"),
-    [hoveredStack]
-  );
-
-  useEffect(() => {
-    setSnapStackIdx(0);
-  }, [hoveredStackKey]);
-
-  const activeSnapIdx = hoveredStack.length > 0 ? clamp(snapStackIdx, 0, hoveredStack.length - 1) : 0;
+  // Keep the selected object, not its index: the list changes as pixels
+  // and accessibility results arrive, even if the pointer hardly moves.
+  const choiceIndex = snapChoice ? hoveredStack.findIndex(c =>
+    c.zOrder === snapChoice.zOrder && Math.abs(c.x-snapChoice.x)<=3 &&
+    Math.abs(c.y-snapChoice.y)<=3 && Math.abs(c.width-snapChoice.width)<=4 &&
+    Math.abs(c.height-snapChoice.height)<=4) : -1;
+  const activeSnapIdx = Math.max(0, choiceIndex);
+  useEffect(() => { if (choiceIndex < 0) setSnapChoice(null); }, [choiceIndex]);
+  useEffect(() => { setSnapChoice(null); }, [session?.id]);
+  const cycleSnap = useCallback((direction: number, wrap: boolean) => {
+    const n = hoveredStack.length;
+    if (!n) return;
+    const next = activeSnapIdx + direction;
+    setSnapChoice(hoveredStack[wrap ? (next+n)%n : clamp(next,0,n-1)]);
+  }, [hoveredStack, activeSnapIdx]);
   const hoveredWindow = hoveredStack[activeSnapIdx] ?? null;
 
   const handleUndo = useCallback(() => {
@@ -2024,11 +2080,7 @@ export const OverlayApp: React.FC = () => {
       if (e.key === "Tab" && (!selection || mode === "color_picker")) {
         e.preventDefault();
         if (mode !== "color_picker" && !selection && hoveredStack.length > 1) {
-          setSnapStackIdx((prev) =>
-            e.shiftKey
-              ? (prev - 1 + hoveredStack.length) % hoveredStack.length
-              : (prev + 1) % hoveredStack.length
-          );
+          cycleSnap(e.shiftKey ? -1 : 1, true);
           return;
         }
         setSampleSize((prev) => nextSampleSize(prev));
@@ -2177,7 +2229,7 @@ export const OverlayApp: React.FC = () => {
     handleCopyInPlaceText,
     handlePinInPlace,
 
-    hoveredStack.length,
+    hoveredStack.length, cycleSnap,
 
     annotationTool,
     sampling,watermarkOpen,menu,peek,lockedGroup,
@@ -2258,12 +2310,7 @@ export const OverlayApp: React.FC = () => {
         return;
       }
       if (hoveredStack.length > 1) {
-        // Scroll UP expands outward (card -> web viewport -> browser window -> monitor); Scroll DOWN drills inward
-        setSnapStackIdx((prev) =>
-          e.deltaY < 0
-            ? Math.min(hoveredStack.length - 1, prev + 1)
-            : Math.max(0, prev - 1)
-        );
+        cycleSnap(e.deltaY < 0 ? 1 : -1, false);
         e.stopPropagation();
       }
     }
@@ -2323,7 +2370,7 @@ export const OverlayApp: React.FC = () => {
   let subLeft=clamp(anchorX-subWidth/2,selectionMonitorRect.x+12,Math.max(selectionMonitorRect.x+12,selectionMonitorRect.x+selectionMonitorRect.width-subWidth-12))
   const showSub=preview!==null||hasSecondaryBar&&(menu==="long"||slots[activeGroup]?.length>1||shapes.length>0||redoStack.length>0)
   const hasProperties=preview===null&&(watermarkOpen||(annotationTool!=="none"&&annotationTool!=="select"&&menu!=="long"))
-  const totalBarH=MAIN_BAR_H+(Number(showSub)+Number(hasProperties))*(BAR_GAP+SEC_BAR_H)
+  const totalBarH=MAIN_BAR_H+(Number(showSub)+Number(hasProperties))*(BAR_GAP+SEC_BAR_H)+(showSub?4:0)
   let propLeft=clamp(showSub?subLeft:anchorX-36,selectionMonitorRect.x+12,selectionMonitorRect.x+selectionMonitorRect.width-propWidth-12)
 
   const anchorRect = selection;
@@ -2349,7 +2396,7 @@ export const OverlayApp: React.FC = () => {
     let mainY=spaceBelow>=MAIN_BAR_H ? belowAnchorY :
       spaceAbove>=MAIN_BAR_H ? anchorRect.y-10-MAIN_BAR_H :
       clamp(belowAnchorY,monTop,Math.max(monTop,monBottom-MAIN_BAR_H))
-    const extra=2*(BAR_GAP+SEC_BAR_H)
+    const extra=2*(BAR_GAP+SEC_BAR_H)+4
     if(spaceBelow<MAIN_BAR_H && spaceAbove<MAIN_BAR_H){
       const rightEdge=selectionMonitorRect.x+selectionMonitorRect.width-12
       const side=anchorRect.x+anchorRect.width+10
@@ -2511,6 +2558,10 @@ export const OverlayApp: React.FC = () => {
             <div
               className={`pointer-events-none fixed z-20 border-2 transition-all duration-75 ${kindMeta.border}`}
               style={{
+                backgroundColor: hoveredWindow.kind==="monitor" || session?.monitors.some(m=>
+                  hoveredWindow.width>=m.width*0.96 && hoveredWindow.height>=m.height*0.92 &&
+                  Math.abs(hoveredWindow.x-m.x)<m.width*0.05 && Math.abs(hoveredWindow.y-m.y)<m.height*0.08
+                ) ? "rgba(2,6,23,.22)" : undefined,
                 left: snappedLogical.x,
                 top: snappedLogical.y,
                 width: snappedLogical.width,
@@ -3132,12 +3183,16 @@ export const OverlayApp: React.FC = () => {
         !inPlaceActive &&
         !sampling&&mode !== "color_picker" && (() => {
           const barTop=capsuleBelow?capsuleTop:capsuleTop+totalBarH-MAIN_BAR_H
-          const subTop=barTop+(capsuleBelow?60:-52),propTop=subTop+(showSub?(capsuleBelow?52:-52):0)
+          const subTop=barTop+(capsuleBelow?60:-52)+(showSub?(capsuleBelow?4:-4):0),propTop=subTop+(showSub?(capsuleBelow?52:-52):0)
           const above=capsuleTop-selectionMonitorRect.y-16,below=selectionMonitorRect.y+selectionMonitorRect.height-capsuleTop-totalBarH-16
           const desired=menu==="color"?280:110
           const down=below>=desired&&(capsuleBelow||above<desired)||above<desired&&below>above
           const menuHeight=Math.max(0,Math.min(desired,down?below:above))
           const menuTop=down?capsuleTop+totalBarH+8:capsuleTop-menuHeight-8
+          // The arrow and body share the same glass texture and outline.
+          const tip=clamp(anchorX-subLeft,18,subWidth-18)
+          const top=capsuleBelow?6:0, bottom=top+SEC_BAR_H+2
+          const outline=`M16 ${top} ${capsuleBelow?`H${tip-6} l6 -6 6 6`:""} H${subWidth-16} q16 0 16 16 V${bottom-16} q0 16 -16 16 ${capsuleBelow?"":`H${tip+6} l-6 6 -6 -6`} H16 q-16 0 -16 -16 V${top+16} q0 -16 16 -16 Z`
           const secondaryBarEl = showSub ? (
             <LiquidGlassSurface
               tier={effectiveGlassTier}
@@ -3146,15 +3201,16 @@ export const OverlayApp: React.FC = () => {
               bgHeight={session?.height}
               rect={{
                 x: subLeft,
-                y: subTop,
+                y: subTop-top,
                 width: subWidth,
-                height: SEC_BAR_H,
+                height: SEC_BAR_H+8,
               }}
               viewportWidth={viewportW}
               viewportHeight={viewportH}
-              className={`rounded-2xl ${nestTheme.surfaceRing}`}
+              className="ys-sub-glass"
+              style={{clipPath:"path('"+outline+"')",paddingTop:top+1,paddingBottom:7-top,paddingInline:1}}
             >
-              <div
+              <div data-ys-actions
                 className={`flex h-[44px] max-w-full overflow-x-auto items-center gap-1.5 whitespace-nowrap px-3 text-xs text-slate-100 ${nestTheme.tintBg}`}
               >
 {longOpen?<>
@@ -3492,7 +3548,7 @@ const propertyBar=hasProperties?(
               viewportHeight={viewportH}
               className={`rounded-2xl ${nestTheme.surfaceRing}`}
             >
-              <div
+              <div data-ys-actions
                 className={`flex h-[52px] max-w-full overflow-x-auto items-center gap-1 whitespace-nowrap px-2.5 text-slate-100 ${nestTheme.tintBg}`}
               >
                 {/* Compact L2 / L3 Nest Depth Indicator Badge */}
@@ -3521,7 +3577,7 @@ const propertyBar=hasProperties?(
      cancelHover();setPeek(null);setMenu(null);lockGroup(lockedGroup===index?null:index);hideBtnTip()
    }else pickTool(index,item,true)
  }} onContextMenu={index===4?toggleMark:undefined}
- onMouseEnter={e=>{showBtnTip(label,e);setPeek(null);if(!e.buttons&&group.length>1)previewGroup(index)}} onMouseLeave={()=>{cancelHover();hideBtnTip()}}>
+ onMouseEnter={e=>{showBtnTip(label,e);if(peek!==-1)setPeek(null);if(!e.buttons&&group.length>1)previewGroup(index)}} onMouseLeave={()=>{cancelHover();hideBtnTip()}}>
  <Icon className="h-[19px] w-[19px]"/>{group.length>1&&<span data-dropdown className="grid h-full w-4 place-items-center"><ChevronDown aria-hidden size={13} strokeWidth={2.4} style={{transform:capsuleBelow?"":"rotate(180deg)"}}/></span>}
  {index===4&&watermarkConfig.enabled&&<i className="absolute right-0.5 top-0.5 h-2 w-2 animate-pulse rounded-full bg-emerald-400"/>}</button>
 })}
@@ -3553,7 +3609,7 @@ const propertyBar=hasProperties?(
 
 <button aria-label="长图" aria-expanded={longOpen} disabled={nestDepth>1} data-anchor={longOpen||undefined}
  className="relative flex h-9 w-11 shrink-0 items-center justify-center rounded-xl hover:bg-white/15 aria-expanded:bg-sky-500 disabled:opacity-35"
- onClick={()=>{resetPeek();setWatermarkOpen(false);setAnnotationTool("none");setMenu(menu==="long"?null:"long")}} onMouseEnter={e=>{setPeek(null);showBtnTip(nestDepth>1?"请返回首层使用":"滚动 / 全景",e);if(!e.buttons&&nestDepth===1)previewGroup(-1)}} onMouseLeave={()=>{cancelHover();hideBtnTip()}}><ScrollText size={19}/><ChevronDown style={{transform:capsuleBelow?"":"rotate(180deg)"}} aria-hidden size={13} strokeWidth={2.4} className="ml-0.5"/></button>
+ onClick={()=>{keepLong();resetPeek();setWatermarkOpen(false);setAnnotationTool("none");setMenu(menu==="long"?null:"long")}} onMouseEnter={e=>{keepLong();cancelHover();if(longOpen)return;setPeek(null);showBtnTip(nestDepth>1?"请返回首层使用":"滚动 / 全景",e);if(!e.buttons&&nestDepth===1)previewGroup(-1)}} onMouseLeave={()=>{cancelHover();hideBtnTip();leaveLong()}}><ScrollText size={19}/><ChevronDown style={{transform:capsuleBelow?"":"rotate(180deg)"}} aria-hidden size={13} strokeWidth={2.4} className="ml-0.5"/></button>
 
 <button type="button" aria-label={recording?"停止录制":"录制 GIF"} disabled={nestDepth>1&&!recording}
  onClick={()=>recording?void invoke("stop_gif_recording").then(()=>closeOverlay()).catch(e=>showToast({text:String(e),hex:"#ef4444",textColor:"#fff"})):void handleStartGif()}
@@ -3637,7 +3693,7 @@ const propertyBar=hasProperties?(
 
                 <button
                   type="button"
-                  aria-label={nestDepth > 1 ? "取消并返回上层" : "取消截图"}
+                  data-ys-terminal aria-label={nestDepth > 1 ? "取消并返回上层" : "取消截图"}
                   onClick={() => void closeOverlay()}
                   onMouseEnter={(e) =>
                     showBtnTip(
@@ -3653,7 +3709,7 @@ const propertyBar=hasProperties?(
 
                 <button
                   type="button"
-                  aria-label={nestDepth > 1 ? "复制并返回上层" : "复制截图到剪贴板"}
+                  data-ys-terminal aria-label={nestDepth > 1 ? "复制并返回上层" : "复制截图到剪贴板"}
                   onClick={() => void handleCopySelection()}
                   onMouseEnter={(e) =>
                     showBtnTip(
@@ -3679,10 +3735,11 @@ const propertyBar=hasProperties?(
           return <div ref={barRoot} data-ys-tools className="fixed z-40 cursor-default" style={{left:capsuleLeft,top:barTop}} onMouseDown={e=>{e.stopPropagation();cancelHover()}} onMouseEnter={cancelHover} onMouseLeave={leaveTools}>
              <div ref={mainRef} className="w-max" style={{maxWidth:maxBar}} onScrollCapture={()=>measureBars()}>{mainBarEl}</div>
              {hasProperties&&<div ref={propRef} onMouseDown={e=>{if(!(e.target as Element).closest("input,select"))e.preventDefault()}} className="fixed w-max ys-expand" style={{left:propLeft,top:propTop,maxWidth:maxBar}}>{propertyBar}</div>}
-             {showSub&&<div ref={subRef} onMouseEnter={cancelHover} className="fixed w-max ys-expand" style={{left:subLeft,top:subTop,maxWidth:maxBar}}>
-              <i className="absolute z-10 h-2 w-2 rotate-45 bg-slate-800 border-white/30" style={{left:clamp(anchorX-subLeft-4,12,subWidth-20),[dir]:-3,...(capsuleBelow?{borderTopWidth:1,borderLeftWidth:1}:{borderRightWidth:1,borderBottomWidth:1})}}/>
-              <span aria-hidden className="absolute inset-x-0 h-2" style={{[dir]:-8}}/>
+             {showSub&&<div ref={subRef} onMouseEnter={()=>{cancelHover();keepLong()}} onMouseLeave={longOpen?leaveLong:undefined}
+               className="fixed w-max ys-expand ys-sub-popup" style={{left:subLeft,top:subTop-top,maxWidth:maxBar}}>
+              <span aria-hidden className="absolute inset-x-0 h-2" style={{[dir]:-6}}/>
               {secondaryBarEl}
+              <svg aria-hidden className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"><path d={outline} fill="none" stroke="var(--ys-popup-edge)"/></svg>
              </div>}
              {(menu==="color"||menu==='categories')&&<div className="fixed z-20 overflow-auto rounded-2xl" style={{left:clamp(subLeft,selectionMonitorRect.x+10,selectionMonitorRect.x+selectionMonitorRect.width-390),top:menuTop,maxHeight:Math.min(menuHeight,selectionMonitorRect.height-16),maxWidth:maxBar}}>
               {menu==="color"&&<ColorPickerPopover color={annotationColor} choose={chooseColor} sample={()=>{setMenu(null);sample(true)}}/>}

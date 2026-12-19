@@ -27,6 +27,9 @@ use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 pub fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
+    if window.label() == "settings" && matches!(event, WindowEvent::Focused(false) | WindowEvent::Destroyed) {
+        capture::hotkey_hook::set_recording_paused(false);
+    }
     if let WindowEvent::Destroyed = event {
         glass::release(window.label());
         #[cfg(windows)]
@@ -327,6 +330,7 @@ pub fn run() {
             commands::reveal_overlay,
             shared_frame::post_capture_frame,
             commands::start_capture,
+            commands::capture_hotkey,
             commands::trigger_nested_capture_cmd,
             commands::cancel_capture,
             commands::pop_nested_capture,

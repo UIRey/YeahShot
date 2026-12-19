@@ -50,7 +50,9 @@ export function useCaptureHotkeys(disabled = false): void {
     const onKeyDown = (e: KeyboardEvent) => {
       if (disabledRef.current || e.isComposing || e.repeat) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest("input,textarea,select,[contenteditable=true]")) return;
+      // Preserve typing/editing shortcuts but let function keys work in focused controls.
+      if (target?.closest("input,textarea,select,[contenteditable=true]") &&
+          !/^F(?:[1-9]|1\d|2[0-4])$/.test(e.key)) return;
       const hk = hotkeysRef.current;
       if (!hk) return;
       const pressed = normalizeShortcut(formatKeyEventToShortcut(e));
@@ -74,7 +76,7 @@ export function useCaptureHotkeys(disabled = false): void {
       if (mode) {
         e.preventDefault();
         e.stopPropagation();
-        void invoke("start_capture", { mode }).catch(() => {});
+        void invoke("capture_hotkey", { mode }).catch(err => console.warn("Capture shortcut failed", err));
       }
     };
 

@@ -93,15 +93,90 @@ impl Surface {
     }
     unsafe fn update(&self, p: POINT) {
         let Some(a) = self.anchor.get() else { return };
-        let old = self.end.replace(Some(p));
-        let dc = GetDC(self.hwnd);
-        if !dc.is_invalid() {
-            if let Some(b) = old {
-                let _ = DrawFocusRect(dc, &bounds(a, b));
+        let old = bounds(a, self.end.replace(Some(p)).unwrap_or(a));
+        let next = bounds(a, p);
+        // Coalesce motion in WM_PAINT and include the previous size label.
+        let dirty = RECT {
+            left: old.left.min(next.left).min((self.frame.width as i32 - 126).max(0)) - 3,
+            top: old.top.min(next.top) - 28,
+            right: old.right.max(next.right) + 130,
+            bottom: old.bottom.max(next.bottom) + 28,
+        };
+        let _ = InvalidateRect(self.hwnd, Some(&dirty), false);
+    }
+}
+
+// Tint the display DC only. The immutable RGBA frame is shared with OCR and export.
+unsafe fn paint_mask(dc: HDC, w: i32, h: i32, selection: Option<RECT>) {
+    let src = CreateCompatibleDC(dc);
+    if !src.is_invalid() {
+        let pixel = CreateCompatibleBitmap(dc, 1, 1);
+        if !pixel.is_invalid() {
+            let old = SelectObject(src, pixel);
+            let _ = SetPixelV(src, 0, 0, COLORREF(0x170602));
+            let saved = SaveDC(dc);
+            if saved != 0 {
+                if let Some(r) = selection {
+                    ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+                }
+                let _ = AlphaBlend(
+                    dc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    src,
+                    0,
+                    0,
+                    1,
+                    1,
+                    BLENDFUNCTION {
+                        SourceConstantAlpha: 92,
+                        ..Default::default()
+                    },
+                );
+                let _ = RestoreDC(dc, saved);
             }
-            let _ = DrawFocusRect(dc, &bounds(a, p));
-            ReleaseDC(self.hwnd, dc);
+            SelectObject(src, old);
+            let _ = DeleteObject(pixel);
         }
+        let _ = DeleteDC(src);
+    }
+    let mut r = selection.unwrap_or(RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    });
+    let brush = CreateSolidBrush(COLORREF(0xf8bd38));
+    if !brush.is_invalid() {
+        FrameRect(dc, &r, brush);
+        if selection.is_some() {
+            let _ = InflateRect(&mut r, 1, 1);
+            FrameRect(dc, &r, brush);
+        }
+        let _ = DeleteObject(brush);
+    }
+    if let Some(r) = selection {
+        let mut text = format!(" {} × {} ", r.right - r.left, r.bottom - r.top)
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let x = r.left.min((w - 126).max(0));
+        let y = if r.top >= 25 { r.top - 25 } else { r.top + 2 };
+        let mut label = RECT {
+            left: x,
+            top: y,
+            right: x + 124,
+            bottom: y + 22,
+        };
+        SetBkColor(dc, COLORREF(0x201306));
+        SetTextColor(dc, COLORREF(0xffffff));
+        DrawTextW(
+            dc,
+            &mut text,
+            &mut label,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
     }
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -127,24 +202,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     f.width as i32,
                     f.height as i32,
                 );
-                if let (Some(a), Some(b)) = (s.anchor.get(), s.end.get()) {
-                    let _ = DrawFocusRect(dc, &bounds(a, b));
-                } else {
-                    let brush = CreateSolidBrush(COLORREF(0xf8bd38));
-                    if !brush.is_invalid() {
-                        FrameRect(
-                            dc,
-                            &RECT {
-                                left: 0,
-                                top: 0,
-                                right: f.width as i32,
-                                bottom: f.height as i32,
-                            },
-                            brush,
-                        );
-                        let _ = DeleteObject(brush);
-                    }
-                }
+                let selection = s.anchor.get().zip(s.end.get()).map(|(a, b)| bounds(a, b));
+                paint_mask(dc, f.width as i32, f.height as i32, selection);
             }
             let _ = EndPaint(hwnd, &ps);
         }
@@ -213,7 +272,12 @@ pub(super) fn start(app: &AppHandle, frame: Arc<CapturedFrame>, activate: bool) 
         if let Some(prev) = current() {
             prev.close()
         }
-        let (ox, oy, fw, fh) = (frame.origin_x, frame.origin_y, frame.width as i32, frame.height as i32);
+        let (ox, oy, fw, fh) = (
+            frame.origin_x,
+            frame.origin_y,
+            frame.width as i32,
+            frame.height as i32,
+        );
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("YeahShotEarlyFrame"),
@@ -273,7 +337,8 @@ pub(super) fn start(app: &AppHandle, frame: Arc<CapturedFrame>, activate: bool) 
             );
             let _ = SetForegroundWindow(hwnd);
             if attached {
-                let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, false);
+                let _ =
+                    windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, false);
             }
         }
         let _ = UpdateWindow(hwnd);
@@ -303,4 +368,38 @@ pub fn stop(app: &AppHandle, id: u64) {
 fn reverse_drag() {
     let r = bounds(POINT { x: 90, y: 160 }, POINT { x: 4, y: 12 });
     assert_eq!((r.left, r.top, r.right, r.bottom), (4, 12, 90, 160));
+}
+
+#[test]
+fn dim_only_outside_selection() {
+    unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, 200, 180);
+        let old = SelectObject(dc, bmp);
+        let _ = PatBlt(dc, 0, 0, 200, 180, WHITENESS);
+        paint_mask(dc, 200, 180, None);
+        let dim = GetPixel(dc, 100, 100).0;
+        let _ = PatBlt(dc, 0, 0, 200, 180, WHITENESS);
+        paint_mask(
+            dc,
+            200,
+            180,
+            Some(RECT {
+                left: 50,
+                top: 50,
+                right: 150,
+                bottom: 150,
+            }),
+        );
+        let inside = GetPixel(dc, 100, 100).0;
+        let outside = GetPixel(dc, 30, 100).0;
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        assert!((145..185).contains(&(dim & 255)));
+        assert_eq!(inside, 0xffffff);
+        assert_eq!(outside, dim);
+    }
 }

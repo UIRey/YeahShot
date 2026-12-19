@@ -14,7 +14,7 @@ function apply() {
   root.dataset.theme = light ? "light" : "dark";
   root.style.colorScheme = root.dataset.theme;
   if ("__TAURI_INTERNALS__" in window)
-    void invoke("sync_appearance", { light }).catch(() => {});
+    void invoke("sync_appearance", { light, mode }).catch(() => {});
 }
 export function chooseAppearance(mode: Appearance) {
   localStorage.setItem(key, mode);

@@ -13,7 +13,7 @@ pub struct DetectedWindow {
     pub kind: String,
     /// Top-to-bottom Z-order index (0 = foreground window; u32::MAX = monitor backdrop)
     pub z_order: u32,
-    /// Detection source: "win32" | "uia" | "visual" | "monitor"
+    /// Detection source: "win32" | "uia" | "visual" | "grid" | "monitor"
     pub source: String,
 }
 
@@ -81,6 +81,7 @@ impl GlobalWindowRect {
 /// keeping the richer semantic kind (`viewport` > `panel` > `card` > `window` > `taskbar` > `monitor`).
 pub fn dedupe_detected_regions(regions: Vec<DetectedWindow>, tol: i32) -> Vec<DetectedWindow> {
     fn kind_rank(kind: &str, source: &str) -> u8 {
+        if source == "grid" { return 70; }
         let base = match kind {
             "viewport" => 60,
             "panel" => 45,

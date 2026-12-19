@@ -59,7 +59,10 @@ function getPreviewUrl(ver: number): string {
     : `capture://localhost/stitch-preview/${ver}`;
 }
 
+import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
+
 export const StitchHudApp: React.FC = () => {
+  useCaptureHotkeys();
   const [status, setStatus] = useState<StitchStatusDto | null>(null);
   const [busy, setBusy] = useState(false);
   const [autoCrop, setAutoCrop] = useState(true);

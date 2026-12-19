@@ -101,38 +101,23 @@ fn exercise(app: AppHandle, settings: WebviewWindow, overlay: WebviewWindow) {
     sleep(Duration::from_millis(150));
     let foreground = unsafe { GetForegroundWindow() };
     for i in 0..rounds {
-        for mode in if i % 2 == 0 {
-            ["old", "sync", "trigger"]
-        } else {
-            ["trigger", "sync", "old"]
-        } {
-            if mode != "trigger" {
-                display(&settings);
-                wait_for(|| {
-                    flush();
-                    marker(POS.0, POS.1)
-                });
-            }
+        for mode in ["hotkey", "button"] {
+            display(&settings);
+            wait_for(|| {
+                flush();
+                marker(POS.0, POS.1)
+            });
             assert!(!marker(0, 0));
             let t = Instant::now();
-            if mode == "trigger" {
-                // Same entry as the worker after hotkey dispatch, no input injection.
-                commands::trigger_capture(&app, CaptureMode::Screenshot).unwrap();
+            if mode == "hotkey" {
+                tauri::async_runtime::block_on(commands::capture_hotkey(
+                    app.clone(), "screenshot".into(),
+                )).unwrap();
             } else {
                 let handle = app.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 app.run_on_main_thread(move || {
-                    if mode == "old" {
-                        handle
-                            .get_webview_window("settings")
-                            .unwrap()
-                            .hide()
-                            .unwrap();
-                        sleep(Duration::from_millis(120));
-                        commands::trigger_capture(&handle, CaptureMode::Screenshot).unwrap();
-                    } else {
-                        commands::start_capture(handle, "screenshot".into()).unwrap();
-                    }
+                    commands::start_capture(handle, "screenshot".into()).unwrap();
                     tx.send(()).unwrap();
                 })
                 .unwrap();
@@ -147,7 +132,8 @@ fn exercise(app: AppHandle, settings: WebviewWindow, overlay: WebviewWindow) {
                 frozen.rgba[pos] as i32 - frozen.rgba[pos + 2] as i32
             };
             let included = at(4) - at(18) > 220;
-            assert!(!included, "settings marker in frozen desktop mode={mode} round={i}");
+            assert_eq!(included, mode=="hotkey", "settings marker mode={mode} round={i}");
+            assert_eq!(settings.is_visible().unwrap(), mode=="hotkey");
             wait_for(|| PAINT.load(Ordering::Acquire) == frozen.id);
             let painted = t.elapsed().as_micros();
             display(&overlay);
@@ -170,13 +156,14 @@ fn exercise(app: AppHandle, settings: WebviewWindow, overlay: WebviewWindow) {
             });
             wait_for(|| weak.upgrade().is_none());
             println!("mode={mode} i={i} dispatch={dispatch} painted={painted} seen={seen} settings_visible={included} released=true");
-            sleep(Duration::from_millis(80));
+            sleep(Duration::from_millis(250));
         }
     }
     // Supersede a nested request before its deferred screen read.
     commands::trigger_capture(&app, CaptureMode::Screenshot).unwrap();
     let old = state.active_frame.read().as_ref().unwrap().id;
     wait_for(|| PAINT.load(Ordering::Acquire) == old);
+    display(&overlay);
     commands::trigger_nested_capture(&app).unwrap();
     assert!(commands::cancel_capture(app.clone(), app.state(), old));
     sleep(Duration::from_millis(520));
@@ -193,6 +180,8 @@ fn exercise(app: AppHandle, settings: WebviewWindow, overlay: WebviewWindow) {
     app.exit(0);
 }
 fn main() {
+    // Keep the test windows clipped and non-activating even on warm captures.
+    std::env::set_var("YEAHSHOT_DISABLE_QUICK_FRAME", "1");
     let dir = std::env::current_exe()
         .unwrap()
         .parent()

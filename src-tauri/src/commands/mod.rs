@@ -463,7 +463,9 @@ fn perform_capture(
     state.frame_stack.write().clear();
     *state.pending_payload.write() = None;
 
+    let grab_started = Instant::now();
     let vd = capture::capture_virtual_desktop()?;
+    let grab_ms = grab_started.elapsed().as_millis();
     let (
         glass_tier,
         adaptive_glass,
@@ -518,9 +520,9 @@ fn perform_capture(
     *state.active_frame.write() = Some(frame_arc.clone());
     *state.pending_payload.write() = Some(payload.clone());
 
+    let cold = app.get_webview_window("overlay").is_none();
     #[cfg(windows)]
     if mode!=CaptureMode::ColorPicker && auto_select_rect.is_none()
-        && app.get_webview_window("overlay").is_none()
         && std::env::var_os("YEAHSHOT_DISABLE_QUICK_FRAME").is_none(){
         quick_frame::begin(app,frame_arc.clone());
     }
@@ -574,6 +576,14 @@ fn perform_capture(
         }
     });
 
+    let elapsed=grab_started.elapsed().as_millis();
+    if elapsed >= 100 {
+        tauri::async_runtime::spawn_blocking(move || {
+            diagnostics::append_log("DEBUG", &format!(
+                "Capture {session_id}: cold={cold} grab={grab_ms}ms editor-dispatch={elapsed}ms"
+            ));
+        });
+    }
     regions::enrich(app, &frame_arc, base_regions, uia_targets);
     Ok(())
 }
@@ -704,32 +714,29 @@ fn nested_commit_rejects_canceled_replaced_or_popped_parent() {
 }
 
 /// Nested capture (`Alt+F1`): captures the live screen INCLUDING the active YeahShot overlay
-/// (translations, Big Bang droplets, annotations) as a new layer up to depth 3, with 450ms debounce.
+/// (translations, Big Bang droplets, annotations) as a new layer up to depth 3, with 220ms debounce.
 pub fn trigger_nested_capture(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
 
     // A parent must be drawable before the renderer can snapshot it. In
     // particular, do not supersede a slow frame fetch with another BitBlt.
     let parent = state.active_frame.read().as_ref().map(|frame| frame.id);
-    if parent.is_some_and(|id| id != state.revealed_session_id.load(Ordering::SeqCst)) {
+    let Some(parent_id) = parent else { tracing::debug!("Nested shortcut ignored without an active screenshot"); return Ok(()); };
+    if parent_id != state.revealed_session_id.load(Ordering::SeqCst)
+        || !app.get_webview_window("overlay").is_some_and(|w|w.is_visible().unwrap_or(false)) {
         return Ok(());
     }
 
-    // Debounce 450ms against accidental double-taps
+    // Guard against a simultaneous WebView fallback and OS shortcut.
     {
         let mut last = state.last_nested_trigger.write();
         if let Some(t) = *last {
-            if t.elapsed().as_millis() < 450 {
+            if t.elapsed().as_millis() < 220 {
                 return Ok(());
             }
         }
         *last = Some(Instant::now());
     }
-
-    // If no capture is currently active, start a normal L1 screenshot
-    let Some(parent_id) = parent else {
-        return trigger_capture(app, CaptureMode::Screenshot);
-    };
 
     let current_depth = state.frame_stack.read().len() + 1;
     if current_depth >= 3 {
@@ -888,7 +895,7 @@ pub fn register_all_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<Stri
         let app_dispatch = app.clone();
         hotkey_hook::ensure_installed(move |action| match action {
             HookAction::Capture(mode) => {
-                if let Err(e) = trigger_capture(&app_dispatch, mode) {
+                if let Err(e) = capture_from_shortcut(&app_dispatch, mode) {
                     diagnostics::append_log("ERROR", &format!("Hook capture failed ({mode:?}): {e}"));
                 }
             }
@@ -953,7 +960,7 @@ pub fn register_all_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<Stri
                     HookAction::Capture(mode) => {
                         manager.on_shortcut(shortcut, move |_app, _sc, event| {
                             if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                                if let Err(e) = trigger_capture(&app_handle, mode) {
+                                if let Err(e) = capture_from_shortcut(&app_handle, mode) {
                                     diagnostics::append_log("ERROR", &format!("Hotkey trigger failed ({mode:?}): {e}"));
                                 }
                             }
@@ -1148,6 +1155,36 @@ pub fn hide_settings_for_capture(app: &AppHandle) -> Result<(), String> {
         return Err("设置窗口仍然可见，请稍后重试截图".into());
     }
     Ok(())
+}
+
+// A shortcut captures the desktop as shown, even when settings has focus.
+// Explicit UI buttons use start_capture and hide settings before grabbing.
+fn capture_from_shortcut(app: &AppHandle, mode: CaptureMode) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let active = state.active_frame.read().as_ref().map(|f|f.id);
+    #[cfg(windows)]
+    let selecting = active.is_some_and(quick_frame::owns);
+    #[cfg(not(windows))]
+    let selecting = false;
+    if mode == CaptureMode::Screenshot && active.is_some()
+        && (state.opening_overlay.load(Ordering::Acquire)
+            || selecting
+            || app.get_webview_window("overlay").is_some_and(|w|w.is_visible().unwrap_or(false))) {
+        tracing::debug!("Preserved active selection on repeated screenshot shortcut");
+        return Ok(());
+    }
+    trigger_capture(app, mode)
+}
+
+#[tauri::command]
+pub async fn capture_hotkey(app:AppHandle, mode:String)->Result<(),String>{
+    match mode.as_str(){
+        "screenshot" | "translate" | "color_picker" => capture_from_shortcut(&app,CaptureMode::from_str(&mode)),
+        "repeat_translate" => trigger_repeat_translate(&app),
+        "clipboard_translate" => { trigger_clipboard_workbench(&app); Ok(()) },
+        "clipboard_history" => { crate::popup::open(&app,false); Ok(()) },
+        _ => Err("Unknown shortcut".into())
+    }
 }
 
 #[tauri::command]
@@ -5471,8 +5508,17 @@ pub mod text_task;
 pub(crate) static LIGHT_UI: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
-pub fn sync_appearance(window:tauri::WebviewWindow,light:bool){
+pub fn sync_appearance(window:tauri::WebviewWindow,light:bool,mode:Option<String>){
     if !matches!(window.label(),"settings"|"overlay"|"tray-menu"|"clipboard-popup"|"text-float") && !window.label().starts_with("pin-"){return}
+    // The tray can open before the first WebView, without access to localStorage.
+    if window.label()=="settings" {
+        if let Some(mode @ ("light" | "dark" | "auto")) = mode.as_deref() {
+            let path = crate::storage::app_data_root().join("tray-theme");
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(mode) {
+                let _ = std::fs::write(path,mode);
+            }
+        }
+    }
     let changed=LIGHT_UI.swap(light,Ordering::Relaxed)!=light;
     for label in ["settings","search-popup"] {
         if let Some(w)=window.app_handle().get_webview_window(label){sync_titlebar(&w);}
