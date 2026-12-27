@@ -11,7 +11,7 @@ import {
   ScanText,
   Clipboard,
   Pipette,
-  Timer,History, LayoutGrid,FolderOpen, Settings, Power, EyeOff,
+  Timer,History, LayoutGrid,FolderOpen, Settings, Power, EyeOff, Layers,
 } from "lucide-react";
 import "@/styles/index.css";
 
@@ -20,6 +20,7 @@ type Snapshot = {
   gif: boolean;
   pins: boolean;
   hidden: boolean;
+  boardCount?: number;
   keys: Record<string, string>;
 };
 function TrayMenuApp() {
@@ -92,8 +93,8 @@ function TrayMenuApp() {
       </button>)}</div>
   }
   return (
-    <main ref={body} className="ys-hud-shell tray-card flex flex-col gap-2.5 p-3 text-xs text-white [&_button]:rounded-[10px] [&_button:hover]:bg-white/10 [&_button]:outline-none [&_button:focus-visible]:ring-2 [&_button:focus-visible]:ring-sky-400/70">
-      <header className="flex items-center gap-[9px] mt-0.5 mb-1.5">
+    <main ref={body} className="ys-hud-shell tray-card flex flex-col gap-2 p-2.5 text-xs text-white [&_button]:rounded-[10px] [&_button:hover]:bg-white/10 [&_button]:outline-none [&_button:focus-visible]:ring-2 [&_button:focus-visible]:ring-sky-400/70">
+      <header className="flex items-center gap-[9px] mt-0.5 mb-0.5">
         <img src={new URL("../../../src-tauri/icons/128x128.png",import.meta.url).href} alt="" className="size-[34px]"/>
         <div className="flex-1"><strong className="text-[15px] font-semibold leading-5">YeahShot</strong>
           <div className="text-slate-300 text-[11px] whitespace-nowrap">{s.private?"无痕模式 · 不留记录":"就绪"}</div>
@@ -103,7 +104,7 @@ function TrayMenuApp() {
       <div className="grid grid-cols-3 gap-1.5">
         {actions.map(([k, v, Icon, key]) => (
           <button
-            className="flex flex-col items-center gap-1 py-2 bg-white/5 border border-white/10"
+            className="flex flex-col items-center gap-0.5 py-1.5 bg-white/5 border border-white/10"
             key={k}
             onClick={() => run(k)}
           >
@@ -116,6 +117,19 @@ function TrayMenuApp() {
         ))}
       </div>
       {row()}
+      <button
+        className="flex h-8 items-center gap-2 border border-white/10 bg-white/[.065] px-2.5 text-xs"
+        onClick={() => run("board")}
+      >
+        <Layers size={14} className="text-sky-300" />
+        <span>画板</span>
+        {!!s.boardCount && (
+          <span className="rounded bg-sky-500/25 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
+            {s.boardCount}
+          </span>
+        )}
+        <small className="ml-auto text-slate-300">{s.keys.boardToggle || "Alt+B"}</small>
+      </button>
       {s.gif && (
         <button className="h-8 bg-red-400/10 text-red-300" onClick={() => run("gif")}>
           ● 停止 GIF 录制
@@ -132,7 +146,7 @@ function TrayMenuApp() {
       <button
         role="switch"
         aria-checked={s.private}
-        className="flex items-center gap-2 py-2 px-1.5 border-y border-white/10"
+        className="flex items-center gap-2 py-1.5 px-1.5 border-y border-white/10"
         onClick={() => run("private")}
       >
         <EyeOff size={15}/>无痕模式

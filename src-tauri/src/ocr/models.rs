@@ -379,13 +379,17 @@ pub async fn download_tier_models(
     let specs = tier.downloadable_files();
     let total_bytes: u64 = specs.iter().map(|s| s.size).sum();
 
+    let (eff_proxy, no_proxy) = crate::translate::resolve_effective_proxy(proxy_url);
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(60))
         .user_agent("YeahShot-OCR-Downloader/1.0");
-    if !proxy_url.trim().is_empty() {
-        let proxy = reqwest::Proxy::all(proxy_url.trim())
+    if !eff_proxy.is_empty() {
+        let mut proxy = reqwest::Proxy::all(&eff_proxy)
             .map_err(|e| format!("代理配置无效：{e}"))?;
+        if !no_proxy.is_empty() {
+            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&no_proxy));
+        }
         client_builder = client_builder.proxy(proxy);
     }
     let client = client_builder

@@ -152,15 +152,64 @@ export const StitchHudApp: React.FC = () => {
     const h = navigableHoles[idx];
     const holeCx = h.normX + h.normW * 0.5;
     const holeCy = h.normY + h.normH * 0.5;
-    const vpCx = status.vpNormX + status.vpNormW * 0.5;
-    const vpCy = status.vpNormY + status.vpNormH * 0.5;
-    const dx = holeCx - vpCx;
-    const dy = holeCy - vpCy;
-    const screensX = dx / Math.max(status.vpNormW, 0.02);
-    const screensY = dy / Math.max(status.vpNormH, 0.02);
+    const vpW = Math.max(status.vpNormW, 0.02);
+    const vpH = Math.max(status.vpNormH, 0.02);
+    const vpCx = status.vpNormX + vpW * 0.5;
+    const vpCy = status.vpNormY + vpH * 0.5;
+
+    // Non-overshooting target viewport center:
+    // Prefer keeping the viewport strictly inside the existing crop box (or stitched canvas)
+    // whenever doing so still covers the entire hole with an 8% inner clean margin, so
+    // patching a near-edge gap NEVER drags the user past the boundary to create new edge gaps!
+    const safeInsetX = h.normW < vpW * 0.8 ? vpW * 0.08 : 0;
+    const safeInsetY = h.normH < vpH * 0.8 ? vpH * 0.08 : 0;
+    const holeMinCx = h.normX + h.normW + safeInsetX - vpW * 0.5;
+    const holeMaxCx = h.normX - safeInsetX + vpW * 0.5;
+    const holeMinCy = h.normY + h.normH + safeInsetY - vpH * 0.5;
+    const holeMaxCy = h.normY - safeInsetY + vpH * 0.5;
+
+    const boundX0 = autoCrop && status.cropNormW > 0 ? status.cropNormX : 0;
+    const boundY0 = autoCrop && status.cropNormH > 0 ? status.cropNormY : 0;
+    const boundX1 = autoCrop && status.cropNormW > 0 ? status.cropNormX + status.cropNormW : 1;
+    const boundY1 = autoCrop && status.cropNormH > 0 ? status.cropNormY + status.cropNormH : 1;
+
+    const canvasMinCx = boundX0 + vpW * 0.5;
+    const canvasMaxCx = boundX1 - vpW * 0.5;
+    const canvasMinCy = boundY0 + vpH * 0.5;
+    const canvasMaxCy = boundY1 - vpH * 0.5;
+
+    let targetVpCx = holeCx;
+    if (canvasMinCx <= canvasMaxCx) {
+      const clampedToCanvas = Math.max(canvasMinCx, Math.min(canvasMaxCx, holeCx));
+      targetVpCx =
+        holeMinCx <= holeMaxCx
+          ? Math.max(holeMinCx, Math.min(holeMaxCx, clampedToCanvas))
+          : holeCx;
+    }
+    let targetVpCy = holeCy;
+    if (canvasMinCy <= canvasMaxCy) {
+      const clampedToCanvas = Math.max(canvasMinCy, Math.min(canvasMaxCy, holeCy));
+      targetVpCy =
+        holeMinCy <= holeMaxCy
+          ? Math.max(holeMinCy, Math.min(holeMaxCy, clampedToCanvas))
+          : holeCy;
+    }
+
+    const dx = targetVpCx - vpCx;
+    const dy = targetVpCy - vpCy;
+    const screensX = dx / vpW;
+    const screensY = dy / vpH;
     const distScreens = Math.hypot(screensX, screensY);
-    const aligned = Math.abs(screensX) <= 0.28 && Math.abs(screensY) <= 0.28;
-    // Map drag direction is opposite to the hole's offset from viewport center!
+
+    // Consider aligned as soon as the entire hole sits comfortably inside the viewport's inner clean zone
+    const holeCoveredInVp =
+      h.normX >= status.vpNormX + safeInsetX &&
+      h.normX + h.normW <= status.vpNormX + vpW - safeInsetX &&
+      h.normY >= status.vpNormY + safeInsetY &&
+      h.normY + h.normH <= status.vpNormY + vpH - safeInsetY;
+    const aligned = holeCoveredInVp || (Math.abs(screensX) <= 0.2 && Math.abs(screensY) <= 0.2);
+
+    // Map drag direction is opposite to the target offset from current viewport center!
     const { arrow, label } = computeDragCompass(-dx, -dy);
     return {
       holeIdx: idx,
@@ -178,7 +227,7 @@ export const StitchHudApp: React.FC = () => {
         ? "已对准缺口！停顿 0.5 秒或点「补拍」"
         : `${arrow} 按住${label}拖动约 ${Math.max(0.2, distScreens).toFixed(1)} 屏`,
     };
-  }, [isPan, status, lockedHoleIdx, navigableHoles]);
+  }, [isPan, autoCrop, status, lockedHoleIdx, navigableHoles]);
 
   // Sync outer viewfinder edge beacon on `stitch-frame` window
   useEffect(() => {

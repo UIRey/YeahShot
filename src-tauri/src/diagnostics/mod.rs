@@ -127,6 +127,9 @@ pub fn export_diagnostic_report(settings: &AppSettings, warnings: &[String]) -> 
     report.push_str(&format!("OCR 空闲卸载: {}s\n", settings.ocr_idle_unload_secs));
     report.push_str(&format!("热键冲突警告: {:?}\n", warnings));
 
+    report.push_str("\n--- 截图核心链路耗时统计 (脱敏) ---\n");
+    report.push_str(&capture::perf::format_diagnostic_section());
+
     report.push_str("\n--- 最近脱敏运行日志 (最多 250 行) ---\n");
     report.push_str(&recent_logs);
     report.push('\n');

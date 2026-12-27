@@ -2,9 +2,9 @@ use super::{rgb_diff, RawBox};
 
 // Repeated vertical gutters identify image grids even when a thumbnail itself
 // contains an entire dashboard. Detect these independently of gradient scores.
-pub(super) fn detect(p: &[u8], w: usize, h: usize, active: &dyn Fn() -> bool) -> Vec<RawBox> {
+pub(super) fn detect(p: &[u8], stride: usize, w: usize, h: usize, active: &dyn Fn() -> bool) -> Vec<RawBox> {
     let rgb = |x: usize, y: usize| {
-        let i = (y * w + x) * 4;
+        let i = (y * stride + x) * 4;
         [p[i], p[i + 1], p[i + 2]]
     };
     // Sample flat backgrounds rather than assuming white. A viewer can have
@@ -34,7 +34,16 @@ pub(super) fn detect(p: &[u8], w: usize, h: usize, active: &dyn Fn() -> bool) ->
             continue;
         }
         sampled.push(bg);
-        let flat = |x, y| rgb_diff(rgb(x, y), bg) <= 4;
+        let flat = |x: usize, y: usize| {
+            // rgb_diff <= 4 requires the largest channel delta to be <= 7.
+            let i = (y * stride + x) * 4;
+            let dr = p[i].abs_diff(bg[0]);
+            if dr > 7 { return false; }
+            let dg = p[i+1].abs_diff(bg[1]);
+            if dg > 7 { return false; }
+            let db = p[i+2].abs_diff(bg[2]);
+            db <= 7 && (dr + dg + db) / 3 + dr.max(dg).max(db) < 10
+        };
         let mut votes = vec![0usize; w];
         for y in (0..h).step_by(step) {
             if !active() {

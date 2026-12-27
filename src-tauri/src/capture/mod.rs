@@ -7,6 +7,7 @@ mod direct;
 mod pixels;
 use compose::RawMonitorCapture;
 pub mod hotkey_hook;
+pub mod perf;
 pub mod visual_regions;
 pub mod windows_snap;
 
@@ -153,7 +154,13 @@ pub fn get_cursor_and_lbutton() -> (i32, i32, bool) {
     (0, 0, false)
 }
 
+pub fn invalidate_monitor_cache() {
+    #[cfg(windows)]
+    direct::invalidate_cache();
+}
+
 pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
+    invalidate_monitor_cache();
     let monitors = Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
     let mut out = Vec::with_capacity(monitors.len());
     for m in monitors {
@@ -181,6 +188,10 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
 
 pub struct VirtualDesktopCapture {
     pub single_read: bool,
+    pub monitor_cache_hit: bool,
+    pub monitor_layout_us: u64,
+    pub pixels_frozen_us: u64,
+    pub base_windows_us: u64,
     pub frame: Arc<CapturedFrame>,
     pub cursor_x: i32,
     pub cursor_y: i32,
@@ -221,26 +232,48 @@ fn capture_separately(monitors: &[Monitor]) -> Vec<RawMonitorCapture> {
 /// Captures EVERY connected monitor and stitches them at their exact physical virtual-desktop
 /// coordinates into ONE seamless RGBA frame — eliminating cross-window broadcast glitches,
 /// duplicate toolbars, and enabling true cross-monitor drag selection!
+///
+/// Stage 3 Optimization: Freezes virtual-desktop pixels FIRST using the validated Win32 monitor
+/// topology cache, then captures lightweight window bounds synchronously after pixel freeze so
+/// transient menus/tooltips/game frames are frozen at hotkey press with <15ms latency.
 pub fn capture_virtual_desktop() -> Result<VirtualDesktopCapture, String> {
+    let started = std::time::Instant::now();
     let (cx, cy) = get_cursor_physical_pos();
-    let (global_windows, top_window_targets) = windows_snap::enumerate_visible_windows_fast();
-    let monitors = Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
-    if monitors.is_empty() {
-        return Err("No monitors detected".to_string());
-    }
 
     #[cfg(windows)]
-    let desktop = if std::env::var_os("YEAHSHOT_PER_MONITOR").is_none() {
-        direct::capture(&monitors)
+    let fast_desktop = if std::env::var_os("YEAHSHOT_PER_MONITOR").is_none() {
+        direct::capture_cached(started)
     } else {
         None
     };
     #[cfg(not(windows))]
-    let desktop: Option<(Vec<RawMonitorCapture>, Vec<u8>)> = None;
+    let fast_desktop: Option<(Vec<RawMonitorCapture>, Vec<u8>, bool, u64)> = None;
 
-    let (raw_list, unified) = match desktop {
-        Some((screens, pixels)) => (screens, Some(pixels)),
-        None => (capture_separately(&monitors), None),
+    let (raw_list, unified, monitor_cache_hit, monitor_layout_us) = match fast_desktop {
+        Some((screens, pixels, cache_hit, layout_us)) => {
+            (screens, Some(pixels), cache_hit, layout_us)
+        }
+        None => {
+            let monitors =
+                Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
+            if monitors.is_empty() {
+                return Err("No monitors detected".to_string());
+            }
+            let layout_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            #[cfg(windows)]
+            let desktop = if std::env::var_os("YEAHSHOT_PER_MONITOR").is_none() {
+                direct::capture(&monitors)
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let desktop: Option<(Vec<RawMonitorCapture>, Vec<u8>)> = None;
+
+            match desktop {
+                Some((screens, pixels)) => (screens, Some(pixels), false, layout_us),
+                None => (capture_separately(&monitors), None, false, layout_us),
+            }
+        }
     };
     if raw_list.is_empty() {
         return Err("Failed to capture any monitor".to_string());
@@ -281,6 +314,10 @@ pub fn capture_virtual_desktop() -> Result<VirtualDesktopCapture, String> {
 
     let single_read = unified.is_some();
     let canvas = unified.unwrap_or_else(|| compose::compose(raw_list, vd_x, vd_y, vd_w, vd_h));
+    let pixels_frozen_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
+    // Synchronously snapshot lightweight top-level & known child window bounds immediately AFTER pixel freeze
+    let (global_windows, top_window_targets) = windows_snap::enumerate_visible_windows_fast();
     let mut detected_windows: Vec<DetectedWindow> = global_windows
         .iter()
         .filter_map(|w| w.clip_to_monitor(vd_x, vd_y, vd_w, vd_h))
@@ -304,6 +341,7 @@ pub fn capture_virtual_desktop() -> Result<VirtualDesktopCapture, String> {
         });
     }
     detected_windows = windows_snap::dedupe_detected_regions(detected_windows, 6);
+    let base_windows_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
     let id = NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed);
     let frame = Arc::new(CapturedFrame {
@@ -322,6 +360,10 @@ pub fn capture_virtual_desktop() -> Result<VirtualDesktopCapture, String> {
 
     Ok(VirtualDesktopCapture {
         single_read,
+        monitor_cache_hit,
+        monitor_layout_us,
+        pixels_frozen_us,
+        base_windows_us,
         frame,
         cursor_x: rel_cx,
         cursor_y: rel_cy,
@@ -511,41 +553,62 @@ fn capture_gdi_into(
 /// such as YeahShot's own translation/Big Bang/annotation overlay!) for nested `Alt+F1` capture.
 pub fn capture_virtual_desktop_including_layered() -> Result<VirtualDesktopCapture, String> {
     let (cx, cy) = get_cursor_physical_pos();
-    let monitors = Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
-    if monitors.is_empty() {
-        return Err("No monitors detected".to_string());
-    }
-
     let mut vd_x = i32::MAX;
     let mut vd_y = i32::MAX;
     let mut vd_right = i32::MIN;
     let mut vd_bottom = i32::MIN;
     let mut primary_scale = 1.0f32;
-    let mut raw_mons = Vec::with_capacity(monitors.len());
+    let mut raw_mons = Vec::new();
+    let mut cache_hit = false;
 
-    for m in &monitors {
-        let mx = m.x().unwrap_or(0);
-        let my = m.y().unwrap_or(0);
-        let mw = m.width().unwrap_or(0);
-        let mh = m.height().unwrap_or(0);
-        if mw == 0 || mh == 0 {
-            continue;
+    #[cfg(windows)]
+    if let Some((cached, _bounds, hit)) = direct::cached_screens() {
+        cache_hit = hit;
+        for m in cached {
+            if m.w == 0 || m.h == 0 {
+                continue;
+            }
+            if m.is_primary {
+                primary_scale = m.scale;
+            }
+            vd_x = vd_x.min(m.x);
+            vd_y = vd_y.min(m.y);
+            vd_right = vd_right.max(m.x + m.w as i32);
+            vd_bottom = vd_bottom.max(m.y + m.h as i32);
+            raw_mons.push((m.x, m.y, m.w, m.h, m.scale, m.is_primary));
         }
-        let scale = m.scale_factor().unwrap_or(1.0);
-        let is_primary = m.is_primary().unwrap_or(false);
-        if is_primary {
-            primary_scale = scale;
+    }
+
+    if raw_mons.is_empty() {
+        let monitors = Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
+        if monitors.is_empty() {
+            return Err("No monitors detected".to_string());
         }
-        vd_x = vd_x.min(mx);
-        vd_y = vd_y.min(my);
-        vd_right = vd_right.max(mx + mw as i32);
-        vd_bottom = vd_bottom.max(my + mh as i32);
-        raw_mons.push((mx, my, mw, mh, scale, is_primary));
+        for m in &monitors {
+            let mx = m.x().unwrap_or(0);
+            let my = m.y().unwrap_or(0);
+            let mw = m.width().unwrap_or(0);
+            let mh = m.height().unwrap_or(0);
+            if mw == 0 || mh == 0 {
+                continue;
+            }
+            let scale = m.scale_factor().unwrap_or(1.0);
+            let is_primary = m.is_primary().unwrap_or(false);
+            if is_primary {
+                primary_scale = scale;
+            }
+            vd_x = vd_x.min(mx);
+            vd_y = vd_y.min(my);
+            vd_right = vd_right.max(mx + mw as i32);
+            vd_bottom = vd_bottom.max(my + mh as i32);
+            raw_mons.push((mx, my, mw, mh, scale, is_primary));
+        }
     }
 
     if raw_mons.is_empty() {
         return Err("No valid monitors for nested capture".to_string());
     }
+    let _ = cache_hit;
 
     let vd_w = (vd_right - vd_x).max(1) as u32;
     let vd_h = (vd_bottom - vd_y).max(1) as u32;
@@ -603,6 +666,10 @@ pub fn capture_virtual_desktop_including_layered() -> Result<VirtualDesktopCaptu
 
     Ok(VirtualDesktopCapture {
         single_read: cfg!(windows),
+        monitor_cache_hit: false,
+        monitor_layout_us: 0,
+        pixels_frozen_us: 0,
+        base_windows_us: 0,
         frame,
         cursor_x: rel_cx,
         cursor_y: rel_cy,

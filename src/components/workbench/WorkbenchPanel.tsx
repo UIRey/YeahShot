@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { PROMPT_TEMPLATES } from "@/lib/providers";
 import type { ClipboardSnapshotDto, WorkbenchTranslateResult } from "@/lib/types";
+import { captureDataTransferSync, resolveDropPayloads } from "@/windows/staged/boardDrop";
 
 export interface WorkbenchDraft {
   targetLang: string;
@@ -227,10 +228,57 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      readFileAsDataUrl(file);
-    }
+    const captured = captureDataTransferSync(e.dataTransfer);
+    void (async () => {
+      try {
+        const { payloads } = await resolveDropPayloads(captured);
+        if (!payloads.length) {
+          setErrorMsg("未识别到可翻译的图片、网页图或文字内容");
+          return;
+        }
+        const first = payloads[0];
+        if (first.type === "media") {
+          const mime = first.mime || "image/png";
+          await runImageBase64Translate(
+            `data:${mime};base64,${first.base64}`,
+            first.name || "拖入图片",
+          );
+          return;
+        }
+        if (first.type === "url") {
+          setBusy(true);
+          setErrorMsg(null);
+          try {
+            const dataUrl = await invoke<string | null>("fetch_remote_image_data_url", {
+              url: first.url,
+              referer: first.referer ?? null,
+            });
+            if (dataUrl) {
+              await runImageBase64Translate(dataUrl, first.alt || "网页图片");
+              return;
+            }
+          } catch (err) {
+            setErrorMsg(String(err));
+            setBusy(false);
+            return;
+          }
+          // Non-image URL: populate as text and translate cleanly
+          setImagePreviewUrl(null);
+          setImageLabel("");
+          setInputText(first.url);
+          await runTextTranslate(first.url);
+          return;
+        }
+        if (first.type === "text" && first.text.trim()) {
+          setImagePreviewUrl(null);
+          setImageLabel("");
+          setInputText(first.text);
+          await runTextTranslate(first.text);
+        }
+      } catch (err) {
+        setErrorMsg(String(err));
+      }
+    })();
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {

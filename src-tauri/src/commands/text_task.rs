@@ -633,6 +633,21 @@ pub async fn start_text_task(
     .await
 }
 
+pub async fn start_from_rgba(
+    app: &AppHandle,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    translate: bool,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    state.text.latest.store(id, Ordering::Release);
+    let (cx, cy) = crate::capture::get_cursor_physical_pos();
+    let area = Area(cx, cy, width, height, layout());
+    handoff(app, id, None, None, false, translate, area, rgba, None).await
+}
+
 async fn handoff(
     app: &AppHandle,
     id: u64,

@@ -20,9 +20,10 @@ const rows=[
 export const invoke=async(cmd,args)=>{
  if(cmd==='start_capture'||cmd==='capture_hotkey')window.routes.push([cmd,args.mode])
  if(cmd==='capture_hotkey')window.captureCount=(window.captureCount||0)+1
- if(cmd==='get_settings')return {modelProfiles:[],providerId:'builtin_free',vlmProviderId:'',hotkeys:{screenshotCapture:'F1',nestedCapture:'Alt+F1',repeatTranslate:''},glassTier:'L1',screenshotDir:'',paperPins:true,apiBaseUrl:'',apiModel:'',vlmModel:'',vlmBaseUrl:'',proxyUrl:''}
+ if(cmd==='get_settings')return {activeProfileId:"",targetLang:"auto",promptTemplateId:"general",customPrompt:"",vlmMaxEdgePx:1280,historyMaxMb:200,historyRetentionDays:30,imageFormat:"png",imageQuality:92,ocrTier:"fast",ocrIdleUnloadSecs:180,modelProfiles:[],providerId:'builtin_free',vlmProviderId:'',hotkeys:{screenshotCapture:'F1',nestedCapture:'Alt+F1',repeatTranslate:''},glassTier:'L1',screenshotDir:'',paperPins:true,apiBaseUrl:'',apiModel:'',vlmModel:'',vlmBaseUrl:'',proxyUrl:''}
  if(cmd==='get_hotkey_warnings'||cmd==='get_monitors_info')return []
- if(cmd==='take_tab')return "clipboard"
+ if(cmd==='take_tab')return null
+ if(cmd==='get_board_state')return {items:[],groups:[],viewport:{panX:0,panY:0,zoom:1},incognito:false}
  if(cmd==='panel_action')return {enabled:true}
  if(cmd==='list_clipboard_entries')return rows.map(([kind,text],i)=>({kind,text,id:i+"",pinned:i===0}))
  if(cmd==='clipboard_action')window.lastAction=args.action
@@ -35,16 +36,18 @@ import {SettingsApp} from "./SettingsApp"
 import {GifHudApp} from "@/windows/gif/GifHudApp"
 import {StitchHudApp} from "@/windows/stitch/StitchHudApp"
 import {createRoot} from "react-dom/client"
+import {ClipboardPanel as FullClipboard} from "@/components/clipboard/ClipboardPanel"
 import {chooseAppearance} from "@/lib/appearance"
 const wait=()=>new Promise(r=>setTimeout(r,160))
 const check=(cond,msg)=>{if(!cond)throw Error(msg)}
-const click=label=>[...document.querySelectorAll("button")].find(b=>b.textContent.trim()===label).click()
+const click=label=>{const btn=[...document.querySelectorAll("button")].find(b=>b.textContent.trim()===label);check(btn,"missing "+label+" "+(window.problem||document.body.innerText.slice(-120)));btn.click()}
 ;(async()=>{
- window.routes=[]
- window.__TAURI_INTERNALS__={invoke:async()=>null};
+ window.addEventListener("error",e=>window.problem=e.message);window.routes=[]
+ window.__TAURI_INTERNALS__={invoke:async()=>null,metadata:{currentWindow:{label:"settings"},currentWebview:{label:"settings",windowLabel:"settings"}},transformCallback:()=>0};
  const root=createRoot(document.querySelector('#root'));root.render(<SettingsApp/>)
  await wait();await wait()
- click("通用设置");await wait()
+ click("截图");await wait();check(JSON.stringify(window.routes.pop())==='["start_capture","screenshot"]',"board capture");
+ click("设置");await wait();await wait();await wait();click("通用设置");await wait()
  const buttons=[...document.querySelectorAll('button')]
  const unset=buttons.find(b=>b.textContent.trim()==='未设置')
  check(unset && unset.offsetHeight===buttons.find(b=>b.textContent.trim()==='F1').offsetHeight,'empty shortcut sizing')
@@ -58,11 +61,7 @@ const click=label=>[...document.querySelectorAll("button")].find(b=>b.textConten
  window.dispatchEvent(new KeyboardEvent('keydown',{key:'F1'}))
  check(window.captureCount===1,'recording must not capture')
  unset.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await wait()
- click("工作台");await wait()
- const shot=[...document.querySelectorAll('button')].find(b=>b.querySelector('kbd')?.textContent.trim()==='F1')
- shot.click();await wait()
- check(JSON.stringify(window.routes[1])==='["start_capture","screenshot"]','button must hide settings')
- click("通用设置");await wait()
+ // The unified workspace replaced the old workbench launcher.
  for(const mode of ["浅色","深色","自动"]){
    click(mode);await wait()
    check(window.lastLight===(document.documentElement.dataset.theme==='light'),'caption theme')
@@ -70,14 +69,14 @@ const click=label=>[...document.querySelectorAll("button")].find(b=>b.textConten
    check(document.documentElement.dataset.theme===(mode==="浅色"||mode==="自动"&&matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"),mode)
  }
  chooseAppearance(location.hash==="#dark"?"dark":"light")
- click("剪贴板");await wait();await wait()
+ root.render(<main className="ys-settings h-screen flex flex-col p-5"><FullClipboard canRelease={{current:false}}/></main>);await wait();await wait();await Promise.all([...document.images].map(img=>img.decode().catch(()=>{})));await wait()
  const cards=[...document.querySelectorAll(".clip-card")]
  check(cards.length===8,"missing cards "+cards.length)
  const boxes=cards.map(n=>n.getBoundingClientRect())
  check(boxes[1].left>boxes[0].left,"single column")
  for(let i=0;i<boxes.length;i++)for(let j=i+1;j<boxes.length;j++){
    const a=boxes[i],b=boxes[j]
-   check(a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top,"overlap "+i+" "+j)
+   check(a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top,"overlap "+i+" "+j+" "+JSON.stringify([a,b]))
  }
  const first=cards[0]
  first.querySelector('.clip-body').focus()
@@ -126,7 +125,7 @@ try {
       loader: "tsx",
       resolveDir: path.resolve("src/windows/settings"),
     },
-    alias: {"@/components/clipboard/ClipboardPanel":path.join(dir,"panel.tsx"),...Object.fromEntries(
+    alias: {"@":path.resolve("src"),"@/components/clipboard/ClipboardPanel":path.join(dir,"panel.tsx"),...Object.fromEntries(
       ["api/core", "api/event", "plugin-dialog"].map((n) => [
         "@tauri-apps/" + n,
         path.join(dir, "mock.js"),
@@ -160,7 +159,7 @@ try {
         "--user-data-dir=" + path.join(dir, "profile"),
         "--window-size=960,730",
         "--hide-scrollbars",
-        "--virtual-time-budget=5600",
+        "--virtual-time-budget=8500",
         preview
           ? "--screenshot=" +
             path.resolve("release/YeahShot-" + variant + ".png")

@@ -36,7 +36,10 @@ pub(crate) fn navigate_settings(app: &AppHandle, tab: String) {
     let _ = app.emit_to("settings", "navigate-tab", ());
 }
 pub(crate) fn remember_tab(tab: String) {
-    if matches!(tab.as_str(),"clipboard"|"history"|"model"|"general") {
+    if matches!(
+        tab.as_str(),
+        "board" | "home" | "clipboard" | "history" | "favorites" | "model" | "general"
+    ) {
         TAB.lock().get_or_insert(tab);
     }
 }
@@ -137,6 +140,7 @@ fn select_tray_action(app: &AppHandle) -> windows::core::Result<Option<&'static 
         ("history", "历史记录".into()),
         ("home", "工作台".into()),
         ("clipboard", "剪贴板".into()),
+        ("board", format!("画板\t{}", k.board_toggle)),
     ];
     if commands::gif_active(&state) {
         rows.push(("gif", "停止 GIF 录制".into()));
@@ -330,7 +334,11 @@ pub async fn panel_action(
     if !matches!(window.label(), "tray-menu" | "clipboard-popup" | "settings") {
         return Err("不支持此窗口".into());
     }
-    if window.label() != "tray-menu" && !matches!(action.as_str(), "state" | "close" | "clipboard")
+    if window.label() != "tray-menu"
+        && !matches!(
+            action.as_str(),
+            "state" | "close" | "clipboard" | "enable_clipboard"
+        )
     {
         return Err("不支持此操作".into());
     }
@@ -339,12 +347,22 @@ pub async fn panel_action(
 
 async fn dispatch(app: AppHandle, action: String, source: Option<tauri::WebviewWindow>) -> Result<serde_json::Value, String> {
     let state = app.state::<AppState>();
-    if action == "state" || action == "private" {
+    if action == "state" || action == "private" || action == "enable_clipboard" {
         if action == "private" {
             {
                 let mut s = state.settings.write();
                 let mut next = s.clone();
                 next.incognito_mode = !next.incognito_mode;
+                storage::save_settings(&next)?;
+                *s = next;
+            }
+            state.switch_board_mode(&app);
+            let _ = app.emit("settings-updated", ());
+        } else if action == "enable_clipboard" {
+            {
+                let mut s = state.settings.write();
+                let mut next = s.clone();
+                next.clipboard_history_enabled = true;
                 storage::save_settings(&next)?;
                 *s = next;
             }
@@ -365,8 +383,9 @@ async fn dispatch(app: AppHandle, action: String, source: Option<tauri::WebviewW
                 "YeahShot · 截图与翻译助手"
             }));
         }
+        let board_count = state.board_for(s.incognito_mode).count(s.incognito_mode);
         return Ok(
-            serde_json::json!({"keys":s.hotkeys,"private":s.incognito_mode,"enabled":s.clipboard_history_enabled,"gif":commands::gif_active(&state),"pins":pins,"hidden":HIDDEN.load(SeqCst)}),
+            serde_json::json!({"keys":s.hotkeys,"private":s.incognito_mode,"enabled":s.clipboard_history_enabled,"gif":commands::gif_active(&state),"pins":pins,"hidden":HIDDEN.load(SeqCst),"boardCount":board_count}),
         );
     }
     if let Some(window) = source.filter(|w| matches!(w.label(), "tray-menu" | "clipboard-popup")) {
@@ -376,8 +395,14 @@ async fn dispatch(app: AppHandle, action: String, source: Option<tauri::WebviewW
         "home" | "history" | "general" | "clipboard" => {
             navigate_settings(&app, action);
         }
+        "board" => crate::board::open_board_window(&app, true),
         "workbench" => commands::trigger_clipboard_workbench(&app),
-        "quit" => app.exit(0),
+        "quit" => {
+            let _ = state
+                .history
+                .flush_pending(std::time::Duration::from_secs(5));
+            app.exit(0);
+        }
         "gif" => {
             let _ = commands::stop_gif_recording(app.clone(), app.state());
         }
@@ -405,9 +430,7 @@ async fn dispatch(app: AppHandle, action: String, source: Option<tauri::WebviewW
         }
         "folder" => {
             let dir = state.settings.read().screenshot_dir.clone();
-            if std::path::Path::new(&dir).is_dir() {
-                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
-            }
+            let _ = crate::platform::open_directory(std::path::Path::new(&dir));
         }
         "screenshot" | "translate" | "color_picker" | "ocr" | "delay" => {
             if action == "delay" {

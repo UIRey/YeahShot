@@ -6,9 +6,11 @@ import { PhysicalSize } from "@tauri-apps/api/dpi";
 import {
   Check,
   Copy,
+  Download,
   Eye,
   EyeOff,
   Ghost,
+  Layers,
   RotateCcw,
   X,
 } from "lucide-react";
@@ -138,9 +140,14 @@ export const PinApp: React.FC = () => {
     pixels.current=null
   },[pin?.id])
 
-  const flashTip = (msg: string) => {
+  const tipTimerRef = useRef<number | null>(null);
+  const flashTip = (msg: string, ms = 1100) => {
     setCopiedTip(msg);
-    window.setTimeout(() => setCopiedTip(null), 900);
+    if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+    tipTimerRef.current = window.setTimeout(() => {
+      tipTimerRef.current = null;
+      setCopiedTip(null);
+    }, ms);
   };
 
   const applyZoom = async (nextZoom: number) => {
@@ -214,7 +221,29 @@ export const PinApp: React.FC = () => {
   const toggleClickThrough = async () => {
     const next = !clickThrough;
     setClickThrough(next);
+    if (next) {
+      setHovered(false);
+      flashTip("已开启穿透 · 右下角托盘菜单点「恢复交互」可关闭", 2600);
+    }
     await invoke("set_pin_click_through", { ignore: next });
+  };
+
+  const handleSendToBoard = async () => {
+    try {
+      await invoke("send_pin_to_board");
+      flashTip("已加入画板", 1400);
+    } catch (err) {
+      flashTip(String(err), 1800);
+    }
+  };
+
+  const handleSavePin = async () => {
+    try {
+      await invoke("save_pin_image", { customPath: null });
+      flashTip("已保存到默认目录", 1400);
+    } catch (err) {
+      flashTip(String(err), 1800);
+    }
   };
 
   if (!pin) {
@@ -239,15 +268,26 @@ export const PinApp: React.FC = () => {
       >
         <div className="flex items-center justify-between">
           <span className="font-mono text-base font-bold tracking-tight">{info.hex}</span>
-          <button
-            type="button"
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={() => void invoke("close_pin_window")}
-            className="rounded-full bg-black/15 p-1 transition hover:bg-black/30"
-            title="关闭色卡 (Esc / 中键)"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => void handleSendToBoard()}
+              className="rounded-full bg-black/15 p-1 transition hover:bg-black/30"
+              title="收进画板"
+            >
+              <Layers className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => void invoke("close_pin_window")}
+              className="rounded-full bg-black/15 p-1 transition hover:bg-black/30"
+              title="关闭色卡 (Esc / 中键)"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
 
         <div className="space-y-1 font-mono text-[11px] opacity-90">
@@ -346,6 +386,24 @@ export const PinApp: React.FC = () => {
             title="复制内容 (Ctrl+C)"
           >
             <Copy className="h-3 w-3" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleSendToBoard()}
+            className="shrink-0 rounded-full p-1 text-sky-300 hover:bg-white/15"
+            title="收进画板"
+          >
+            <Layers className="h-3 w-3" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleSavePin()}
+            className="shrink-0 rounded-full p-1 hover:bg-white/15"
+            title="保存到默认目录"
+          >
+            <Download className="h-3 w-3" />
           </button>
 
           <button

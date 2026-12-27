@@ -9,6 +9,7 @@ pub enum HookAction {
     RepeatTranslate,
     ClipboardTranslate,ClipboardHistory,
     NestedCapture,
+    ToggleBoard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,12 @@ pub fn set_recording_paused(paused: bool) {
             shared.clear_swallowed();
         }
     }
+}
+
+pub fn is_recording_paused() -> bool {
+    HOOK_SHARED
+        .get()
+        .is_some_and(|s| s.paused_for_recording.load(Ordering::SeqCst))
 }
 
 pub fn update_bindings(enabled: bool, bindings: Vec<HookBinding>) {

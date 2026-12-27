@@ -143,7 +143,7 @@ impl GifRecSession {
             frames: Vec::new(),
             handed_off: 0,
             live: None,
-            stream_requested: std::env::var("YEAHSHOT_STREAM_GIF").as_deref() == Ok("1"),
+            stream_requested: std::env::var("YEAHSHOT_STREAM_GIF").as_deref() != Ok("0"),
             elapsed_ms: 0,
             encode_progress: Arc::new(AtomicU8::new(0)),
             timeline:None,encoded_gif: None,

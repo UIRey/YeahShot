@@ -12,6 +12,13 @@ pub const REQUIRE_INTERIOR_HOLE: bool = true;
 pub const CROP_INSET_PX: usize = 3;
 /// Surrounding valid-pixel ring thickness (px) inspected before approving Push-Pull hole inpainting.
 pub const RING_WIDTH_PX: usize = 7;
+/// Maximum fraction of a side that edge-gap trimming may shave to cleanly eliminate static-UI
+/// or stepped-edge unrepaired holes without prompting whack-a-mole recaptures.
+const MAX_EDGE_HOLE_TRIM_FRAC: f64 = 0.14;
+/// Hard pixel cap per side for edge-gap trimming so deep interior holes are never discarded.
+const MAX_EDGE_HOLE_TRIM_PX: usize = 180;
+/// Minimum cumulative fraction of the initial clean crop rectangle that must be retained.
+const MIN_EDGE_TRIM_AREA_KEEP_FRAC: f64 = 0.82;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropRect {
@@ -393,8 +400,175 @@ pub(super) fn analyze_live(rgba: &[u8], filled: &[u8], pw: usize, ph: usize) -> 
     analyze_mask(rgba, filled, 1, pw, ph)
 }
 
+/// Shaves any newly-exposed border rim pixels (up to `max_px`) so an edge-trimmed crop
+/// rectangle continues to guarantee 0 invalid border pixels.
+fn shave_pixel_rim(mask: &[u8], valid: u8, pw: usize, r: &mut CropRect, max_px: usize) {
+    let mut sh = [0usize; 4];
+    loop {
+        let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
+        let row_dirty = |y: usize| (x0..x1).any(|x| mask[y * pw + x] != valid);
+        let col_dirty = |x: usize| (y0..y1).any(|y| mask[y * pw + x] != valid);
+        if r.h > 64 && sh[0] < max_px && row_dirty(y0) {
+            r.y += 1;
+            r.h -= 1;
+            sh[0] += 1;
+        } else if r.h > 64 && sh[1] < max_px && row_dirty(y1 - 1) {
+            r.h -= 1;
+            sh[1] += 1;
+        } else if r.w > 64 && sh[2] < max_px && col_dirty(x0) {
+            r.x += 1;
+            r.w -= 1;
+            sh[2] += 1;
+        } else if r.w > 64 && sh[3] < max_px && col_dirty(x1 - 1) {
+            r.w -= 1;
+            sh[3] += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Eliminates unrepaired (`!repairable`) edge-band holes (such as floating map UI buttons or
+/// stepped-frame corner notches sitting just inside the auto-crop rim) by making small,
+/// bounded single-edge trims. Prevents the classic "patch an edge gap -> canvas grows ->
+/// spawns a new edge gap" whack-a-mole cycle while leaving deep interior holes intact!
+fn trim_edge_unrepaired_holes(
+    mask: &[u8],
+    valid: u8,
+    pw: usize,
+    rect: &mut CropRect,
+    holes: &mut Vec<HoleInfo>,
+) {
+    let orig = *rect;
+    let orig_area = (orig.w * orig.h) as f64;
+    if orig.w < 160 || orig.h < 160 || orig_area <= 0.0 {
+        return;
+    }
+    let max_w_trim = ((orig.w as f64 * MAX_EDGE_HOLE_TRIM_FRAC).round() as usize)
+        .min(MAX_EDGE_HOLE_TRIM_PX);
+    let max_h_trim = ((orig.h as f64 * MAX_EDGE_HOLE_TRIM_FRAC).round() as usize)
+        .min(MAX_EDGE_HOLE_TRIM_PX);
+
+    for _ in 0..8 {
+        let unrepaired: Vec<HoleInfo> = holes
+            .iter()
+            .copied()
+            .filter(|h| !h.repairable)
+            .collect();
+        if unrepaired.is_empty() {
+            break;
+        }
+
+        let mut best: Option<(CropRect, usize, usize)> = None; // (cand_rect, removed_cnt, area)
+        let r = *rect;
+        let orig_x1 = orig.x + orig.w;
+        let orig_y1 = orig.y + orig.h;
+
+        for h in &unrepaired {
+            let candidates = [
+                // 0: trim left edge past h.x1
+                {
+                    let nx = (h.x1 + 1 + CROP_INSET_PX).min(r.x + r.w);
+                    if nx > r.x && nx.saturating_sub(orig.x) <= max_w_trim {
+                        let nw = (r.x + r.w).saturating_sub(nx);
+                        (nw >= 64).then_some(CropRect { x: nx, y: r.y, w: nw, h: r.h })
+                    } else {
+                        None
+                    }
+                },
+                // 1: trim right edge before h.x0
+                {
+                    let nx1 = h.x0.saturating_sub(CROP_INSET_PX);
+                    if nx1 > r.x && nx1 < r.x + r.w && orig_x1.saturating_sub(nx1) <= max_w_trim {
+                        let nw = nx1 - r.x;
+                        (nw >= 64).then_some(CropRect { x: r.x, y: r.y, w: nw, h: r.h })
+                    } else {
+                        None
+                    }
+                },
+                // 2: trim top edge past h.y1
+                {
+                    let ny = (h.y1 + 1 + CROP_INSET_PX).min(r.y + r.h);
+                    if ny > r.y && ny.saturating_sub(orig.y) <= max_h_trim {
+                        let nh = (r.y + r.h).saturating_sub(ny);
+                        (nh >= 64).then_some(CropRect { x: r.x, y: ny, w: r.w, h: nh })
+                    } else {
+                        None
+                    }
+                },
+                // 3: trim bottom edge before h.y0
+                {
+                    let ny1 = h.y0.saturating_sub(CROP_INSET_PX);
+                    if ny1 > r.y && ny1 < r.y + r.h && orig_y1.saturating_sub(ny1) <= max_h_trim {
+                        let nh = ny1 - r.y;
+                        (nh >= 64).then_some(CropRect { x: r.x, y: r.y, w: r.w, h: nh })
+                    } else {
+                        None
+                    }
+                },
+            ];
+
+            for mut cand in candidates.into_iter().flatten() {
+                shave_pixel_rim(mask, valid, pw, &mut cand, 16);
+                let left_used = cand.x.saturating_sub(orig.x);
+                let right_used = orig_x1.saturating_sub(cand.x + cand.w);
+                let top_used = cand.y.saturating_sub(orig.y);
+                let bottom_used = orig_y1.saturating_sub(cand.y + cand.h);
+                if left_used > max_w_trim
+                    || right_used > max_w_trim
+                    || top_used > max_h_trim
+                    || bottom_used > max_h_trim
+                {
+                    continue;
+                }
+                let area = cand.w * cand.h;
+                if (area as f64) < orig_area * MIN_EDGE_TRIM_AREA_KEEP_FRAC {
+                    continue;
+                }
+                let cx1 = cand.x + cand.w;
+                let cy1 = cand.y + cand.h;
+                let removed = unrepaired
+                    .iter()
+                    .filter(|u| u.x1 < cand.x || u.x0 >= cx1 || u.y1 < cand.y || u.y0 >= cy1)
+                    .count();
+                if removed == 0 {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((_, best_rem, best_area)) => {
+                        area > best_area || (area == best_area && removed > best_rem)
+                    }
+                };
+                if better {
+                    best = Some((cand, removed, area));
+                }
+            }
+        }
+
+        let Some((next_rect, _, _)) = best else {
+            break;
+        };
+        *rect = next_rect;
+        let rx0 = rect.x;
+        let ry0 = rect.y;
+        let rx1 = rect.x + rect.w;
+        let ry1 = rect.y + rect.h;
+        holes.retain_mut(|h| {
+            if h.x1 < rx0 || h.x0 >= rx1 || h.y1 < ry0 || h.y0 >= ry1 {
+                return false;
+            }
+            h.x0 = h.x0.max(rx0);
+            h.y0 = h.y0.max(ry0);
+            h.x1 = h.x1.min(rx1.saturating_sub(1));
+            h.y1 = h.y1.min(ry1.saturating_sub(1));
+            true
+        });
+    }
+}
+
 fn analyze_mask(rgba: &[u8], mask: &[u8], valid: u8, pw: usize, ph: usize) -> Option<CropAnalysis> {
-    let CropGrid { rect, w, h, labels, components: comps } = crop_components(mask, valid, pw, ph)?;
+    let CropGrid { mut rect, w, h, labels, components: comps } = crop_components(mask, valid, pw, ph)?;
 
     let rx0 = rect.x;
     let ry0 = rect.y;
@@ -445,6 +619,15 @@ fn analyze_mask(rgba: &[u8], mask: &[u8], valid: u8, pw: usize, ph: usize) -> Op
             repairable,
         });
     }
+
+    // Trim near-edge unrepaired gaps cleanly so floating edge UI or frame-rim notches never
+    // trap the user in an endless "patch edge gap -> create new edge gap" loop.
+    trim_edge_unrepaired_holes(mask, valid, pw, &mut rect, &mut holes);
+
+    let rx0 = rect.x;
+    let ry0 = rect.y;
+    let rx1 = rect.x + rect.w;
+    let ry1 = rect.y + rect.h;
 
     let mut bad_in_rect = 0usize;
     for y in ry0..ry1 {
@@ -1277,4 +1460,65 @@ fn test_auto_crop_guards_against_l_shape_collapse() {
     assert_eq!(ow, pw as u32);
     assert_eq!(oh, ph as u32);
     assert_eq!(metrics.retained_area_pct, 100.0);
+}
+
+#[test]
+fn edge_band_unrepaired_gaps_are_trimmed_cleanly_while_deep_interior_holes_remain() {
+    // High-gradient map grid everywhere so every hole is `!repairable` (roads/text).
+    let (pw, ph) = (1400usize, 900usize);
+    let mut rgba = vec![245u8; pw * ph * 4];
+    for y in 0..ph {
+        for x in 0..pw {
+            let o = (y * pw + x) * 4;
+            if (x % 12 < 3) || (y % 14 < 3) {
+                rgba[o] = 28;
+                rgba[o + 1] = 34;
+                rgba[o + 2] = 44;
+            }
+            rgba[o + 3] = 255;
+        }
+    }
+    let mut invalid = vec![0u8; pw * ph];
+    let mark_hole = |inv: &mut [u8], x0: usize, y0: usize, x1: usize, y1: usize| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                inv[y * pw + x] = 1;
+            }
+        }
+    };
+
+    // Edge Gap 1: floating zoom-button cutout 16px inside the right rim (44x80)
+    mark_hole(&mut invalid, 1336, 720, 1380, 800);
+    // Edge Gap 2: top-left floating search pill 12px inside the top rim (76x36)
+    mark_hole(&mut invalid, 120, 16, 196, 52);
+
+    let analysis = analyze_crop_and_holes(&rgba, &invalid, pw, ph).expect("analysis should succeed");
+    // Both edge-band static-UI gaps MUST be cleanly trimmed away, leaving 0 unrepaired holes!
+    assert_eq!(
+        analysis.holes.iter().filter(|h| !h.repairable).count(),
+        0,
+        "Edge-band unrepaired gaps should be cleanly trimmed instead of triggering whack-a-mole"
+    );
+    assert!(analysis.rect.x + analysis.rect.w <= 1336);
+    assert!(analysis.rect.y >= 52);
+    assert!(
+        analysis.retained_area_pct >= 84.0,
+        "Trimming edge gaps should retain >= 84% of canvas, got {:.1}%",
+        analysis.retained_area_pct
+    );
+
+    let (_ow, _oh, _out, metrics) =
+        apply_auto_crop_and_inpaint(&rgba, &invalid, pw, ph, true, false);
+    assert_eq!(metrics.border_invalid_px, 0);
+    assert_eq!(metrics.unrepaired_hole_px, 0);
+
+    // Now add a DEEP interior gap at the center (660..710, 420..470) — MUST remain reported for patching!
+    mark_hole(&mut invalid, 660, 420, 710, 470);
+    let analysis_deep =
+        analyze_crop_and_holes(&rgba, &invalid, pw, ph).expect("analysis should succeed");
+    assert_eq!(
+        analysis_deep.holes.iter().filter(|h| !h.repairable).count(),
+        1,
+        "Deep interior road/text hole must stay reported while edge gaps stay trimmed"
+    );
 }

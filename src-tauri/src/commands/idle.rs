@@ -83,6 +83,7 @@ pub struct IdleWindows {
     settings_delay: Option<Duration>,
     overlay_delay: Option<Duration>,
     previous_overlay_hide: Mutex<Option<std::time::Instant>>,
+    overlay_burst_count: std::sync::atomic::AtomicU32,
     settings: Mutex<Gate<()>>,
     overlay: Mutex<Gate<Capture>>,
     draft: Mutex<Option<serde_json::Value>>,
@@ -128,19 +129,41 @@ impl IdleWindows {
 
 // Record only lifecycle metadata. Never log IPC payloads, text or images.
 fn log_idle(label: &str, reason: &str) {
-    use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
-    let mut counters = PROCESS_MEMORY_COUNTERS::default();
-    let bytes = std::mem::size_of_val(&counters) as u32;
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, bytes) };
-    let memory = if ok.as_bool() {
-        format!(
-            ", host working set={} MiB",
-            counters.WorkingSetSize / 1048576
-        )
-    } else {
-        String::new()
-    };
+    let memory = crate::platform::current_process_working_set_mib()
+        .map(|mib| format!(", host working set={mib} MiB"))
+        .unwrap_or_default();
     crate::diagnostics::append_log("DEBUG", &format!("Idle {label}: {reason}{memory}"));
+}
+
+/// Computes graded warm-retention duration for the overlay WebView shell
+/// (frozen multi-MB pixel buffers are already released immediately at 0s on hide):
+/// - First screenshot after cold/long idle: keep warm 35s for immediate follow-ups.
+/// - Second screenshot within 60s: keep warm 90s.
+/// - Active consecutive capture burst (3+ within 60s): keep warm 180s.
+/// Explicit short-delay test flags (e.g. `--release-idle` 5s) keep their exact configured delay.
+fn compute_graded_overlay_delay(
+    configured: Duration,
+    elapsed_since_prev: Option<Duration>,
+    burst_counter: &std::sync::atomic::AtomicU32,
+) -> Duration {
+    use std::sync::atomic::Ordering;
+    if configured != Duration::from_secs(15) {
+        return configured;
+    }
+    match elapsed_since_prev {
+        Some(dt) if dt < Duration::from_secs(60) => {
+            let streak = burst_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if streak >= 2 {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(90)
+            }
+        }
+        _ => {
+            burst_counter.store(0, Ordering::Relaxed);
+            Duration::from_secs(35)
+        }
+    }
 }
 
 pub fn hidden(app: &AppHandle, surface: Surface) {
@@ -152,15 +175,17 @@ pub fn hidden(app: &AppHandle, surface: Surface) {
     }) else {
         return;
     };
-    // Keep the WebView warm for a burst of screenshots. The first screenshot
-    // and explicit short-delay trials retain their normal release deadline.
-    let delay = if matches!(surface, Surface::Overlay) && delay == Duration::from_secs(15) {
+    let delay = if matches!(surface, Surface::Overlay) {
         let now = std::time::Instant::now();
-        let previous = idle.previous_overlay_hide.lock().replace(now);
-        if previous.is_some_and(|t| now.duration_since(t) < Duration::from_secs(45)) {
-            Duration::from_secs(45)
-        } else { delay }
-    } else { delay };
+        let prev_elapsed = idle
+            .previous_overlay_hide
+            .lock()
+            .replace(now)
+            .map(|t| now.duration_since(t));
+        compute_graded_overlay_delay(delay, prev_elapsed, &idle.overlay_burst_count)
+    } else {
+        delay
+    };
     let armed = match surface {
         Surface::Settings => idle.settings.lock().arm(),
         Surface::Overlay => idle.overlay.lock().arm(),
@@ -271,6 +296,9 @@ fn release(
                 if let Some(tab) = tab {
                     crate::popup::remember_tab(tab);
                 }
+                // Release board decoded PNG caches alongside main-window destruction.
+                let incognito = state.settings.read().incognito_mode;
+                state.board_for(incognito).release_memory_cache(incognito);
             }
             Surface::Overlay => {
                 if state
@@ -351,5 +379,35 @@ mod tests {
         assert_eq!(gate.finish(), Some(8));
         assert_eq!(gate.finish(), None);
         assert!(!gate.request(9));
+    }
+    #[test]
+    fn graded_overlay_warm_retention_scales_with_capture_frequency() {
+        let counter = std::sync::atomic::AtomicU32::new(0);
+        let std_delay = Duration::from_secs(15);
+        // Single capture -> 35s warm window
+        assert_eq!(
+            compute_graded_overlay_delay(std_delay, None, &counter),
+            Duration::from_secs(35)
+        );
+        // Follow-up within 60s -> 90s
+        assert_eq!(
+            compute_graded_overlay_delay(std_delay, Some(Duration::from_secs(12)), &counter),
+            Duration::from_secs(90)
+        );
+        // Continuous burst (3rd capture) -> 180s
+        assert_eq!(
+            compute_graded_overlay_delay(std_delay, Some(Duration::from_secs(8)), &counter),
+            Duration::from_secs(180)
+        );
+        // Long idle gap (>60s) resets back to 35s
+        assert_eq!(
+            compute_graded_overlay_delay(std_delay, Some(Duration::from_secs(120)), &counter),
+            Duration::from_secs(35)
+        );
+        // Explicit --release-idle 5s test flag is preserved untouched
+        assert_eq!(
+            compute_graded_overlay_delay(Duration::from_secs(5), Some(Duration::from_secs(2)), &counter),
+            Duration::from_secs(5)
+        );
     }
 }

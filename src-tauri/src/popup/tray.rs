@@ -115,7 +115,14 @@ impl Layout {
         {
             add(a, l, g, "", rect(12. + 95. * i as f32, 232., 90., 34.));
         }
-        let mut y = 276.;
+        add(
+            "board",
+            "画板",
+            "\u{e8b9}",
+            k.board_toggle.as_str(),
+            rect(12., 274., 280., 34.),
+        );
+        let mut y = 316.;
         if gif {
             add(
                 "gif",
@@ -492,6 +499,18 @@ impl Canvas {
                     muted,
                     true,
                 );
+            } else if item.action == "board" {
+                self.text(item.icon, 4, rect(x + 12., y, 20., h), sky, true);
+                self.text(item.label, 0, rect(x + 38., y, 110., h), ink, false);
+                if !item.hint.is_empty() {
+                    self.text(&item.hint, 1, rect(x + 160., y, 108., h), muted, false);
+                }
+            } else if item.action == "board" {
+                self.text(item.icon, 4, rect(x + 12., y, 20., h), sky, true);
+                self.text(item.label, 0, rect(x + 38., y, 110., h), ink, false);
+                if !item.hint.is_empty() {
+                    self.text(&item.hint, 1, rect(x + 160., y, 108., h), muted, false);
+                }
             } else if item.action == "private" {
                 self.text(item.icon, 4, rect(x + 5., y, 22., h), ink, true);
                 self.text(item.label, 0, rect(x + 32., y, 120., h), ink, false);
@@ -848,7 +867,7 @@ mod tests {
                 (true, 1.25, true),
             ] {
                 let l = Layout::new(&Default::default(), extras, extras, false);
-                assert_eq!(l.items.len(), if extras { 17 } else { 14 });
+                assert_eq!(l.items.len(), if extras { 18 } else { 15 });
                 assert_eq!(l.hit(0., 0.), None);
                 let private_y = l
                     .items

@@ -226,7 +226,7 @@ fn detect_windows_system_proxy() -> Option<(String, String)> {
 /// 2. Standard environment variables (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`);
 /// 3. Windows Internet Settings system proxy (`HKCU\...\Internet Settings\ProxyServer`),
 ///    always bypassing loopback (`localhost`/`127.0.0.1`) so local Ollama stays direct.
-fn resolve_effective_proxy(explicit_proxy: &str) -> (String, String) {
+pub(crate) fn resolve_effective_proxy(explicit_proxy: &str) -> (String, String) {
     let trimmed = explicit_proxy.trim();
     if !trimmed.is_empty() {
         return (trimmed.to_string(), String::new());

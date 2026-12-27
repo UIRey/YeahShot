@@ -61,7 +61,25 @@ move(W*.25,100);flush();result.nestedLeft=view.cursorMonitorRect.x===0;
 move(W*.75,100);flush();result.nestedRight=view.cursorMonitorRect.x===W/2;
 flushSync(()=>{view.setNestDepth(1);view.setSelection(null);view.setMode('color_picker')});
 move(W*.25,77);flush();result.picker=view.showMagnifier&&view.cursorCss.y===77;
+// Stage 4: 60 high-frequency mousemoves in color_picker mode must cause 0 root React renders while updating live cursor!
+const pickerRendersBefore=renders;
+for(let y=78;y<138;y++){move(W*.25+(y%12),y);flush();}
+if(renders-pickerRendersBefore!==0||view.cursorCss.y!==137)throw Error('magnifier caused root renders '+(renders-pickerRendersBefore));
 flushSync(()=>view.setMode('screenshot'));
+// Stage 4 & 5: Hover inside 120x110 visual card (40..160, 40..150): 30 moves inside card -> 0 root renders; 4px outside edge -> 6px hysteresis keeps card!
+move(80*W/1000,80*H/600);flush();
+if(view.hoveredWindow?.width!==120)throw Error('expected 120 card');
+const aimRendersBefore=renders;
+for(let k=0;k<30;k++){move((82+k)*W/1000,(80+(k%10))*H/600);flush();}
+if(renders-aimRendersBefore!==0)throw Error('aiming inside same card caused root renders '+(renders-aimRendersBefore));
+move(163*W/1000,90*H/600);flush();
+if(view.hoveredWindow?.width!==120)throw Error('6px border hysteresis lost card');
+// Stage 5 Selection Lock: mousedown locks snap target even if background capture-regions-updated arrives mid-click!
+document.querySelector('main>div').dispatchEvent(new MouseEvent('mousedown',{bubbles:true,clientX:100*W/1000,clientY:90*H/600,buttons:1}));
+updateRegions([{x:70,y:70,width:50,height:40,source:'uia',kind:'panel'}]);
+window.dispatchEvent(new MouseEvent('mouseup',{clientX:100*W/1000,clientY:90*H/600}));await tick();
+if(Math.round(view.selection?.width*1000/W)!==120)throw Error('mousedown selection lock broken');
+flushSync(()=>{view.setSelection(null);updateRegions(payload.detectedWindows);});
 document.querySelector('main>div').dispatchEvent(new MouseEvent('mousedown',{bubbles:true,clientX:20,clientY:20,buttons:1}));
 move(320,190,1);flush();window.dispatchEvent(new MouseEvent('mouseup',{clientX:320,clientY:190}));await tick();
 result.drag=view.selection?.width===300&&view.selection?.height===170;

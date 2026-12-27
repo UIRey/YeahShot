@@ -13,6 +13,7 @@ use std::{
 
 const ARG: &str = "--yeahshot-ocr-worker-v1";
 const MAGIC: [u8; 4] = *b"OCR2";
+const MAGIC_WARM: [u8; 4] = *b"OCRW";
 const MAX_RESULT: usize = 16 * 1024 * 1024;
 type Reply = Result<OcrOutput, String>;
 
@@ -33,6 +34,20 @@ fn serve(input: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
             return Ok(());
         }
         input.read_exact(&mut magic[1..])?;
+        if magic == MAGIC_WARM {
+            let mut tier_byte = [0u8; 1];
+            input.read_exact(&mut tier_byte)?;
+            let tier = OcrTier::from_wire(tier_byte[0])
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+            let status: u32 = if super::warm_tier_with_fallback(tier, &mut super::ppocr_slot().lock()).is_ok() {
+                0
+            } else {
+                1
+            };
+            out.write_all(&status.to_le_bytes())?;
+            out.flush()?;
+            continue;
+        }
         if magic != MAGIC {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -110,6 +125,16 @@ impl Worker {
         })
     }
 
+    fn warm(&mut self, tier: OcrTier) -> io::Result<bool> {
+        self.sender.write_all(&MAGIC_WARM)?;
+        self.sender.write_all(&[tier.to_wire()])?;
+        self.sender.flush()?;
+        let status = number(&mut self.receiver)?;
+        self.tier = tier;
+        self.last_used = Instant::now();
+        Ok(status == 0)
+    }
+
     fn exchange(&mut self, image: super::RgbaView<'_>, tier: OcrTier) -> io::Result<Reply> {
         let (w, h) = image.dimensions();
         self.sender.write_all(&MAGIC)?;
@@ -141,6 +166,48 @@ impl Drop for Worker {
 }
 
 static SLOT: OnceLock<Mutex<Option<Worker>>> = OnceLock::new();
+static PREWARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn prewarm_async(tier: OcrTier) {
+    if is_running() {
+        return;
+    }
+    if PREWARMING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                PREWARMING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = ResetFlag;
+        let Some(mut slot) = SLOT.get_or_init(|| Mutex::new(None)).try_lock() else {
+            return;
+        };
+        if slot
+            .as_mut()
+            .is_some_and(|s| s.tier == tier && matches!(s.process.lock().try_wait(), Ok(None)))
+        {
+            return;
+        }
+        slot.take();
+        if let Ok(mut w) = Worker::start(tier) {
+            if w.warm(tier).is_ok() {
+                *slot = Some(w);
+            }
+        }
+    });
+}
 
 pub(super) fn unload(idle_secs: u64) {
     if let Some(mut guard) = SLOT.get().and_then(|s| s.try_lock()) {

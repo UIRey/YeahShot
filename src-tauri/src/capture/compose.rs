@@ -1,5 +1,6 @@
 //! CPU composition of already captured monitors. Region metadata remains in
 //! enumeration order even when physical pixel order is different.
+#[derive(Debug, Clone)]
 pub(super) struct RawMonitorCapture {
     pub x: i32,
     pub y: i32,

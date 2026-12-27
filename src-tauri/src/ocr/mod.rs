@@ -79,6 +79,16 @@ pub fn is_engine_loaded() -> bool {
             .is_some_and(|guard| guard.is_some())
 }
 
+/// Asynchronously pre-warms the isolated OCR worker subprocess (spawns child + loads ONNX sessions)
+/// while the user drags their selection rectangle on `Alt+Q` / OCR capture, hiding cold-start latency.
+pub fn prewarm_async() {
+    if worker::is_running() {
+        return;
+    }
+    let tier = active_tier();
+    worker::prewarm_async(tier);
+}
+
 /// Releases ONNX Runtime / worker subprocess memory after `idle_secs` of inactivity.
 pub fn unload_if_idle(idle_secs: u64) {
     if idle_secs == 0 {
@@ -289,6 +299,36 @@ fn build_engine_for_tier(tier: OcrTier) -> Result<OAROCR, String> {
     builder
         .build()
         .map_err(|e| format!("初始化 {} 推理引擎失败：{e}", tier.title()))
+}
+
+pub(super) fn warm_tier_with_fallback(
+    tier: OcrTier,
+    guard: &mut Option<CachedPpOcr>,
+) -> Result<(), String> {
+    if guard.as_ref().is_some_and(|c| c.tier == tier) {
+        return Ok(());
+    }
+    *guard = None;
+    match build_engine_for_tier(tier) {
+        Ok(engine) => {
+            *guard = Some(CachedPpOcr {
+                tier,
+                engine,
+                last_used: Instant::now(),
+            });
+            Ok(())
+        }
+        Err(_) if tier != OcrTier::Fast => {
+            let engine = build_engine_for_tier(OcrTier::Fast)?;
+            *guard = Some(CachedPpOcr {
+                tier: OcrTier::Fast,
+                engine,
+                last_used: Instant::now(),
+            });
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn infer_single_tier(

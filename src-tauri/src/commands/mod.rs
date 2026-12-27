@@ -42,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 static NEXT_PIN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_STITCH_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GIF_ID: AtomicU64 = AtomicU64::new(1);
+#[allow(dead_code)]
 static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -116,6 +117,7 @@ pub struct WorkbenchTranslateResult {
 pub struct HistoryQueryResult {
     pub items: Vec<HistoryItem>,
     pub stats: HistoryStats,
+    pub pending: bool,
 }
 
 pub struct AppState {
@@ -153,6 +155,12 @@ pub struct AppState {
     pub gif_cancel: RwLock<Option<CancellationToken>>,
     /// V2.1.2 Independent persistent staged clips from nested L2/L3 captures (survives L1 close!)
     pub staged_clips: RwLock<Vec<Arc<StagedClipEntry>>>,
+    /// V3.0 Lightweight PureRef-style Infinite Canvas Board ("画板")
+    board: crate::board::BoardStore,
+    private_board: crate::board::BoardStore,
+    /// Number of clips collected to the board during the active capture session (prevents
+    /// popping up the board after a normal copy/cancel screenshot when old items exist).
+    pub session_staged_count: std::sync::atomic::AtomicUsize,
     /// Detached text task and pending handoff.
     pub text: text_task::Tasks,
     /// Active OCR tier model download cancellation token.
@@ -162,6 +170,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn board_for(&self, private: bool) -> &crate::board::BoardStore {
+        if private { &self.private_board } else { &self.board }
+    }
+
+    pub(crate) fn switch_board_mode(&self, app: &AppHandle) {
+        self.private_board.clear_all(true);
+        crate::board::emit_board_updated(app, self);
+    }
+
     pub fn new() -> Self {
         let settings = storage::load_settings();
         let initial_tier = settings.glass_tier.clone();
@@ -194,6 +211,9 @@ impl AppState {
             active_gif_hud_label: RwLock::new(None),
             gif_cancel: RwLock::new(None),
             staged_clips: RwLock::new(Vec::new()),
+            board: crate::board::BoardStore::new(),
+            private_board: crate::board::BoardStore::new(),
+            session_staged_count: std::sync::atomic::AtomicUsize::new(0),
             text: Default::default(),
             ocr_download_cancel: RwLock::new(None),
             revealed_session_id: std::sync::atomic::AtomicU64::new(0),
@@ -395,6 +415,7 @@ pub fn reveal_overlay(
             return Ok(());
         };
         state.revealed_session_id.store(session_id, Ordering::SeqCst);
+        capture::perf::mark_overlay_shown(session_id);
         // A child only acknowledges its paint. The parent window is visible.
         if !stack.is_empty() {
             return Ok(());
@@ -455,6 +476,15 @@ fn perform_capture(
     mode: CaptureMode,
     auto_select_rect: Option<PhysicalRect>,
 ) -> Result<(), String> {
+    let cold = app.get_webview_window("overlay").is_none();
+    let mode_tag = match mode {
+        CaptureMode::Screenshot => "screenshot",
+        CaptureMode::Translate => "translate",
+        CaptureMode::Ocr => "ocr",
+        CaptureMode::ColorPicker => "color_picker",
+    };
+    let perf_start = capture::perf::begin_trigger(cold, mode_tag);
+
     let state = app.state::<AppState>();
     state.cancel_active_translation();
     conceal_overlay(app);
@@ -462,10 +492,30 @@ fn perform_capture(
     *state.active_frame.write() = None;
     state.frame_stack.write().clear();
     *state.pending_payload.write() = None;
+    state.session_staged_count.store(0, Ordering::Release);
 
     let grab_started = Instant::now();
-    let vd = capture::capture_virtual_desktop()?;
+    let board_was_hidden = crate::board::hide_before_capture(app);
+    let vd_res = capture::capture_virtual_desktop();
+    crate::board::restore_after_capture(app, board_was_hidden);
+    let vd = vd_res?;
+    if matches!(mode, CaptureMode::Translate | CaptureMode::Ocr) {
+        // Pre-warm isolated OCR ONNX worker in the background while user drags selection box
+        crate::ocr::prewarm_async();
+    }
     let grab_ms = grab_started.elapsed().as_millis();
+    capture::perf::register_session(
+        vd.frame.id,
+        perf_start,
+        vd.frame.width,
+        vd.frame.height,
+        vd.monitors.len(),
+        vd.single_read,
+        vd.monitor_cache_hit,
+        vd.monitor_layout_us,
+        vd.pixels_frozen_us,
+        vd.base_windows_us,
+    );
     let (
         glass_tier,
         adaptive_glass,
@@ -491,6 +541,9 @@ fn perform_capture(
     let base_regions = vd.detected_windows.clone();
     let uia_targets = vd.top_window_targets;
     let frame_arc = vd.frame.clone();
+    let monitors_for_enrich = vd.monitors.clone();
+    let enrich_cx = vd.cursor_x;
+    let enrich_cy = vd.cursor_y;
 
     let payload = CaptureReadyPayload {
         gif_recording:gif_active(&state),
@@ -520,7 +573,6 @@ fn perform_capture(
     *state.active_frame.write() = Some(frame_arc.clone());
     *state.pending_payload.write() = Some(payload.clone());
 
-    let cold = app.get_webview_window("overlay").is_none();
     #[cfg(windows)]
     if mode!=CaptureMode::ColorPicker && auto_select_rect.is_none()
         && std::env::var_os("YEAHSHOT_DISABLE_QUICK_FRAME").is_none(){
@@ -584,7 +636,15 @@ fn perform_capture(
             ));
         });
     }
-    regions::enrich(app, &frame_arc, base_regions, uia_targets);
+    regions::enrich(
+        app,
+        &frame_arc,
+        enrich_cx,
+        enrich_cy,
+        monitors_for_enrich,
+        base_regions,
+        uia_targets,
+    );
     Ok(())
 }
 
@@ -614,6 +674,10 @@ pub fn take_workbench_trigger(window: tauri::WebviewWindow, state: State<'_,AppS
 // One ticket per WebView. A late timeout cannot reopen an already hidden window.
 static NEXT_SETTINGS: AtomicU64 = AtomicU64::new(2);
 fn display_settings(win: &tauri::WebviewWindow) {
+    let state = win.app_handle().state::<AppState>();
+    let incognito = state.settings.read().incognito_mode;
+    let on_top = state.board_for(incognito).always_on_top(incognito);
+    let _ = win.set_always_on_top(on_top);
     let _ = win.show();
     let _ = win.unminimize();
     let _ = win.set_focus();
@@ -797,6 +861,9 @@ pub fn trigger_nested_capture(app: &AppHandle) -> Result<(), String> {
         let session_id = vd.frame.id;
         let base_regions = vd.detected_windows.clone();
         let frame_arc = vd.frame.clone();
+        let nested_monitors = vd.monitors.clone();
+        let nested_cx = vd.cursor_x;
+        let nested_cy = vd.cursor_y;
 
         let payload = CaptureReadyPayload {
         gif_recording:gif_active(&state),
@@ -836,15 +903,105 @@ pub fn trigger_nested_capture(app: &AppHandle) -> Result<(), String> {
 
         let _ = app_handle.emit_to("overlay", "nested-capture-ready", &payload);
 
-        regions::enrich(&app_handle, &frame_arc, base_regions, Vec::new());
+        regions::enrich(
+            &app_handle,
+            &frame_arc,
+            nested_cx,
+            nested_cy,
+            nested_monitors,
+            base_regions,
+            Vec::new(),
+        );
     });
 
     Ok(())
 }
 
 #[tauri::command]
-pub fn set_hotkey_recording(paused: bool) {
+pub fn set_hotkey_recording(app: AppHandle, state: State<'_, AppState>, paused: bool) {
     capture::hotkey_hook::set_recording_paused(paused);
+    if paused {
+        // Also pause OS RegisterHotKey bindings while the user is recording a new shortcut
+        // in Settings, otherwise pressing existing modifier combos (e.g. Alt+Q / Alt+B) gets
+        // swallowed at the OS kernel level before reaching the Settings input box.
+        let _ = app.global_shortcut().unregister_all();
+    } else {
+        let settings = state.settings.read().clone();
+        register_all_hotkeys(&app, &settings);
+    }
+}
+
+fn hotkey_action_slot(action: capture::hotkey_hook::HookAction) -> usize {
+    use capture::hotkey_hook::HookAction;
+    match action {
+        HookAction::Capture(CaptureMode::Screenshot) => 0,
+        HookAction::Capture(CaptureMode::Translate) => 1,
+        HookAction::Capture(CaptureMode::ColorPicker) => 2,
+        HookAction::Capture(CaptureMode::Ocr) => 3,
+        HookAction::RepeatTranslate => 4,
+        HookAction::ClipboardTranslate => 5,
+        HookAction::ClipboardHistory => 6,
+        HookAction::NestedCapture => 7,
+        HookAction::ToggleBoard => 8,
+    }
+}
+
+/// Lock-free 180ms deduplicator so running `WH_KEYBOARD_LL` alongside OS `RegisterHotKey`
+/// (which also fires over elevated Administrator foreground windows) never double-triggers.
+fn should_dispatch_hotkey(action: capture::hotkey_hook::HookAction) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: [AtomicU64; 9] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    let now = (EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).max(1);
+    let slot = &LAST_MS[hotkey_action_slot(action)];
+    let prev = slot.load(Ordering::Acquire);
+    if prev != 0 && now.saturating_sub(prev) < 180 {
+        return false;
+    }
+    slot.compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+}
+
+fn dispatch_hotkey_action(app: &AppHandle, action: capture::hotkey_hook::HookAction) {
+    use capture::hotkey_hook::HookAction;
+    if capture::hotkey_hook::is_recording_paused() || !should_dispatch_hotkey(action) {
+        return;
+    }
+    match action {
+        HookAction::Capture(mode) => {
+            if let Err(e) = capture_from_shortcut(app, mode) {
+                diagnostics::append_log("ERROR", &format!("Hotkey capture failed ({mode:?}): {e}"));
+            }
+        }
+        HookAction::RepeatTranslate => {
+            if let Err(e) = trigger_repeat_translate(app) {
+                diagnostics::append_log("ERROR", &format!("Repeat translate hotkey failed: {e}"));
+            }
+        }
+        HookAction::ClipboardHistory => crate::popup::open(app, false),
+        HookAction::ClipboardTranslate => {
+            trigger_clipboard_workbench(app);
+        }
+        HookAction::NestedCapture => {
+            if let Err(e) = trigger_nested_capture(app) {
+                diagnostics::append_log("ERROR", &format!("Nested capture hotkey failed: {e}"));
+            }
+        }
+        HookAction::ToggleBoard => {
+            crate::board::toggle_board_window(app);
+        }
+    }
 }
 
 pub fn register_all_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<String> {
@@ -854,7 +1011,7 @@ pub fn register_all_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<Stri
 
     use capture::hotkey_hook::{self, HookAction, HookBinding};
 
-    let entries: [(&str, &str, HookAction); 7] = [
+    let entries: [(&str, &str, HookAction); 8] = [
         ("剪贴板历史",&settings.hotkeys.clipboard_history,HookAction::ClipboardHistory),
         (
             "截图翻译",
@@ -870,6 +1027,11 @@ pub fn register_all_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<Stri
             "嵌套叠加截图",
             &settings.hotkeys.nested_capture,
             HookAction::NestedCapture,
+        ),
+        (
+            "打开/隐藏画板",
+            &settings.hotkeys.board_toggle,
+            HookAction::ToggleBoard,
         ),
         (
             "屏幕取色",
@@ -889,33 +1051,17 @@ pub fn register_all_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<Stri
     ];
 
     // On Windows, strict low-level keyboard hook completely swallows F1/Alt+F1 before browsers/Explorer
-    // can trigger Help windows, and handles key-repeat cleanly!
+    // can trigger Help windows, while modifier combos ALSO register silently with OS `RegisterHotKey`
+    // so hotkeys keep working even when an Administrator (UIPI-elevated) window has foreground focus!
+    let mut hook_active = false;
     #[cfg(windows)]
     if settings.strict_hotkey_hook {
         let app_dispatch = app.clone();
-        hotkey_hook::ensure_installed(move |action| match action {
-            HookAction::Capture(mode) => {
-                if let Err(e) = capture_from_shortcut(&app_dispatch, mode) {
-                    diagnostics::append_log("ERROR", &format!("Hook capture failed ({mode:?}): {e}"));
-                }
-            }
-            HookAction::RepeatTranslate => {
-                if let Err(e) = trigger_repeat_translate(&app_dispatch) {
-                    diagnostics::append_log("ERROR", &format!("Hook repeat translate failed: {e}"));
-                }
-            }
-            HookAction::ClipboardHistory => crate::popup::open(&app_dispatch,false),
-            HookAction::ClipboardTranslate => {
-                trigger_clipboard_workbench(&app_dispatch);
-            }
-            HookAction::NestedCapture => {
-                if let Err(e) = trigger_nested_capture(&app_dispatch) {
-                    diagnostics::append_log("ERROR", &format!("Hook nested capture failed: {e}"));
-                }
-            }
+        hotkey_hook::ensure_installed(move |action| {
+            dispatch_hotkey_action(&app_dispatch, action);
         });
 
-        let mut hook_bindings: Vec<HookBinding> = Vec::with_capacity(6);
+        let mut hook_bindings: Vec<HookBinding> = Vec::with_capacity(entries.len());
         for (label, raw_shortcut, action) in entries {
             let trimmed = raw_shortcut.trim();
             if trimmed.is_empty() {
@@ -936,71 +1082,53 @@ pub fn register_all_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<Stri
         }
         if hotkey_hook::is_installed() {
             hotkey_hook::update_bindings(true, hook_bindings);
-            let state = app.state::<AppState>();
-            *state.hotkey_warnings.write() = warnings.clone();
-            return warnings;
+            hook_active = true;
+        } else {
+            diagnostics::append_log(
+                "WARN",
+                "WH_KEYBOARD_LL hook failed to install; falling back to global_shortcut registration",
+            );
         }
-        diagnostics::append_log(
-            "WARN",
-            "WH_KEYBOARD_LL hook failed to install; falling back to global_shortcut registration",
-        );
     }
 
-    hotkey_hook::update_bindings(false, Vec::new());
+    if !hook_active {
+        hotkey_hook::update_bindings(false, Vec::new());
+    }
 
     for (label, raw_shortcut, action) in entries {
         let trimmed = raw_shortcut.trim();
         if trimmed.is_empty() {
             continue;
         }
+        // When WH_KEYBOARD_LL is active, only mirror modifier combos (Ctrl/Alt/Shift/Win) to OS
+        // RegisterHotKey for UIPI elevated-window compatibility; keep bare keys like `F1` hook-only.
+        if hook_active {
+            let has_modifier = hotkey_hook::parse_shortcut_to_vk(trimmed)
+                .is_some_and(|(_, ctrl, alt, shift, win)| ctrl || alt || shift || win);
+            if !has_modifier {
+                continue;
+            }
+        }
         match trimmed.parse::<Shortcut>() {
             Ok(shortcut) => {
                 let app_handle = app.clone();
-                let res = match action {
-                    HookAction::Capture(mode) => {
-                        manager.on_shortcut(shortcut, move |_app, _sc, event| {
-                            if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                                if let Err(e) = capture_from_shortcut(&app_handle, mode) {
-                                    diagnostics::append_log("ERROR", &format!("Hotkey trigger failed ({mode:?}): {e}"));
-                                }
-                            }
-                        })
+                let res = manager.on_shortcut(shortcut, move |_app, _sc, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        dispatch_hotkey_action(&app_handle, action);
                     }
-                    HookAction::RepeatTranslate => {
-                        manager.on_shortcut(shortcut, move |_app, _sc, event| {
-                            if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                                if let Err(e) = trigger_repeat_translate(&app_handle) {
-                                    diagnostics::append_log("ERROR", &format!("Repeat translate hotkey failed: {e}"));
-                                }
-                            }
-                        })
-                    }
-                    HookAction::ClipboardHistory=>manager.on_shortcut(shortcut,move|_,_,event|{if event.state==tauri_plugin_global_shortcut::ShortcutState::Pressed{crate::popup::open(&app_handle,false)}}),
-                    HookAction::ClipboardTranslate => {
-                        manager.on_shortcut(shortcut, move |_app, _sc, event| {
-                            if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                                trigger_clipboard_workbench(&app_handle);
-                            }
-                        })
-                    }
-                    HookAction::NestedCapture => {
-                        manager.on_shortcut(shortcut, move |_app, _sc, event| {
-                            if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                                if let Err(e) = trigger_nested_capture(&app_handle) {
-                                    diagnostics::append_log("ERROR", &format!("Nested capture hotkey failed: {e}"));
-                                }
-                            }
-                        })
-                    }
-                };
+                });
                 if let Err(err) = res {
-                    warnings.push(format!(
-                        "{label} 热键 ({trimmed}) 注册失败，可能与其他软件冲突：{err}"
-                    ));
+                    if !hook_active {
+                        warnings.push(format!(
+                            "{label} 热键 ({trimmed}) 注册失败，可能与其他软件冲突：{err}"
+                        ));
+                    }
                 }
             }
             Err(err) => {
-                warnings.push(format!("{label} 热键 ({trimmed}) 格式无效：{err}"));
+                if !hook_active {
+                    warnings.push(format!("{label} 热键 ({trimmed}) 格式无效：{err}"));
+                }
             }
         }
     }
@@ -1008,6 +1136,90 @@ pub fn register_all_hotkeys(app: &AppHandle, settings: &AppSettings) -> Vec<Stri
     let state = app.state::<AppState>();
     *state.hotkey_warnings.write() = warnings.clone();
     warnings
+}
+
+pub(crate) fn default_ext_for_format_pub(format: &str) -> &'static str {
+    default_ext_for_format(format)
+}
+
+pub(crate) fn write_rgba_by_settings_pub(
+    target_path: PathBuf,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: &str,
+    quality: u8,
+    automatic: bool,
+) -> Result<PathBuf, String> {
+    write_rgba_by_settings(target_path, rgba, width, height, format, quality, automatic)
+}
+
+pub(crate) fn next_pin_label() -> String {
+    let pin_num = NEXT_PIN_ID.fetch_add(1, Ordering::Relaxed);
+    format!("pin-{pin_num}")
+}
+
+pub(crate) async fn try_native_picture_pub(
+    app: &AppHandle,
+    pin: &Arc<PinData>,
+    origin: Option<(i32, i32)>,
+) -> bool {
+    try_native_picture(app, pin, origin).await
+}
+
+pub(crate) fn open_webview_pin(
+    app: &AppHandle,
+    state: &AppState,
+    pin_data: Arc<PinData>,
+    screen_x: i32,
+    screen_y: i32,
+) -> Result<String, String> {
+    let label = pin_data.id.clone();
+    let scale = app
+        .monitor_from_point(screen_x as f64, screen_y as f64)
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let bar = (34.0 * scale).ceil() as u32;
+    let dock = 40 + bar;
+    let min_width = (256.0 * scale).ceil() as u32;
+    let win_x = screen_x.saturating_sub(24);
+    let win_y = screen_y.saturating_sub(dock as i32);
+    let win_w = (pin_data.width + 48).max(min_width);
+    let win_h = pin_data.height + dock + 12 + bar;
+    state.pins.write().insert(label.clone(), pin_data);
+    let pin_win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("pin.html".into()))
+        .title(format!("YeahShot {label}"))
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .resizable(true)
+        .visible(false)
+        .inner_size(win_w.max(60) as f64, win_h.max(60) as f64)
+        .build()
+        .inspect_err(|_| {
+            state.pins.write().remove(&label);
+        })
+        .map_err(|e| format!("Failed to build pin window: {e}"))?;
+    disable_dwm_window_chrome(&pin_win);
+    let _ = pin_win.set_position(PhysicalPosition::new(win_x, win_y));
+    let _ = pin_win.set_size(PhysicalSize::new(win_w.max(60), win_h.max(60)));
+    let _ = pin_win.show();
+    let _ = pin_win.set_focus();
+    Ok(label)
+}
+
+pub(crate) async fn start_text_from_rgba(
+    app: &AppHandle,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    translate: bool,
+) -> Result<(), String> {
+    text_task::start_from_rgba(app, width, height, rgba, translate).await
 }
 
 fn default_ext_for_format(format: &str) -> &'static str {
@@ -1106,9 +1318,12 @@ fn write_rgba_by_settings(
                 .map_err(|e| format!("Failed to encode WebP: {e}"))?;
         }
         _ => {
+            use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+            use image::ImageEncoder;
             use std::io::{BufWriter, Write};
-            let mut writer = BufWriter::new(file);
-            img.write_to(&mut writer, image::ImageFormat::Png)
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, PngFilter::Sub)
+                .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
                 .map_err(|e| format!("Failed to save PNG: {e}"))?;
             writer.flush().map_err(|e| format!("Failed to write PNG: {e}"))?;
         }
@@ -1222,32 +1437,39 @@ pub fn trigger_nested_capture_cmd(app: AppHandle) -> Result<(), String> {
 }
 
 pub(crate) fn encode_rgba_to_png_bytes(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let img = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba)?;
-    let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
-    Some(buf.into_inner())
+    use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+    use image::ImageEncoder;
+    if width == 0 || height == 0 || rgba.len() < (width as usize).checked_mul(height as usize)?.checked_mul(4)? {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((width as usize * height as usize / 2).min(2 * 1024 * 1024));
+    PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, PngFilter::Sub)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(buf)
 }
 
 fn push_staged_clip(
     state: &AppState, depth: u8, width: u32, height: u32, rgba: Vec<u8>,
     png_bytes: Vec<u8>, is_collage: bool,
 ) -> Arc<StagedClipEntry> {
-    let seq = NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed);
+    let incognito = state.settings.read().incognito_mode;
+    let board_item = state.board_for(incognito).push_image(width, height, png_bytes.clone(), depth, is_collage, None, incognito);
+    state.session_staged_count.fetch_add(1, Ordering::AcqRel);
     let entry = Arc::new(StagedClipEntry {
-        id: format!("st-{seq}"),
+        id: board_item.id,
         is_collage,
         depth,
         width,
         height,
-        created_label: Local::now().format("%H:%M:%S").to_string(),
+        created_label: board_item.created_label,
         rgba,
         png_bytes,
     });
-    let mut clips = state.staged_clips.write();
-    insert_staged(&mut clips, Arc::clone(&entry));
     entry
 }
 
+#[allow(dead_code)]
 fn insert_staged(clips: &mut Vec<Arc<StagedClipEntry>>, entry: Arc<StagedClipEntry>) {
     let is_collage = entry.is_collage;
     clips.insert(0, entry);
@@ -1261,98 +1483,31 @@ fn insert_staged(clips: &mut Vec<Arc<StagedClipEntry>>, entry: Arc<StagedClipEnt
     });
 }
 
-/// Spawns or refreshes the independent floating `staged-tray` selector window (survives L1 overlay close!).
+/// Reveals or refreshes the board ONLY if clips were actively collected during this session,
+/// keeping normal copy/save/cancel screenshot short-paths unobtrusive!
 pub fn show_staged_tray_if_non_empty(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let clips_dto: Vec<StagedClipDto> = state.staged_clips.read().iter().map(|c| c.to_dto()).collect();
-    if clips_dto.is_empty() {
+    let added = state.session_staged_count.swap(0, Ordering::AcqRel);
+    if added == 0 {
         return;
     }
-
-    if let Some(existing) = app.get_webview_window("staged-tray") {
-        crate::glass::prepare(&existing);let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = app.emit_to("staged-tray", "staged-clips-updated", &clips_dto);
+    let incognito = state.settings.read().incognito_mode;
+    if state.board_for(incognito).count(incognito) == 0 {
         return;
     }
-
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Some(existing) = app_handle.get_webview_window("staged-tray") {
-            crate::glass::prepare(&existing);let _ = existing.show();
-            let _ = existing.emit("staged-clips-updated", &clips_dto);
-            return;
-        }
-        let (logical_w,logical_h)=(352.0,496.0);
-        let monitors = capture::list_monitors().unwrap_or_default();
-        let primary = monitors.iter().find(|m| m.is_primary).or_else(|| monitors.first());
-        let scale=primary.map_or(1.0, |m|m.scale_factor.max(1.0) as f64);
-        let tray_w=(logical_w*scale).round() as u32;
-        let tray_h=((logical_h*scale).round() as u32).min(primary.map_or(u32::MAX,|m|m.height.saturating_sub(84)));
-        let (tx, ty) = if let Some(m) = primary {
-            (
-                (m.x + m.width as i32 - tray_w as i32 - 20).max(m.x + 12),
-                (m.y + m.height as i32 - tray_h as i32 - 64).max(m.y + 12),
-            )
-        } else {
-            (100, 100)
-        };
-
-        if let Ok(win) = WebviewWindowBuilder::new(
-            &app_handle,
-            "staged-tray",
-            WebviewUrl::App("staged.html".into()),
-        )
-        .title("多图收集箱")
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(false)
-        .shadow(false)
-        .resizable(true)
-        .visible(false)
-        .inner_size(logical_w, logical_h)
-        .min_inner_size(316.0, 300.0)
-        .build()
-        {
-            disable_dwm_window_chrome(&win);
-            let _ = win.set_position(PhysicalPosition::new(tx, ty));
-            let _ = win.set_size(PhysicalSize::new(tray_w, tray_h));
-            crate::glass::prepare(&win);let _ = win.show();
-            let _ = win.set_focus();
-        }
-    });
+    let _ = app.emit_to("settings", "board-session-added", added);
+    crate::board::open_board_window(app, false);
 }
 
 #[tauri::command]
 pub fn get_staged_clips(state: State<'_, AppState>) -> Vec<StagedClipDto> {
-    state.staged_clips.read().iter().map(|c| c.to_dto()).collect()
+    let incognito = state.settings.read().incognito_mode;
+    state.board_for(incognito).staged_dtos(incognito)
 }
 
 #[tauri::command]
 pub fn copy_staged_clip(state: State<'_, AppState>, id: String) -> Result<String, String> {
-    let found = state
-        .staged_clips
-        .read()
-        .iter()
-        .find(|c| c.id == id)
-        .cloned()
-        .ok_or_else(|| "未找到该暂存截图".to_string())?;
-    let mut clipboard =
-        Clipboard::new().map_err(|e| format!("Failed to open system clipboard: {e}"))?;
-    clipboard
-        .set_image(ImageData {
-            width: found.width as usize,
-            height: found.height as usize,
-            bytes: Cow::Borrowed(&found.rgba),
-        }).inspect(|_|crate::clipboard::watcher::mark_own())
-        .map_err(|e| format!("复制暂存截图失败: {e}"))?;
-    let label = if found.is_collage {
-        "拼图".to_string()
-    } else {
-        format!("L{}", found.depth)
-    };
-    Ok(format!("{label} ({}×{}) 已复制到剪贴板", found.width, found.height))
+    crate::board::copy_board_item(state, id)
 }
 
 #[tauri::command]
@@ -1361,16 +1516,7 @@ pub fn save_staged_clip(
     id: String,
     custom_path: Option<String>,
 ) -> Result<String, String> {
-    let found = state
-        .staged_clips
-        .read()
-        .iter()
-        .find(|c| c.id == id)
-        .cloned()
-        .ok_or_else(|| "未找到该暂存截图".to_string())?;
-
-    let dir = state.settings.read().screenshot_dir.clone();
-    write_staged_png(&found, &dir, custom_path)
+    crate::board::save_board_item(state, id, custom_path)
 }
 
 fn write_staged_png(
@@ -1460,8 +1606,8 @@ pub async fn save_all_staged_clips(
     state: State<'_, AppState>,
     view: bool,
 ) -> Result<BatchSaveResult, String> {
-    if window.label() != "staged-tray" {
-        return Err("请从收集箱保存".into());
+    if !matches!(window.label(), "staged-tray" | "settings") {
+        return Err("请从画板保存".into());
     }
     let clips = state.staged_clips.read().clone();
     if clips.is_empty() {
@@ -1493,31 +1639,25 @@ pub async fn save_all_staged_clips(
 
 #[tauri::command]
 pub fn remove_staged_clip(app: AppHandle, state: State<'_, AppState>, id: String) -> Vec<StagedClipDto> {
-    let remaining: Vec<StagedClipDto> = {
-        let mut clips = state.staged_clips.write();
-        clips.retain(|c| c.id != id);
-        clips.iter().map(|c| c.to_dto()).collect()
-    };
-    if remaining.is_empty() {
-        if let Some(w) = app.get_webview_window("staged-tray") {
-            let _ = w.close();
-        }
-    }
-    remaining
+    let incognito = state.settings.read().incognito_mode;
+    let _ = state.board_for(incognito).remove_items(&[id], incognito);
+    crate::board::emit_board_updated(&app, &state);
+    state.board_for(incognito).staged_dtos(incognito)
 }
 
 #[tauri::command]
 pub fn clear_staged_clips(app: AppHandle, state: State<'_, AppState>) {
-    state.staged_clips.write().clear();
-    if let Some(w) = app.get_webview_window("staged-tray") {
-        let _ = w.close();
-    }
+    let incognito = state.settings.read().incognito_mode;
+    state.board_for(incognito).clear_all(incognito);
+    crate::board::emit_board_updated(&app, &state);
+    crate::board::hide_board_window(&app);
 }
 
-/// 0ms Multi-Region Collect: adds the current selection (raw or annotated) into `staged_clips`
+/// 0ms Multi-Region Collect: adds the current selection (raw or annotated) into the Board
 /// WITHOUT closing or re-capturing the frozen screen so the user can collect multiple regions in a row!
 #[tauri::command]
 pub fn stage_selection_clip(
+    app: AppHandle,
     state: State<'_, AppState>,
     x: u32,
     y: u32,
@@ -1535,7 +1675,10 @@ pub fn stage_selection_clip(
     };
     drop(frame);
     let png = encode_rgba_to_png_bytes(&rgba, cw, ch).ok_or("收集截图失败")?;
-    Ok(push_staged_clip(&state, cur_depth, cw, ch, rgba, png, false).to_dto())
+    let dto = push_staged_clip(&state, cur_depth, cw, ch, rgba, png, false).to_dto();
+    // Live-update board if already open (without stealing focus from overlay!)
+    crate::board::emit_board_updated(&app, &state);
+    Ok(dto)
 }
 
 fn compose_collage_rgba(
@@ -1832,11 +1975,19 @@ fn export_frame(state: &AppState, session_id: u64) -> Result<Arc<CapturedFrame>,
 // Export may complete after the next capture. Retire only its own layer.
 fn finish_export(app: &AppHandle, state: &AppState, session_id: u64) {
     let parent = state.frame_stack.read().last().map(|frame| frame.id);
-    if close_layer(state, session_id, parent) && parent.is_none() {
-        conceal_overlay_session(app, Some(session_id));
-        idle::hidden(app, idle::Surface::Overlay);
-        show_staged_tray_if_non_empty(app);
+    if close_layer(state, session_id, parent) {
+        if parent.is_none() {
+            conceal_overlay_session(app, Some(session_id));
+            idle::hidden(app, idle::Surface::Overlay);
+            show_staged_tray_if_non_empty(app);
+        }
+        capture::perf::mark_overlay_exited(session_id);
     }
+}
+
+#[tauri::command]
+pub fn get_capture_perf_summary() -> capture::perf::CapturePerfSummaryDto {
+    capture::perf::summary_stats()
 }
 
 #[tauri::command]
@@ -1850,6 +2001,7 @@ pub fn copy_selection_image(
     session_id: u64,
     keep_overlay_for_nest: Option<bool>,
 ) -> Result<Option<String>, String> {
+    capture::perf::mark_confirm_start(session_id, false);
     let frame = export_frame(&state, session_id)?;
 
     let (raw_w, raw_h, raw_rgba) = capture::crop_rgba(&frame, x, y, width, height)?;
@@ -1866,10 +2018,15 @@ pub fn copy_selection_image(
         prepare_export_rgba(raw_rgba, raw_w, raw_h, &export_scale_mode, frame.primary_scale);
 
     drop(frame);
-    let staged = copy_export(&state, (cw, ch, rgba), keep_overlay_for_nest.unwrap_or(false),
-        (incognito, hist_mb, hist_days), None)?;
-    finish_export(&app, &state, session_id);
-    Ok(staged)
+    copy_export(
+        &app,
+        &state,
+        session_id,
+        (cw, ch, rgba),
+        keep_overlay_for_nest.unwrap_or(false),
+        (incognito, hist_mb, hist_days),
+        None,
+    )
 }
 
 #[tauri::command]
@@ -1880,6 +2037,7 @@ pub fn copy_annotated_png(
     session_id: u64,
     keep_overlay_for_nest: Option<bool>,
 ) -> Result<Option<String>, String> {
+    capture::perf::mark_confirm_start(session_id, true);
     export_frame(&state, session_id)?;
     let (cw, ch, rgba) = decode_image_data_url_to_rgba(&png_base64)?;
 
@@ -1887,14 +2045,21 @@ pub fn copy_annotated_png(
         let s = state.settings.read();
         (s.incognito_mode, s.history_max_mb, s.history_retention_days)
     };
-    let staged = copy_export(&state, (cw, ch, rgba), keep_overlay_for_nest.unwrap_or(false),
-        policy, Some(png_base64))?;
-    finish_export(&app, &state, session_id);
-    Ok(staged)
+    copy_export(
+        &app,
+        &state,
+        session_id,
+        (cw, ch, rgba),
+        keep_overlay_for_nest.unwrap_or(false),
+        policy,
+        Some(png_base64),
+    )
 }
 
 fn copy_export(
+    app: &AppHandle,
     state: &AppState,
+    session_id: u64,
     (width, height, rgba): (u32, u32, Vec<u8>),
     keep_nested: bool,
     (incognito, max_mb, days): (bool, u32, u32),
@@ -1902,32 +2067,252 @@ fn copy_export(
 ) -> Result<Option<String>, String> {
     let depth = (state.frame_stack.read().len() + 1) as u8;
     let result = Clipboard::new().and_then(|mut clipboard| {
-        clipboard.set_image(ImageData {
-            width: width as usize,
-            height: height as usize,
-            bytes: Cow::Borrowed(&rgba),
-        }).inspect(|_|crate::clipboard::watcher::mark_own())
+        clipboard
+            .set_image(ImageData {
+                width: width as usize,
+                height: height as usize,
+                bytes: Cow::Borrowed(&rgba),
+            })
+            .inspect(|_| crate::clipboard::watcher::mark_own())
     });
-    // History remains available on clipboard failure, as before. Only a
-    // successful nested copy needs an in-memory PNG for the tray.
-    let png = if result.is_ok() && keep_nested && depth > 1 {
+
+    if let Err(e) = result {
+        // Preserve history even on clipboard failure, without hiding the overlay.
+        if !incognito {
+            state.history.enqueue_screenshot(
+                rgba,
+                (width, height),
+                String::new(),
+                None,
+                max_mb,
+                days,
+                Some(session_id),
+            );
+        } else {
+            capture::perf::finish_without_history(session_id);
+        }
+        return Err(format!("复制截图失败：{e}"));
+    }
+
+    capture::perf::mark_output_written(session_id);
+
+    // Only a nested L2/L3 copy needs an in-memory PNG for the staged strip.
+    let nested_png = if keep_nested && depth > 1 {
         encode_rgba_to_png_bytes(&rgba, width, height)
     } else {
         None
     };
-    if !incognito {
-        state.history.record_screenshot(&rgba, (width, height), String::new(), png.as_deref(), max_mb, days);
+
+    // Immediately exit/pop the overlay BEFORE history thumbnail/PNG/index I/O!
+    finish_export(app, state, session_id);
+
+    if let Some(png) = nested_png {
+        let url = original_url.unwrap_or_else(|| {
+            let mut url = String::with_capacity(22 + png.len().div_ceil(3) * 4);
+            url.push_str("data:image/png;base64,");
+            BASE64.encode_string(&png, &mut url);
+            url
+        });
+        if !incognito {
+            state.history.enqueue_screenshot(
+                rgba.clone(),
+                (width, height),
+                String::new(),
+                Some(png.clone()),
+                max_mb,
+                days,
+                Some(session_id),
+            );
+        } else {
+            capture::perf::finish_without_history(session_id);
+        }
+        push_staged_clip(state, depth, width, height, rgba, png, false);
+        return Ok(Some(url));
     }
-    result.map_err(|e| format!("复制截图失败：{e}"))?;
-    let Some(png) = png else { return Ok(None) };
-    let url = original_url.unwrap_or_else(|| {
-        let mut url = String::with_capacity(22 + png.len().div_ceil(3) * 4);
-        url.push_str("data:image/png;base64,");
-        BASE64.encode_string(&png, &mut url);
-        url
-    });
-    push_staged_clip(state, depth, width, height, rgba, png, false);
-    Ok(Some(url))
+
+    if !incognito {
+        state.history.enqueue_screenshot(
+            rgba,
+            (width, height),
+            String::new(),
+            None,
+            max_mb,
+            days,
+            Some(session_id),
+        );
+    } else {
+        capture::perf::finish_without_history(session_id);
+    }
+    Ok(None)
+}
+
+fn header_str<'a>(req: &'a tauri::ipc::Request<'_>, name: &str) -> Option<&'a str> {
+    req.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+fn decode_binary_annotated_payload<'a>(
+    req: &'a tauri::ipc::Request<'_>,
+) -> Result<(u64, String, u32, u32, &'a [u8]), String> {
+    let session_id = header_str(req, "x-session-id")
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| "缺少有效的 session_id".to_string())?;
+    let format = header_str(req, "x-format").unwrap_or("png").to_ascii_lowercase();
+    let width = header_str(req, "x-width")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let height = header_str(req, "x-height")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let raw = match req.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("需要二进制图像数据负载".to_string());
+        }
+    };
+    if raw.is_empty() {
+        return Err("导出图像数据为空".to_string());
+    }
+    Ok((session_id, format, width, height, raw))
+}
+
+/// Stage 6 Binary IPC for Annotated Copy: accepts raw RGBA (for small/medium selections, zero PNG encode/decode!)
+/// or raw PNG bytes (for >1.2MP / 4K selections, zero Base64 inflation!).
+#[tauri::command]
+pub fn copy_annotated_bytes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Option<String>, String> {
+    let (session_id, fmt, width, height, raw) = decode_binary_annotated_payload(&request)?;
+    let keep_nested = header_str(&request, "x-keep-nested")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let compose_us = header_str(&request, "x-compose-us").and_then(|s| s.parse().ok()).unwrap_or(0);
+    capture::perf::mark_composite_start(session_id, compose_us);
+    export_frame(&state, session_id)?;
+
+    let (cw, ch, rgba) = if fmt == "rgba" {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| "无效的二进制 RGBA 尺寸".to_string())?;
+        if raw.len() != expected {
+            return Err("RGBA 字节长度与尺寸不匹配".to_string());
+        }
+        (width, height, raw.to_vec())
+    } else {
+        let img = image::load_from_memory(raw)
+            .map_err(|e| format!("解码标注 PNG 失败: {e}"))?
+            .to_rgba8();
+        (img.width(), img.height(), img.into_raw())
+    };
+
+    let policy = {
+        let s = state.settings.read();
+        (s.incognito_mode, s.history_max_mb, s.history_retention_days)
+    };
+    copy_export(&app, &state, session_id, (cw, ch, rgba), keep_nested, policy, None)
+}
+
+/// Stage 6 Binary IPC for Annotated Save:
+/// - When saving 1:1 PNG (the default path!), writes the frontend's binary PNG bytes directly to disk
+///   with ZERO PNG decode+re-encode on the foreground thread, immediately exits the overlay, and
+///   decodes on the background history worker solely to build the 480px JPEG thumbnail!
+/// - When saving JPG/WebP or logical 1x scaled output, decodes binary PNG/RGBA without Base64 and applies
+///   configured quality & scale settings cleanly.
+#[tauri::command]
+pub fn save_annotated_bytes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let (session_id, fmt, width, height, raw) = decode_binary_annotated_payload(&request)?;
+    let custom_path = header_str(&request, "x-custom-path-b64")
+        .filter(|s| !s.is_empty())
+        .map(|b64| BASE64.decode(b64).ok().and_then(|bytes| String::from_utf8(bytes).ok())
+            .filter(|p| !p.is_empty()).ok_or_else(|| "保存路径无效，请重新选择".to_string()))
+        .transpose()?;
+
+    let compose_us = header_str(&request, "x-compose-us").and_then(|s| s.parse().ok()).unwrap_or(0);
+    capture::perf::mark_composite_start(session_id, compose_us);
+    let primary_scale = export_frame(&state, session_id)?.primary_scale;
+
+    let (img_format, scale_mode, dir_str, incognito, hist_mb, hist_days) = {
+        let s = state.settings.read();
+        (
+            s.image_format.clone(),
+            s.export_scale_mode.clone(),
+            s.screenshot_dir.clone(),
+            s.incognito_mode,
+            s.history_max_mb,
+            s.history_retention_days,
+        )
+    };
+
+    let is_1to1 = state.text.frame(session_id).is_some()
+        || scale_mode != "logical_1x"
+        || (primary_scale - 1.0).abs() < 0.01;
+    let target_is_png = custom_path
+        .as_deref()
+        .map(|p| p.to_ascii_lowercase().ends_with(".png"))
+        .unwrap_or_else(|| default_ext_for_format(&img_format) == "png");
+
+    // Fast path: raw binary PNG + 1:1 PNG target -> direct disk write with 0 foreground decode/re-encode!
+    if fmt == "png" && is_1to1 && target_is_png {
+        let automatic = custom_path.is_none();
+        let target_path = if let Some(p) = custom_path {
+            PathBuf::from(p)
+        } else {
+            let dir = PathBuf::from(dir_str);
+            let ts = Local::now().format("%Y%m%d_%H%M%S");
+            dir.join(format!("YeahShot_{ts}.png"))
+        };
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent dir: {e}"))?;
+        }
+        let (target_path, mut file) = create_image_file(target_path, automatic)?;
+        std::io::Write::write_all(&mut file, raw).map_err(|e| format!("写入 PNG 文件失败: {e}"))?;
+        drop(file);
+        let path_str = target_path.to_string_lossy().into_owned();
+        capture::perf::mark_output_written(session_id);
+
+        finish_export(&app, &state, session_id);
+
+        if !incognito {
+            // Pass empty `rgba` + `Some(raw)` PNG bytes: worker decodes in background to build 480px thumbnail!
+            state.history.enqueue_screenshot(
+                Vec::new(),
+                (width, height),
+                path_str.clone(),
+                Some(raw.to_vec()),
+                hist_mb,
+                hist_days,
+                Some(session_id),
+            );
+        } else {
+            capture::perf::finish_without_history(session_id);
+        }
+        return Ok(path_str);
+    }
+
+    let pixels = if fmt == "rgba" {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| "无效的二进制 RGBA 尺寸".to_string())?;
+        if raw.len() != expected {
+            return Err("RGBA 字节长度与尺寸不匹配".to_string());
+        }
+        (width, height, raw.to_vec())
+    } else {
+        let img = image::load_from_memory(raw)
+            .map_err(|e| format!("解码标注 PNG 失败: {e}"))?
+            .to_rgba8();
+        (img.width(), img.height(), img.into_raw())
+    };
+    save_capture(&app, &state, session_id, custom_path, primary_scale, pixels)
 }
 
 #[tauri::command]
@@ -1938,6 +2323,7 @@ pub fn save_annotated_png(
     custom_path: Option<String>,
     session_id: u64,
 ) -> Result<String, String> {
+    capture::perf::mark_confirm_start(session_id, true);
     let primary_scale = export_frame(&state, session_id)?.primary_scale;
     let pixels = decode_image_data_url_to_rgba(&png_base64)?;
     drop(png_base64);
@@ -1955,6 +2341,7 @@ pub fn save_selection_image(
     custom_path: Option<String>,
     session_id: u64,
 ) -> Result<String, String> {
+    capture::perf::mark_confirm_start(session_id, false);
     let frame = export_frame(&state, session_id)?;
 
     let pixels = capture::crop_rgba(&frame, x, y, width, height)?;
@@ -2003,14 +2390,25 @@ fn save_capture(
         target_path, &rgba, cw, ch, &img_format, img_quality, automatic,
     )?;
     let path_str = target_path.to_string_lossy().into_owned();
+    capture::perf::mark_output_written(session_id);
+
+    // Immediately hide/pop overlay as soon as target file write succeeds!
+    finish_export(app, state, session_id);
 
     if !incognito {
-        state
-            .history
-            .add_screenshot(&rgba, cw, ch, path_str.clone(), hist_mb, hist_days);
+        state.history.enqueue_screenshot(
+            rgba,
+            (cw, ch),
+            path_str.clone(),
+            None,
+            hist_mb,
+            hist_days,
+            Some(session_id),
+        );
+    } else {
+        capture::perf::finish_without_history(session_id);
     }
 
-    finish_export(app, state, session_id);
     Ok(path_str)
 }
 
@@ -2188,6 +2586,185 @@ pub fn copy_pin_image(window: tauri::WebviewWindow, state: State<'_, AppState>) 
         .cloned()
         .ok_or_else(|| "Pin data not found".to_string())?;
     copy_pin_pixels(&pin)
+}
+
+#[tauri::command]
+pub fn send_pin_to_board(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let pin = state
+        .pins
+        .read()
+        .get(window.label())
+        .cloned()
+        .ok_or_else(|| "未找到贴图数据".to_string())?;
+    let incognito = state.settings.read().incognito_mode;
+    if matches!(pin.kind, PinKind::Color) {
+        if let Some(ref info) = pin.color_info {
+            let secondary = [info.rgb.as_str(), info.hsl.as_str(), info.oklch.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            state.board_for(incognito).push_text(
+                info.hex.clone(),
+                if secondary.is_empty() { None } else { Some(secondary) },
+                Some("color".to_string()),
+                Some("桌面色卡".to_string()),
+                None,
+                incognito,
+            );
+        } else {
+            return Err("色卡信息不可用".to_string());
+        }
+    } else {
+        if pin.rgba.is_empty() || pin.width == 0 || pin.height == 0 {
+            return Err("贴图像素数据不可用".to_string());
+        }
+        let png = encode_rgba_to_png_bytes(&pin.rgba, pin.width, pin.height)
+            .ok_or_else(|| "编码贴图 PNG 失败".to_string())?;
+        state.board_for(incognito)
+            .push_image(pin.width, pin.height, png, 1, false, None, incognito);
+    }
+    crate::board::emit_board_updated(&app, &state);
+    crate::board::open_board_window(&app, true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_pin_image(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    custom_path: Option<String>,
+) -> Result<String, String> {
+    let pin = state
+        .pins
+        .read()
+        .get(window.label())
+        .cloned()
+        .ok_or_else(|| "未找到贴图数据".to_string())?;
+    if pin.rgba.is_empty() || pin.width == 0 || pin.height == 0 {
+        return Err("贴图像素数据不可用".to_string());
+    }
+    let (incognito, img_format, img_quality, dir_str, hist_mb, hist_days) = {
+        let s = state.settings.read();
+        (
+            s.incognito_mode,
+            s.image_format.clone(),
+            s.image_quality,
+            s.screenshot_dir.clone(),
+            s.history_max_mb,
+            s.history_retention_days,
+        )
+    };
+    let automatic = custom_path.is_none();
+    let target_path = if let Some(p) = custom_path {
+        PathBuf::from(p)
+    } else {
+        let dir = PathBuf::from(&dir_str);
+        fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
+        let ts = Local::now().format("%Y%m%d_%H%M%S");
+        let ext = default_ext_for_format(&img_format);
+        dir.join(format!("YeahShot_Pin_{ts}.{ext}"))
+    };
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    let final_path = write_rgba_by_settings(
+        target_path,
+        &pin.rgba,
+        pin.width,
+        pin.height,
+        &img_format,
+        img_quality,
+        automatic,
+    )?;
+    let path_str = final_path.to_string_lossy().into_owned();
+    if !incognito {
+        state
+            .history
+            .add_screenshot(&pin.rgba, pin.width, pin.height, path_str.clone(), hist_mb, hist_days);
+    }
+    Ok(path_str)
+}
+
+#[tauri::command]
+pub async fn fetch_remote_image_data_url(
+    state: State<'_, AppState>,
+    url: String,
+    referer: Option<String>,
+) -> Result<Option<String>, String> {
+    let trimmed = url.trim().to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Ok(None);
+    }
+    let proxy_url = state.settings.read().proxy_url.clone();
+    let (eff_proxy, no_proxy) = crate::translate::resolve_effective_proxy(&proxy_url);
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(16))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    if !eff_proxy.is_empty() {
+        if let Ok(mut p) = reqwest::Proxy::all(&eff_proxy) {
+            if !no_proxy.is_empty() {
+                p = p.no_proxy(reqwest::NoProxy::from_string(&no_proxy));
+            }
+            builder = builder.proxy(p);
+        }
+    }
+    let client = builder.build().map_err(|e| format!("初始化网络客户端失败: {e}"))?;
+    let mut req = client.get(&trimmed).header(
+        reqwest::header::ACCEPT,
+        "image/avif,image/webp,image/apng,image/gif,image/*,*/*;q=0.8",
+    );
+    if let Some(ref rf) = referer {
+        if rf.starts_with("http://") || rf.starts_with("https://") {
+            req = req.header(reqwest::header::REFERER, rf);
+        }
+    }
+    let Ok(resp) = req.send().await else {
+        return Ok(None);
+    };
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !(ct.starts_with("image/") || ct == "application/octet-stream" || ct.is_empty()) {
+        return Ok(None);
+    }
+    if resp.content_length().unwrap_or(0) > 20 * 1024 * 1024 {
+        return Err("远程图片过大（超过 20MB）".to_string());
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return Ok(None);
+    };
+    if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let mime = if ct.starts_with("image/") {
+        ct.split(';').next().unwrap_or("image/png").trim().to_string()
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png".to_string()
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg".to_string()
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif".to_string()
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp".to_string()
+    } else {
+        return Ok(None);
+    };
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(Some(format!("data:{mime};base64,{b64}")))
 }
 
 async fn try_native_picture(app: &AppHandle, pin: &Arc<PinData>, origin: Option<(i32, i32)>) -> bool {
@@ -3367,35 +3944,45 @@ pub fn record_color_history(
 }
 
 #[tauri::command]
-pub fn query_history(
+pub async fn query_history(
     state: State<'_, AppState>,
     kind: Option<HistoryKind>,
     search: Option<String>,
     favorites_only: Option<bool>,
     limit: Option<usize>,
-) -> HistoryQueryResult {
-    let (items, stats) = state.history.query(
-        kind,
-        search.as_deref().unwrap_or(""),
-        favorites_only.unwrap_or(false),
-        limit.unwrap_or(200),
-    );
-    HistoryQueryResult { items, stats }
+) -> Result<HistoryQueryResult, String> {
+    let history = state.history.clone();
+    tokio::task::spawn_blocking(move || {
+        let pending = history.pending();
+        let (items, stats) = history.query(
+            kind,
+            search.as_deref().unwrap_or(""),
+            favorites_only.unwrap_or(false),
+            limit.unwrap_or(200),
+        );
+        HistoryQueryResult { items, stats, pending }
+    }).await.map_err(|_| "读取历史失败".to_string())
 }
 
 #[tauri::command]
-pub fn toggle_history_favorite(state: State<'_, AppState>, id: String) -> Option<bool> {
-    state.history.toggle_favorite(&id)
+pub async fn toggle_history_favorite(state: State<'_, AppState>, id: String) -> Result<Option<bool>, String> {
+    let history = state.history.clone();
+    tokio::task::spawn_blocking(move || history.toggle_favorite(&id))
+        .await.map_err(|_| "更新收藏失败".to_string())
 }
 
 #[tauri::command]
-pub fn delete_history_item(state: State<'_, AppState>, id: String) -> bool {
-    state.history.delete_item(&id)
+pub async fn delete_history_item(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let history = state.history.clone();
+    tokio::task::spawn_blocking(move || history.delete_item(&id))
+        .await.map_err(|_| "删除记录失败".to_string())
 }
 
 #[tauri::command]
-pub fn clear_history(state: State<'_, AppState>, keep_favorites: bool) -> bool {
-    state.history.clear(keep_favorites)
+pub async fn clear_history(state: State<'_, AppState>, keep_favorites: bool) -> Result<bool, String> {
+    let history = state.history.clone();
+    tokio::task::spawn_blocking(move || history.clear(keep_favorites))
+        .await.map_err(|_| "清空历史失败".to_string())
 }
 
 #[tauri::command]
@@ -3649,6 +4236,7 @@ pub fn save_settings(
         let _ = crate::clipboard::store::change("prune", "", current.clipboard_limit, current.clipboard_mb);
     }
     if previous.incognito_mode != current.incognito_mode {
+        state.switch_board_mode(&app);
         if let Some(tray) = app.tray_by_id("main-tray") {
             let _ = tray.set_tooltip(Some(if current.incognito_mode {
                 "YeahShot · 无痕模式"
@@ -4053,6 +4641,7 @@ pub async fn start_stitch_session(
     *state.active_frame.write() = None;
     state.frame_stack.write().clear();
     *state.pending_payload.write() = None;
+    state.session_staged_count.store(0, Ordering::Release);
 
     let session = StitchSession::new(parsed_mode, abs_x, abs_y, cw, ch, initial_rgba);
     let initial_status = session.status();
@@ -4841,6 +5430,7 @@ pub async fn start_gif_session(
     *state.active_frame.write() = None;
     state.frame_stack.write().clear();
     *state.pending_payload.write() = None;
+    state.session_staged_count.store(0, Ordering::Release);
 
     let mut session = GifRecSession::new(abs_x, abs_y, cw, ch, GifRecConfig::default());
     session.preview_version=NEXT_GIF_ID.load(Ordering::Relaxed)<<24;
@@ -5165,6 +5755,32 @@ pub async fn finish_gif_session(app:AppHandle,state:State<'_,AppState>,action:St
     };
 
     let _result_label = match action.as_str() {
+        "board" => {
+            if !incognito {
+                state.history.add_gif(
+                    &gif_bytes,
+                    first_rgba.as_deref().map(Vec::as_slice),
+                    ow,
+                    oh,
+                    duration_ms,
+                    frame_count,
+                    String::new(),
+                    max_mb,
+                    retention_days,
+                );
+            }
+            state.board_for(incognito).push_gif(
+                ow,
+                oh,
+                gif_bytes.to_vec(),
+                None,
+                Some("录制 GIF".to_string()),
+                incognito,
+            );
+            crate::board::emit_board_updated(&app, &state);
+            crate::board::open_board_window(&app, true);
+            "board".to_string()
+        }
         "copy" => {
             let gif_disk_path = if !incognito {
                 state.history.add_gif(

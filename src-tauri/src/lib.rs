@@ -1,7 +1,9 @@
 mod glass;
 mod clipboard;mod popup;
-pub mod capture;
+pub mod board;
+mod capture;
 pub mod commands;
+pub mod platform;
 pub mod shared_frame;
 pub mod diagnostics;
 pub mod gif_rec;
@@ -82,6 +84,22 @@ pub fn keep_tray_alive(event: tauri::RunEvent) {
     }
 }
 
+fn handle_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
+    match event {
+        tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+            api.prevent_exit();
+        }
+        tauri::RunEvent::ExitRequested { code: Some(_), .. } | tauri::RunEvent::Exit => {
+            if let Some(state) = app.try_state::<AppState>() {
+                let _ = state
+                    .history
+                    .flush_pending(std::time::Duration::from_secs(5));
+            }
+        }
+        _ => {}
+    }
+}
+
 // Only upgrade the old, argument-free entry pointing at this installed binary.
 // Preserve custom arguments and the user's Task Manager enable/disable choice.
 fn migrate_tray_startup() {
@@ -153,26 +171,163 @@ pub fn run() {
                     responder.respond(Response::builder().status(if bytes.is_some(){200}else{404}).header(header::CONTENT_TYPE,"image/jpeg").header(header::ACCESS_CONTROL_ALLOW_ORIGIN,"*").header("Cache-Control","no-store").body(bytes.unwrap_or_default()).unwrap());
                 });return
             }
-            let response=(||{
             let uri = request.uri().path();
+            let app_handle = ctx.app_handle().clone();
+
+            // Offload disk I/O & LOD decode/resize endpoints onto the blocking thread pool so
+            // multi-image Board / History / Clipboard loads parallelize across all CPU cores
+            // without ever stalling WebView2's custom protocol pump.
+            if let Some(rest) = uri.strip_prefix("/staged/") {
+                let (stage_id, lod) = match rest.split_once('/') {
+                    Some((id, "low")) => (id.to_string(), board::BoardLod::Low),
+                    Some((id, "mid")) => (id.to_string(), board::BoardLod::Mid),
+                    Some((id, "full")) => (id.to_string(), board::BoardLod::Full),
+                    _ => {
+                        let q = request.uri().query().unwrap_or("");
+                        let l = if q.contains("lod=low") {
+                            board::BoardLod::Low
+                        } else if q.contains("lod=mid") || q.contains("preview=1") {
+                            board::BoardLod::Mid
+                        } else {
+                            board::BoardLod::Full
+                        };
+                        (rest.to_string(), l)
+                    }
+                };
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = app_handle.state::<AppState>();
+                    let incognito = state.settings.read().incognito_mode;
+                    let resp = if let Some((bytes, mime)) =
+                        state.board_for(incognito).read_media_bytes(&stage_id, lod, incognito)
+                    {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, mime)
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .header("Cache-Control", "public, max-age=31536000, immutable")
+                            .body(bytes)
+                            .unwrap()
+                    } else if let Some(clip) =
+                        state.staged_clips.read().iter().find(|c| c.id == stage_id)
+                    {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "image/png")
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .header("Cache-Control", "no-store")
+                            .body(clip.png_bytes.clone())
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .body(Vec::new())
+                            .unwrap()
+                    };
+                    responder.respond(resp);
+                });
+                return;
+            }
+            if let Some(hist_id) = uri.strip_prefix("/history-original/") {
+                let hist_id = hist_id.to_string();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = app_handle.state::<AppState>();
+                    let resp = if let Some(bytes) = state.history.read_full_image_bytes(&hist_id) {
+                        let mime = if bytes.starts_with(b"GIF8") {
+                            "image/gif"
+                        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                            "image/jpeg"
+                        } else if bytes.starts_with(b"RIFF") {
+                            "image/webp"
+                        } else {
+                            "image/png"
+                        };
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, mime)
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .header("Cache-Control", "max-age=3600")
+                            .body(bytes)
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .body(Vec::new())
+                            .unwrap()
+                    };
+                    responder.respond(resp);
+                });
+                return;
+            }
+            if let Some(hist_id) = uri.strip_prefix("/history/") {
+                let hist_id = hist_id.to_string();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = app_handle.state::<AppState>();
+                    let resp = if let Some(jpg) = state.history.read_thumbnail_bytes(&hist_id) {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "image/jpeg")
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .header("Cache-Control", "max-age=3600")
+                            .body(jpg)
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .body(Vec::new())
+                            .unwrap()
+                    };
+                    responder.respond(resp);
+                });
+                return;
+            }
+            for (prefix, folder, ext, mime) in [
+                ("/clipboard-thumb/", "thumbs", "jpg", "image/jpeg"),
+                ("/clipboard-image/", "images", "png", "image/png"),
+            ] {
+                if let Some(id) = uri
+                    .strip_prefix(prefix)
+                    .filter(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    if matches!(ctx.webview_label(), "settings" | "clipboard-popup") {
+                        let id = id.to_string();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let resp = if let Ok(data) = std::fs::read(
+                                clipboard::store::root().join(format!("{folder}/{id}.{ext}")),
+                            ) {
+                                Response::builder()
+                                    .header(header::CONTENT_TYPE, mime)
+                                    .header("Cache-Control", "max-age=3600")
+                                    .body(data)
+                                    .unwrap()
+                            } else {
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                                    .body(Vec::new())
+                                    .unwrap()
+                            };
+                            responder.respond(resp);
+                        });
+                        return;
+                    }
+                }
+            }
+
+            let response=(||{
             let app = ctx.app_handle();
             let state = app.state::<AppState>();
 
             if let Some(label)=uri.strip_prefix("/glass-backdrop/").and_then(|x|x.split('/').next()).filter(|l|*l==ctx.webview_label()){
                 if let Some(r)=glass::response(label){return r}
             }
-            for (prefix,folder,ext,mime) in [("/clipboard-thumb/","thumbs","jpg","image/jpeg"),("/clipboard-image/","images","png","image/png")] {
-                if let Some(id)=uri.strip_prefix(prefix).filter(|id|id.len()==16&&id.bytes().all(|b|b.is_ascii_hexdigit())){
-                    if matches!(ctx.webview_label(),"settings"|"clipboard-popup"){
-                    if let Ok(data)=std::fs::read(clipboard::store::root().join(format!("{folder}/{id}.{ext}"))){
-                        return Response::builder().header(header::CONTENT_TYPE,mime).header("Cache-Control","no-store").body(data).unwrap()
-                    }}
-                }
-            }
             if let Some(id_str) = uri.strip_prefix("/frame/") {
                 if let Ok(req_id) = id_str.parse::<u64>() {
                     if let Some(frame) = state.active_frame.read().as_ref() {
                         if frame.id == req_id {
+                            capture::perf::mark_frame_transferred(req_id);
                             return Response::builder()
                                 .status(StatusCode::OK)
                                 .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -193,25 +348,6 @@ pub fn run() {
                         .body(pin.rgba.clone())
                         .unwrap();
                 }
-            } else if let Some(hist_id) = uri.strip_prefix("/history-original/") {
-                if let Some(bytes) = state.history.read_full_image_bytes(hist_id) {
-                    let mime = if bytes.starts_with(b"GIF8") {
-                        "image/gif"
-                    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                        "image/jpeg"
-                    } else if bytes.starts_with(b"RIFF") {
-                        "image/webp"
-                    } else {
-                        "image/png"
-                    };
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, mime)
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .header("Cache-Control", "max-age=3600")
-                        .body(bytes)
-                        .unwrap();
-                }
             } else if uri.starts_with("/gif-preview/") {
                 if let Some(sess) = state.gif_rec.read().as_ref() {
                     if let Some(gif_bytes) = sess.encoded_gif.as_ref().filter(|_|uri.strip_prefix("/gif-preview/").and_then(|v|v.parse().ok())==Some(sess.preview_version)) {
@@ -224,16 +360,6 @@ pub fn run() {
                             .unwrap();
                     }
                 }
-            } else if let Some(hist_id) = uri.strip_prefix("/history/") {
-                if let Some(jpg) = state.history.read_thumbnail_bytes(hist_id) {
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "image/jpeg")
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .header("Cache-Control", "max-age=3600")
-                        .body(jpg)
-                        .unwrap();
-                }
             } else if uri.starts_with("/stitch-preview/") {
                 if let Some(sess) = state.stitch.read().as_ref() {
                     return Response::builder()
@@ -242,16 +368,6 @@ pub fn run() {
                         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                         .header("Cache-Control", "no-store")
                         .body(sess.preview_jpeg_bytes().to_vec())
-                        .unwrap();
-                }
-            } else if let Some(stage_id) = uri.strip_prefix("/staged/") {
-                if let Some(clip) = state.staged_clips.read().iter().find(|c| c.id == stage_id) {
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "image/png")
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .header("Cache-Control", "no-store")
-                        .body(clip.png_bytes.clone())
                         .unwrap();
                 }
             }
@@ -343,15 +459,43 @@ pub fn run() {
             commands::clear_staged_clips,
             commands::stage_selection_clip,
             commands::stitch_staged_clips,
+            board::get_board_state,
+            board::save_board_layout,
+            board::rename_board,
+            board::open_board,
+            board::hide_board,
+            board::set_board_always_on_top,
+            board::set_board_hide_on_capture,
+            board::remove_board_items,
+            board::clear_board,
+            board::add_external_images_to_board,
+            board::add_media_bytes_to_board,
+            board::add_text_to_board,
+            board::add_url_to_board,
+            board::add_history_item_to_board,
+            board::add_clipboard_item_to_board,
+            board::paste_clipboard_to_board,
+            board::send_history_to_board,
+            board::copy_board_item,
+            board::save_board_item,
+            board::save_board_items,
+            board::pin_board_item,
+            board::ocr_board_item,
+            board::compose_board_collage,
             commands::cancel_translation,
             commands::copy_selection_image,
             commands::copy_annotated_png,
+            commands::copy_annotated_bytes,
             commands::save_selection_image,
             commands::save_annotated_png,
+            commands::save_annotated_bytes,
             commands::create_pin_window,
             commands::get_pin_data,
             commands::close_pin_window,
             commands::copy_pin_image,
+            commands::send_pin_to_board,
+            commands::save_pin_image,
+            commands::fetch_remote_image_data_url,
             commands::set_pin_click_through,
             commands::open_search_popup,
             commands::open_external_url,
@@ -379,6 +523,7 @@ pub fn run() {
             commands::delete_model_profile,
             commands::report_runtime_glass,
             commands::get_runtime_glass_status,
+            commands::get_capture_perf_summary,
             commands::export_diagnostics,
             commands::open_logs_folder,
             commands::settings_ready,
@@ -431,7 +576,7 @@ pub fn run() {
         ])
         .build(context)
         .expect("error while building YeahShot")
-        .run(move |_, event| {
-            keep_tray_alive(event);
+        .run(move |app, event| {
+            handle_run_event(app, event);
         });
 }

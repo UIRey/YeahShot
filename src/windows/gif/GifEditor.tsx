@@ -9,6 +9,7 @@ import {
   Copy,
   Download,
   FolderDown,
+  Layers,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -119,7 +120,7 @@ export function GifEditor({
     const r = rail.current!.getBoundingClientRect();
     move(side, Math.round(((x - r.left - 7) / (r.width - 14)) * last));
   }
-  async function finish(action: "copy" | "save" | "saveAs") {
+  async function finish(action: "copy" | "save" | "saveAs" | "board") {
     if (pending.current || !valid) return;
     pending.current = true;
     lock(true);
@@ -140,7 +141,7 @@ export function GifEditor({
         return;
       }
       const bytes = await invoke<number>("finish_gif_session", {
-        action: action === "copy" ? "copy" : "save",
+        action: action === "copy" ? "copy" : action === "board" ? "board" : "save",
         customPath,
         options: {
           version: ver,
@@ -154,7 +155,11 @@ export function GifEditor({
       percent(100);
       done(true);
       tell(
-        (action === "copy" ? "已复制" : "已保存") +
+        (action === "copy"
+          ? "已复制"
+          : action === "board"
+            ? "已加入画板"
+            : "已保存") +
           " · " +
           fmt(bytes) +
           " · " +
@@ -459,6 +464,12 @@ export function GifEditor({
             >
               <Copy />
               复制
+            </button>
+          </div>
+          <div className="gifBoardRow">
+            <button disabled={!valid} onClick={() => finish("board")}>
+              <Layers />
+              加入画板
             </button>
           </div>
         </>

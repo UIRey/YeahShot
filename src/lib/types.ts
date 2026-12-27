@@ -9,9 +9,61 @@ export interface HotkeySettings {
   translateCapture: string;
   screenshotCapture: string;
   nestedCapture: string;
+  boardToggle: string;
   colorPicker: string;
   repeatTranslate: string;
   clipboardTranslate: string; clipboardHistory:string;
+}
+
+export interface BoardViewport {
+  panX: number;
+  panY: number;
+  zoom: number;
+}
+
+export interface BoardGroup {
+  id: string;
+  name: string;
+}
+
+export type BoardItemKind = "image" | "gif" | "text";
+export type BoardTextStyle = "note" | "code" | "link" | "color" | "translate";
+
+export interface BoardItem {
+  id: string;
+  kind?: BoardItemKind;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  displayW: number;
+  displayH: number;
+  zIndex: number;
+  depth: number;
+  isCollage: boolean;
+  createdLabel: string;
+  pinnedPos?: boolean;
+  groupId?: string | null;
+  textContent?: string | null;
+  textSecondary?: string | null;
+  textStyle?: BoardTextStyle | null;
+  sourceLabel?: string | null;
+}
+
+export interface BoardStateDto {
+  saveFailed?: boolean;
+  version?: number;
+  boardId?: string;
+  boardName?: string;
+  items: BoardItem[];
+  groups: BoardGroup[];
+  viewport: BoardViewport;
+  arrangeMode: "auto" | "free";
+  showGrid: boolean;
+  alwaysOnTop: boolean;
+  hideOnCapture: boolean;
+  incognito: boolean;
+  maxItems: number;
 }
 
 export interface ModelProfileDto {
@@ -326,6 +378,7 @@ export interface HistoryStats {
 }
 
 export interface HistoryQueryResult {
+  pending?: boolean;
   items: HistoryItem[];
   stats: HistoryStats;
 }

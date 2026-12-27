@@ -18,8 +18,12 @@ fn default_nested_hotkey() -> String {
     "Alt+F1".to_string()
 }
 
+fn default_board_hotkey() -> String {
+    "Alt+B".to_string()
+}
+
 fn default_provider_id() -> String {
-    "deepseek".to_string()
+    "builtin_free".to_string()
 }
 
 fn default_prompt_template_id() -> String {
@@ -83,6 +87,8 @@ pub struct HotkeySettings {
     #[serde(default="clip_key")] pub clipboard_history:String,
     #[serde(default = "default_nested_hotkey")]
     pub nested_capture: String,
+    #[serde(default = "default_board_hotkey")]
+    pub board_toggle: String,
 }
 
 impl Default for HotkeySettings {
@@ -94,6 +100,7 @@ impl Default for HotkeySettings {
             repeat_translate: default_repeat_hotkey(),
             clipboard_translate: default_clipboard_hotkey(),clipboard_history:clip_key(),
             nested_capture: default_nested_hotkey(),
+            board_toggle: default_board_hotkey(),
         }
     }
 }
@@ -218,7 +225,7 @@ impl Default for AppSettings {
             glass_tier: "L2".to_string(),
             adaptive_glass: true,
             color_format: "HEX".to_string(),
-            ocr_idle_unload_secs: 90,
+            ocr_idle_unload_secs: 300,
             ocr_tier: default_ocr_tier(),
             target_lang: "auto".to_string(),
             provider_id: default_provider_id(),

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { safeListen as listen } from "./safeListen";
 import { formatKeyEventToShortcut } from "./shortcut";
 import type { HotkeySettings, SettingsDto } from "./types";
 
@@ -49,7 +49,7 @@ export function useCaptureHotkeys(disabled = false): void {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (disabledRef.current || e.isComposing || e.repeat) return;
-      const target = e.target as HTMLElement | null;
+      const target = e.target instanceof Element ? e.target : null;
       // Preserve typing/editing shortcuts but let function keys work in focused controls.
       if (target?.closest("input,textarea,select,[contenteditable=true]") &&
           !/^F(?:[1-9]|1\d|2[0-4])$/.test(e.key)) return;

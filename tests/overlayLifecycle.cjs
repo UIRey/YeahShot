@@ -268,9 +268,9 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
   const draw=(event,x,y,shiftKey=false)=>document.querySelector('canvas.h-full.w-full').dispatchEvent(new MouseEvent(event,{bubbles:true,cancelable:true,clientX:x,clientY:y,shiftKey}));
   if(draw("mousedown",30,30))throw Error("default focus not prevented");
   await tick(200);
-  const field=document.querySelector('input[placeholder^="输入批注"]');
+  const field=document.querySelector('[data-annotation-input]');
   if(!field||field!==document.activeElement)throw Error("focus lost");
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(field,"示例");
+  Object.getOwnPropertyDescriptor(field.tagName==="TEXTAREA"?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,"value").set.call(field,"示例");
   field.dispatchEvent(new Event("input",{bubbles:true}));await tick();
   field.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,isComposing:true}));await tick();
   if(view.shapes.length)throw Error("IME submitted");

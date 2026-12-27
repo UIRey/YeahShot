@@ -1536,8 +1536,30 @@ function Result({
     };
   });
 
+  async function sendToBoard(overrideText?: string) {
+    const primary = (
+      overrideText ?? (done && translation.trim() ? translation : original)
+    ).trim();
+    if (!primary) return;
+    const isBilingual = !overrideText && done && translation.trim() && original.trim();
+    try {
+      await invoke("add_text_to_board", {
+        text: primary,
+        secondary: isBilingual ? original.trim() : null,
+        style: isBilingual ? "translate" : "note",
+        sourceLabel: isBilingual ? "大爆炸双语" : "文字提取",
+        anchorX: null,
+        anchorY: null,
+      });
+      warn("已加入画板");
+    } catch (e) {
+      errorOf(e);
+    }
+  }
+
   const more: Choice[] = [
     ...(narrow ? [["置顶" + (top ? " ✓" : ""), toggleTop] as Choice] : []),
+    ["加入画板", () => void sendToBoard(), !full || inflight],
     ...(["搜索", "解释"] as const).flatMap((action) =>
       both
         ? ([
@@ -1640,6 +1662,11 @@ function Result({
       ? [["拆分为单字", () => explode(word, side)] as Choice]
       : []),
     ...(has && !invalid ? actions : []),
+    [
+      "加入画板",
+      () => void sendToBoard(has && !invalid ? picked || undefined : undefined),
+      invalid || (!full && !has) || inflight,
+    ],
   ];
   function popup(name: string, items: Choice[]) {
     return menu === name ? (

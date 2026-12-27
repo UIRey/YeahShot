@@ -4,6 +4,7 @@ import {
   Save,
   Languages,
   ExternalLink,
+  Layers,
   Star,
   Trash2,
   Image as Photo,
@@ -16,6 +17,7 @@ import { useEffect, useState, useRef, useLayoutEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
+import { useAssetDrag } from "@/components/workspace/AssetDragContext";
 type Entry = {
   id: string;
   text: string;
@@ -44,20 +46,37 @@ export type ClipboardFilters = { q: string; filter: string };
 export function ClipboardPanel({
   savedFilters,
   quick = false,
+  sidebar = false,
+  autoFocusSearch = false,
+  onAddImageToBoard,
   canRelease,
 }: {
   savedFilters?: React.MutableRefObject<ClipboardFilters | null>;
   quick?: boolean;
+  sidebar?: boolean;
+  autoFocusSearch?: boolean;
+  onAddImageToBoard?: (id: string) => void;
   canRelease?: React.MutableRefObject<boolean>;
 }) {
+  const { beginAssetPointerDown, consumeDragClickSuppression } = useAssetDrag();
   const [entries, set] = useState<Entry[]>([]),
     [q, query] = useState(savedFilters?.current?.q ?? ""),
     [filter, choose] = useState(savedFilters?.current?.filter ?? "All"),
     [index, select] = useState(0);
   const [notice, notify] = useState(""),
-    [status, show] = useState("");
+    [status, show] = useState(""),
+    [clipFlags, setClipFlags] = useState<{ enabled: boolean; private: boolean }>({
+      enabled: true,
+      private: false,
+    }),
+    [enablingClip, setEnablingClip] = useState(false);
   const grid = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (autoFocusSearch) {
+      requestAnimationFrame(() => input.current?.focus());
+    }
+  }, [autoFocusSearch]);
   useEffect(() => {
     let version = 0,
       hidden = false;
@@ -83,12 +102,13 @@ export function ClipboardPanel({
         if (ticket !== version) return;
         const list = await invoke<Entry[]>("list_clipboard_entries");
         if (ticket !== version) return;
+        setClipFlags({ enabled: Boolean(s.enabled), private: Boolean(s.private) });
         show(
           s.private
             ? "无痕模式 · 已暂停记录"
             : s.enabled
               ? ""
-              : "历史已关闭 · 在通用设置中开启",
+              : "历史已关闭 · 可点击下方按钮立即开启",
         );
         set(list);
       } catch (e) {
@@ -169,7 +189,7 @@ export function ClipboardPanel({
   }, [cursor, quick]);
   useLayoutEffect(() => {
     const wall = grid.current;
-    if (quick || !wall) return;
+    if (quick || sidebar || !wall) return;
     const cards = Array.from(wall.querySelectorAll<HTMLElement>(".clip-slot"));
     const layout = () => {
       const gap = 12;
@@ -192,8 +212,12 @@ export function ClipboardPanel({
     const observer = new ResizeObserver(layout);
     observer.observe(wall);
     cards.forEach((card) => observer.observe(card));
-    return () => observer.disconnect();
-  }, [quick, entries, q, filter, matches]);
+    wall.addEventListener("load", layout, true);
+    return () => {
+      wall.removeEventListener("load", layout, true);
+      observer.disconnect();
+    };
+  }, [quick, sidebar, entries, q, filter, matches]);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => notify(""), 2300);
@@ -219,7 +243,7 @@ export function ClipboardPanel({
     <section
       className={
         "relative flex h-full min-h-0 flex-col text-xs text-slate-100 " +
-        (quick ? "gap-2" : "mx-auto w-full max-w-3xl gap-4")
+        (quick ? "gap-2" : sidebar ? "w-full gap-2.5" : "mx-auto w-full max-w-3xl gap-4")
       }
       onKeyDown={(e) => {
         if (!quick || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -242,12 +266,20 @@ export function ClipboardPanel({
         e.preventDefault();
       }}
     >
-      <div className={quick ? "contents" : "prism-glass-card flex flex-col-reverse gap-3 rounded-2xl p-4"}>
-      <div className="flex gap-2">
+      <div
+        className={
+          quick
+            ? "contents"
+            : sidebar
+              ? "flex flex-col gap-2"
+              : "prism-glass-card flex flex-col-reverse gap-3 rounded-2xl p-4"
+        }
+      >
+      <div className="flex gap-1.5">
         <input
           ref={input}
           placeholder="搜索剪贴板"
-          className="min-w-0 flex-1 bg-white/10 p-2 rounded-[10px] outline-sky-400"
+          className="min-w-0 flex-1 rounded-[10px] border border-white/10 bg-white/[0.07] px-2.5 py-1.5 text-xs outline-sky-400"
           value={q}
           onChange={(e) => {
             query(e.target.value);
@@ -258,10 +290,11 @@ export function ClipboardPanel({
           <button onClick={() => panel("clipboard")}>管理</button>
         ) : (
           <button
-            className="rounded-lg px-3 text-slate-400 hover:bg-rose-500/10 hover:text-rose-400"
+            className="shrink-0 rounded-lg px-2 text-[11px] text-slate-400 hover:bg-rose-500/10 hover:text-rose-400"
             onClick={() => act("clear")}
+            title="清空非收藏记录"
           >
-            清空非收藏
+            {sidebar ? "清空" : "清空非收藏"}
           </button>
         )}
       </div>
@@ -272,7 +305,16 @@ export function ClipboardPanel({
             <button
               key={k}
               aria-pressed={k === filter}
-              className={quick ? "px-2 py-1 hover:bg-white/10 aria-pressed:bg-sky-500 rounded-lg" : "px-3 py-1.5 "+(k===filter?"ys-pill-btn-active":"ys-pill-btn text-slate-400")}
+              className={
+                quick
+                  ? "px-2 py-1 hover:bg-white/10 aria-pressed:bg-sky-500 rounded-lg"
+                  : sidebar
+                    ? "rounded-lg px-2 py-1 text-[11px] " +
+                      (k === filter
+                        ? "bg-sky-500/22 text-sky-200 ring-1 ring-sky-400/40"
+                        : "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200")
+                    : "px-3 py-1.5 " + (k === filter ? "ys-pill-btn-active" : "ys-pill-btn text-slate-400")
+              }
               onClick={() => {
                 choose(k);
                 select(0);
@@ -296,10 +338,43 @@ export function ClipboardPanel({
           {notice || status}
         </small>
       )}
+      {!clipFlags.private && !clipFlags.enabled && (
+        <div className="flex flex-col items-center gap-2 rounded-xl border border-sky-400/25 bg-sky-500/10 p-3 text-center">
+          <p className="text-[11px] leading-relaxed text-slate-300">
+            开启后将自动在本机记录最近复制的文本、代码、链接、色值与图片，随时拖入画板。
+          </p>
+          <button
+            type="button"
+            disabled={enablingClip}
+            onClick={async () => {
+              setEnablingClip(true);
+              try {
+                await panel("enable_clipboard");
+                setClipFlags((prev) => ({ ...prev, enabled: true }));
+                show("");
+                notify("已开启剪贴板历史记录");
+              } catch (err) {
+                notify(String(err));
+              } finally {
+                setEnablingClip(false);
+              }
+            }}
+            className="rounded-lg bg-sky-500/25 px-3 py-1.5 text-[11px] font-medium text-sky-100 ring-1 ring-sky-400/40 transition hover:bg-sky-500/40 disabled:opacity-50"
+          >
+            {enablingClip ? "正在开启…" : "立即开启剪贴板记录"}
+          </button>
+        </div>
+      )}
       <div
         key={filter}
         ref={grid}
-        className={quick ? "overflow-auto flex-1 space-y-2" : "clip-grid"}
+        className={
+          quick
+            ? "overflow-auto flex-1 space-y-2"
+            : sidebar
+              ? "min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5"
+              : "clip-grid"
+        }
       >
         {!rows.length && (
           <p className="col-span-full text-center p-6 text-slate-400">
@@ -346,6 +421,142 @@ export function ClipboardPanel({
                 {e.pinned && "★"}
               </button>
             </div>
+          ) : sidebar ? (
+            <article
+              key={e.id}
+              onPointerDown={(ev) =>
+                beginAssetPointerDown(
+                  e.kind === "Image"
+                    ? {
+                        source: "clipboard",
+                        id: e.id,
+                        thumbUrl: "http://capture.localhost/clipboard-thumb/" + e.id,
+                        label: "剪贴板图片",
+                      }
+                    : e.kind === "Color"
+                      ? {
+                          source: "clipboard",
+                          id: e.id,
+                          colorHex: e.text.trim(),
+                          label: "剪贴板色值",
+                        }
+                      : {
+                          source: "clipboard",
+                          id: e.id,
+                          previewText: e.text,
+                          label: `剪贴板${filters[e.kind] ?? "文本"}`,
+                        },
+                  ev,
+                )
+              }
+              className="group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
+            >
+              <div className="mb-1.5 flex items-center justify-between gap-1 text-[11px] text-slate-400">
+                <span className="flex items-center gap-1">
+                  {(() => {
+                    const Icon = kindIcons[e.kind] ?? FileText;
+                    return <Icon size={12.5} className="text-sky-300" />;
+                  })()}
+                  <span>{filters[e.kind] ?? "文本"}</span>
+                  {e.pinned && (
+                    <Star size={11} className="fill-amber-400 text-amber-400" />
+                  )}
+                </span>
+                <div
+                  data-no-drag="true"
+                  className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100"
+                >
+                  {onAddImageToBoard && (
+                    <button
+                      type="button"
+                      title="加入画板"
+                      aria-label="加入画板"
+                      onClick={() => onAddImageToBoard(e.id)}
+                      className="rounded-md bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/35"
+                    >
+                      加入画板
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    title="复制"
+                    aria-label="复制"
+                    onClick={() => void act("copy", e)}
+                    className="rounded-md p-1 text-slate-300 hover:bg-white/10"
+                  >
+                    <Copy size={12} />
+                  </button>
+                  {e.kind !== "Image" && (
+                    <button
+                      type="button"
+                      title="翻译"
+                      aria-label="翻译"
+                      onClick={() => void act("translate", e)}
+                      className="rounded-md p-1 text-slate-300 hover:bg-white/10"
+                    >
+                      <Languages size={12} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    title={e.pinned ? "取消收藏" : "收藏"}
+                    aria-label={e.pinned ? "取消收藏" : "收藏"}
+                    onClick={() => void act("star", e)}
+                    className="rounded-md p-1 text-slate-300 hover:bg-white/10"
+                  >
+                    <Star
+                      size={12}
+                      className={e.pinned ? "fill-amber-400 text-amber-400" : ""}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    title="删除"
+                    aria-label="删除"
+                    onClick={() => void act("delete", e)}
+                    className="rounded-md p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+              <button
+                type="button"
+                title={e.kind === "Image" ? "拖入画板，或点击复制" : "点击复制"}
+                className="block w-full text-left"
+                onClick={() => {
+                  if (consumeDragClickSuppression()) return;
+                  void act("copy", e);
+                }}
+              >
+                {e.kind === "Image" ? (
+                  <img
+                    alt="剪贴板图片"
+                    loading="lazy"
+                    draggable={false}
+                    className="max-h-32 w-full rounded-lg bg-black/30 object-contain"
+                    src={"http://capture.localhost/clipboard-thumb/" + e.id}
+                  />
+                ) : (
+                  <div className="space-y-1">
+                    {e.kind === "Color" && (
+                      <span
+                        className="block h-6 rounded-md border border-white/15"
+                        style={{ backgroundColor: e.text.trim() }}
+                      />
+                    )}
+                    <span
+                      className={`line-clamp-3 break-all text-[11.5px] leading-relaxed text-slate-200 ${
+                        e.kind === "Code" ? "font-mono text-[11px]" : ""
+                      }`}
+                    >
+                      {e.text}
+                      {e.truncated ? "…" : ""}
+                    </span>
+                  </div>
+                )}
+              </button>
+            </article>
           ) : (
             <div key={e.id} className="clip-slot">
               <article className="clip-card">
@@ -367,6 +578,9 @@ export function ClipboardPanel({
                         ["copy", "复制", Copy],
                         ...(e.kind === "Image"
                           ? ([
+                              ...(onAddImageToBoard
+                                ? ([["board", "加入画板", Layers]] as const)
+                                : []),
                               ["desktop", "钉图", Pin],
                               ["save", "另存为", Save],
                             ] as const)
@@ -384,7 +598,13 @@ export function ClipboardPanel({
                         title={label}
                         aria-label={label}
                         data-action={action}
-                        onClick={() => void act(action, e)}
+                        onClick={() => {
+                          if (action === "board" && onAddImageToBoard) {
+                            onAddImageToBoard(e.id);
+                          } else {
+                            void act(action, e);
+                          }
+                        }}
                       >
                         <Icon
                           size={14}

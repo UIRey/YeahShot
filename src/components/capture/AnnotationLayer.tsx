@@ -220,10 +220,13 @@ export function getShapeBounds(s: AnnotationShape): LogicalRect {
     return { x: s.x1 - half, y: s.y1 - half, width: half * 2, height: half * 2 };
   }
   if (s.tool === "text") {
-    const f=textSizeOf(s),pad=s.textBgEnabled?.48*f:4,py=s.textBgEnabled?.24*f:4;
-    const ctx=measureCtx??=document.createElement("canvas").getContext("2d")!;
-    ctx.font='600 '+f+'px "Segoe UI", "Microsoft YaHei UI", sans-serif';
-    return {x:s.x1-pad,y:s.y1-py,width:ctx.measureText(s.text??"").width+2*pad,height:f+2*py};
+    const f = textSizeOf(s), pad = s.textBgEnabled ? 0.48 * f : 4, py = s.textBgEnabled ? 0.24 * f : 4;
+    const ctx = measureCtx ??= document.createElement("canvas").getContext("2d")!;
+    ctx.font = '600 ' + f + 'px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    const lines = (s.text ?? "").split(/\r?\n/);
+    const maxW = Math.max(8, ...lines.map((l) => ctx.measureText(l).width));
+    const totalH = lines.length > 1 ? (lines.length - 1) * f * 1.24 + f : f;
+    return { x: s.x1 - pad, y: s.y1 - py, width: maxW + 2 * pad, height: totalH + 2 * py };
   }
   const pad = s.tool === "arrow" ? Math.max(10, s.strokeWidth * 3) : s.strokeWidth + 4;
   const minX = Math.min(s.x1, s.x2) - pad;
@@ -805,19 +808,40 @@ export function renderShapesOntoContext(
       ctx.fillText(s.emoji, x1, y1 + avgScale);
       ctx.restore();
     } else if (s.tool === "text" && s.text) {
-      const fontPx=textSizeOf(s)*avgScale;
+      const fontPx = textSizeOf(s) * avgScale;
+      const lines = s.text.split(/\r?\n/);
+      const lineH = fontPx * 1.24;
       ctx.save();
       ctx.font = `600 ${fontPx}px "Segoe UI", "Microsoft YaHei UI", sans-serif`;
       ctx.textBaseline = "top";
       ctx.lineJoin = "round";
       ctx.lineWidth = Math.max(3, fontPx * 0.18);
       ctx.strokeStyle = halo;
-      if(s.textBgEnabled){
-        const w=ctx.measureText(s.text).width+.96*fontPx,h=1.48*fontPx;
-        ctx.beginPath();ctx.roundRect(x1-.48*fontPx,y1-.24*fontPx,w,h,Math.min(w,h)*.5*Math.max(0,Math.min(1,s.textBgRadiusRatio??.35)));
-        ctx.fillStyle=s.color;ctx.fill();ctx.fillStyle=contrast(s.color);
-      }else{ctx.strokeText(s.text,x1,y1);ctx.fillStyle=s.color}
-      ctx.fillText(s.text, x1, y1);
+      if (s.textBgEnabled) {
+        const maxW = Math.max(8, ...lines.map((l) => ctx.measureText(l).width));
+        const totalH = lines.length > 1 ? (lines.length - 1) * lineH + fontPx : fontPx;
+        const w = maxW + 0.96 * fontPx;
+        const h = totalH + 0.48 * fontPx;
+        ctx.beginPath();
+        ctx.roundRect(
+          x1 - 0.48 * fontPx,
+          y1 - 0.24 * fontPx,
+          w,
+          h,
+          Math.min(w, h) * 0.5 * Math.max(0, Math.min(1, s.textBgRadiusRatio ?? 0.35))
+        );
+        ctx.fillStyle = s.color;
+        ctx.fill();
+        ctx.fillStyle = contrast(s.color);
+        lines.forEach((line, idx) => ctx.fillText(line, x1, y1 + idx * lineH));
+      } else {
+        ctx.fillStyle = s.color;
+        lines.forEach((line, idx) => {
+          const ly = y1 + idx * lineH;
+          ctx.strokeText(line, x1, ly);
+          ctx.fillText(line, x1, ly);
+        });
+      }
       ctx.restore();
     }
 
@@ -846,7 +870,7 @@ export function renderShapesOntoContext(
  *   2) Crisp unblurred original selection with subtle elevated focus shadow
  *   3) All annotations (inside, crossing, and outside) with auto-contrast halos
  */
-export function compositeExportWithBackdrop(
+function buildCompositeExportCanvas(
   rgba: Uint8ClampedArray<ArrayBuffer>,
   frameW: number,
   frameH: number,
@@ -860,7 +884,7 @@ export function compositeExportWithBackdrop(
   shapes: AnnotationShape[],
   watermark?: WatermarkConfig,
   radiusPx = 0
-): string {
+): HTMLCanvasElement | null {
   const sx = frameW / Math.max(1, viewportW);
   const sy = frameH / Math.max(1, viewportH);
 
@@ -873,14 +897,14 @@ export function compositeExportWithBackdrop(
   off.width = ew;
   off.height = eh;
   const ctx = off.getContext("2d");
-  if (!ctx) return "";
+  if (!ctx) return null;
 
   // Extract raw physical pixels of export region
   const rawCanvas = document.createElement("canvas");
   rawCanvas.width = ew;
   rawCanvas.height = eh;
   const rawCtx = rawCanvas.getContext("2d");
-  if (!rawCtx) return "";
+  if (!rawCtx) return null;
 
   putFrameRegion(rawCtx, rgba, frameW, ex, ey, ew, eh);
 
@@ -963,7 +987,160 @@ export function compositeExportWithBackdrop(
     ctx.roundRect(0,0,ew,eh,Math.min(radiusPx,ew/2,eh/2))
     ctx.fill()
   }
-  return off.toDataURL("image/png");
+  return off;
+}
+
+export function compositeExportWithBackdrop(
+  rgba: Uint8ClampedArray<ArrayBuffer>,
+  frameW: number,
+  frameH: number,
+  viewportW: number,
+  viewportH: number,
+  selection: LogicalRect,
+  exportRect: LogicalRect,
+  useOutsideBackdrop: boolean,
+  backdropIsLight: boolean,
+  backdropOpacity: number,
+  shapes: AnnotationShape[],
+  watermark?: WatermarkConfig,
+  radiusPx = 0
+): string {
+  const off = buildCompositeExportCanvas(
+    rgba, frameW, frameH, viewportW, viewportH, selection, exportRect,
+    useOutsideBackdrop, backdropIsLight, backdropOpacity, shapes, watermark, radiusPx
+  );
+  return off ? off.toDataURL("image/png") : "";
+}
+
+/**
+ * Non-blocking async PNG export using Chromium's off-thread `canvas.toBlob`,
+ * preventing 150–400ms main-thread UI stalls on 4K high-DPI annotated captures.
+ */
+export async function compositeExportWithBackdropAsync(
+  rgba: Uint8ClampedArray<ArrayBuffer>,
+  frameW: number,
+  frameH: number,
+  viewportW: number,
+  viewportH: number,
+  selection: LogicalRect,
+  exportRect: LogicalRect,
+  useOutsideBackdrop: boolean,
+  backdropIsLight: boolean,
+  backdropOpacity: number,
+  shapes: AnnotationShape[],
+  watermark?: WatermarkConfig,
+  radiusPx = 0
+): Promise<string> {
+  const off = buildCompositeExportCanvas(
+    rgba, frameW, frameH, viewportW, viewportH, selection, exportRect,
+    useOutsideBackdrop, backdropIsLight, backdropOpacity, shapes, watermark, radiusPx
+  );
+  if (!off) return "";
+  const blob = await new Promise<Blob | null>((resolve) => {
+    if (typeof off.toBlob === "function") {
+      off.toBlob((b) => resolve(b), "image/png");
+    } else {
+      resolve(null);
+    }
+  });
+  if (!blob) return off.toDataURL("image/png");
+  return new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onloadend = () =>
+      resolve(typeof reader.result === "string" ? reader.result : off.toDataURL("image/png"));
+    reader.onerror = () => resolve(off.toDataURL("image/png"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export interface BinaryCompositeExport {
+  bytes: Uint8Array;
+  format: "rgba" | "png";
+  width: number;
+  height: number;
+}
+
+/**
+ * Stage 6 Scenario-Specific Binary Annotated Export (zero Base64 inflation):
+ * - For Copy on small/medium selections (`!preferPng && width * height <= 1_200_000`), transfers
+ *   raw RGBA bytes directly so both Chromium PNG compression and Rust PNG decompression are skipped.
+ * - For Save (`preferPng === true`) or large >1.2MP / 4K selections, encodes PNG off-thread via
+ *   `canvas.toBlob` and returns the raw `Uint8Array` PNG bytes directly without Base64 conversion.
+ */
+export async function compositeExportBinaryAsync(
+  rgba: Uint8ClampedArray<ArrayBuffer>,
+  frameW: number,
+  frameH: number,
+  viewportW: number,
+  viewportH: number,
+  selection: LogicalRect,
+  exportRect: LogicalRect,
+  useOutsideBackdrop: boolean,
+  backdropIsLight: boolean,
+  backdropOpacity: number,
+  shapes: AnnotationShape[],
+  watermark?: WatermarkConfig,
+  radiusPx = 0,
+  preferPng = false
+): Promise<BinaryCompositeExport | null> {
+  const off = buildCompositeExportCanvas(
+    rgba,
+    frameW,
+    frameH,
+    viewportW,
+    viewportH,
+    selection,
+    exportRect,
+    useOutsideBackdrop,
+    backdropIsLight,
+    backdropOpacity,
+    shapes,
+    watermark,
+    radiusPx
+  );
+  if (!off) return null;
+  const ew = off.width;
+  const eh = off.height;
+
+  if (!preferPng && ew * eh <= 1_200_000) {
+    const ctx = off.getContext("2d");
+    if (ctx) {
+      const imgData = ctx.getImageData(0, 0, ew, eh);
+      return {
+        bytes: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
+        format: "rgba",
+        width: ew,
+        height: eh,
+      };
+    }
+  }
+
+  const blob = await new Promise<Blob | null>((resolve) => {
+    if (typeof off.toBlob === "function") {
+      off.toBlob((b) => resolve(b), "image/png");
+    } else {
+      resolve(null);
+    }
+  });
+  if (blob) {
+    const ab = await blob.arrayBuffer();
+    return {
+      bytes: new Uint8Array(ab),
+      format: "png",
+      width: ew,
+      height: eh,
+    };
+  }
+
+  const ctx = off.getContext("2d");
+  if (!ctx) return null;
+  const imgData = ctx.getImageData(0, 0, ew, eh);
+  return {
+    bytes: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
+    format: "rgba",
+    width: ew,
+    height: eh,
+  };
 }
 
 export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
@@ -1000,16 +1177,40 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
   };
   const [hoveredShapeId, setHoveredShapeId] = useState<number | null>(null);
   const [textInput,setTextInput]=useState<{x:number;y:number;value:string;original?:AnnotationShape}|null>(null);
-  const inputRef=useRef<HTMLInputElement>(null), mountedAt=useRef(0);
+  const inputRef=useRef<HTMLTextAreaElement>(null), mountedAt=useRef(0), textCancelRef=useRef(false);
   const editing=!!textInput;
-  useEffect(()=>{if(editing){mountedAt.current=performance.now();const id=requestAnimationFrame(()=>inputRef.current?.focus());return ()=>cancelAnimationFrame(id)}},[editing]);
+  useEffect(()=>{if(editing){textCancelRef.current=false;mountedAt.current=performance.now();const id=requestAnimationFrame(()=>inputRef.current?.focus());return ()=>cancelAnimationFrame(id)}},[editing]);
   const [selectedId,selectId]=useState<number>();
-  const selectedText=activeTool==="select"?shapes.find(s=>s.tool==="text"&&s.id===selectedId):undefined;
+  const cornerAnchorRef = useRef<{ ax: number; ay: number } | null>(null);
+  useEffect(() => {
+    if (activeTool !== "select") {
+      selectId(undefined);
+      cornerAnchorRef.current = null;
+    }
+  }, [activeTool]);
+  const selectedShape=activeTool==="select"?shapes.find(s=>s.id===selectedId):undefined;
+  const selectedText=selectedShape?.tool==="text"?selectedShape:undefined;
   const bounds=selectedText&&getShapeBounds(selectedText);
   const font=textInput?.original?textSizeOf(textInput.original):Math.round(13+strokeWidth*2.5);
   const bg=textInput?.original?.textBgEnabled??textBgEnabled;
   const ink=textInput?.original?.color??color;
   const [patchRev, setPatchRev] = useState(0);
+
+  // Delete currently selected annotation via Delete / Backspace in select mode
+  useEffect(() => {
+    if (activeTool !== "select" || selectedId === undefined || editing) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Delete" && e.key !== "Backspace") return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input,textarea,select,[contenteditable='true']")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onDeleteShape(selectedId);
+      selectId(undefined);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [activeTool, selectedId, editing, onDeleteShape]);
 
   // Trigger clean canvas repaint whenever a freshly computed Push-Pull eraser PNG finishes decoding
   useEffect(() => {
@@ -1471,22 +1672,176 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
             onUpdateShape(next.id,()=>({...next,x1:x,x2:x,y1:y,y2:y}))
           }}/>)}
       </div>}
+
+      {/* Arrow endpoint drag handles in Select mode */}
+      {selectedShape && selectedShape.tool === "arrow" && (
+        <>
+          {(
+            [
+              ["start", selectedShape.x1, selectedShape.y1],
+              ["end", selectedShape.x2, selectedShape.y2],
+            ] as const
+          ).map(([endKey, hx, hy]) => (
+            <div
+              key={endKey}
+              title={endKey === "start" ? "拖动调整箭头起点" : "拖动调整箭头终点"}
+              className="fixed z-30 h-3 w-3 -translate-x-1/2 -translate-y-1/2 cursor-grab rounded-full border-2 border-sky-500 bg-white shadow active:cursor-grabbing"
+              style={{ left: hx, top: hy }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                onUpdateShape(selectedShape.id, (s) =>
+                  endKey === "start"
+                    ? { ...s, x1: e.clientX, y1: e.clientY }
+                    : { ...s, x2: e.clientX, y2: e.clientY }
+                );
+              }}
+            />
+          ))}
+        </>
+      )}
+
+      {/* Rect / Ellipse / Mosaic / Spotlight 4-corner resize handles in Select mode */}
+      {selectedShape &&
+        (selectedShape.tool === "rect" ||
+          selectedShape.tool === "ellipse" ||
+          selectedShape.tool === "mosaic" ||
+          selectedShape.tool === "spotlight") && (() => {
+          const minX = Math.min(selectedShape.x1, selectedShape.x2);
+          const minY = Math.min(selectedShape.y1, selectedShape.y2);
+          const maxX = Math.max(selectedShape.x1, selectedShape.x2);
+          const maxY = Math.max(selectedShape.y1, selectedShape.y2);
+          const w = Math.max(4, maxX - minX);
+          const h = Math.max(4, maxY - minY);
+          const clampSpot = (cx: number, cy: number) =>
+            selectedShape.tool === "spotlight" || selectedShape.spotlight
+              ? {
+                  x: Math.max(selection.x, Math.min(selection.x + selection.width, cx)),
+                  y: Math.max(selection.y, Math.min(selection.y + selection.height, cy)),
+                }
+              : { x: cx, y: cy };
+          return (
+            <div
+              className="pointer-events-none fixed z-30 border border-dashed border-sky-400/90"
+              style={{ left: minX, top: minY, width: w, height: h }}
+            >
+              {([0, 1, 2, 3] as const).map((i) => {
+                const isRight = Boolean(i & 1);
+                const isBottom = Boolean(i & 2);
+                return (
+                  <i
+                    key={i}
+                    className="pointer-events-auto absolute border border-sky-500 bg-white shadow"
+                    style={{
+                      width: 9,
+                      height: 9,
+                      left: (isRight ? w : 0) - 4.5,
+                      top: (isBottom ? h : 0) - 4.5,
+                      cursor: i === 0 || i === 3 ? "nwse-resize" : "nesw-resize",
+                    }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      const l = Math.min(selectedShape.x1, selectedShape.x2);
+                      const r = Math.max(selectedShape.x1, selectedShape.x2);
+                      const t = Math.min(selectedShape.y1, selectedShape.y2);
+                      const b = Math.max(selectedShape.y1, selectedShape.y2);
+                      cornerAnchorRef.current = {
+                        ax: isRight ? l : r,
+                        ay: isBottom ? t : b,
+                      };
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    }}
+                    onPointerMove={(e) => {
+                      if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                      const anchor = cornerAnchorRef.current;
+                      if (!anchor) return;
+                      const pt = clampSpot(e.clientX, e.clientY);
+                      let nx2 = pt.x;
+                      let ny2 = pt.y;
+                      if (e.shiftKey) {
+                        const dx = pt.x - anchor.ax;
+                        const dy = pt.y - anchor.ay;
+                        const side = Math.max(Math.abs(dx), Math.abs(dy));
+                        nx2 = anchor.ax + (dx >= 0 ? side : -side);
+                        ny2 = anchor.ay + (dy >= 0 ? side : -side);
+                        const clamped = clampSpot(nx2, ny2);
+                        nx2 = clamped.x;
+                        ny2 = clamped.y;
+                      }
+                      onUpdateShape(selectedShape.id, (s) => ({
+                        ...s,
+                        x1: anchor.ax,
+                        y1: anchor.ay,
+                        x2: nx2,
+                        y2: ny2,
+                      }));
+                    }}
+                    onPointerUp={() => {
+                      cornerAnchorRef.current = null;
+                    }}
+                    onLostPointerCapture={() => {
+                      cornerAnchorRef.current = null;
+                    }}
+                  />
+                );
+              })}
+            </div>
+          );
+        })()}
+
       {textInput && (
-        <input
-          ref={inputRef} data-annotation-input autoFocus
-          type="text"
+        <textarea
+          ref={inputRef}
+          data-annotation-input
+          autoFocus
+          rows={Math.max(1, textInput.value.split(/\r?\n/).length)}
           value={textInput.value}
           onChange={(e) => setTextInput({ ...textInput, value: e.target.value })}
           onKeyDown={(e) => {
             e.stopPropagation();
-            if(e.nativeEvent.isComposing||e.keyCode===229)return; if (e.key === "Enter") commitText();
-            if (e.key === "Escape") setTextInput(null);
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              textCancelRef.current = true;
+              commitText();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              textCancelRef.current = true;
+              setTextInput(null);
+            }
           }}
-          onBlur={e=>{if((e.relatedTarget as HTMLElement|null)?.closest("[data-text-radius]"))return;if(performance.now()-mountedAt.current<150)requestAnimationFrame(()=>inputRef.current?.focus());else commitText()}}
+          onBlur={(e) => {
+            if (textCancelRef.current) {
+              textCancelRef.current = false;
+              return;
+            }
+            if ((e.relatedTarget as HTMLElement | null)?.closest("[data-text-radius]")) return;
+            if (performance.now() - mountedAt.current < 150) {
+              requestAnimationFrame(() => inputRef.current?.focus());
+            } else {
+              commitText();
+            }
+          }}
           onMouseDown={(e) => e.stopPropagation()}
-          placeholder="输入批注文字，回车确认"
-          className="fixed z-50 min-w-6 rounded-lg ring-1 ring-sky-400 bg-slate-950/85 font-semibold outline-none [field-sizing:content]"
-          style={{left:textInput.x-(bg?.48*font:0),top:textInput.y-(bg?.24*font:0),fontSize:font,lineHeight:1,color:bg?contrast(ink):ink,background:bg?ink:undefined,padding:bg?".24em .48em":0,borderRadius:bg?font*.74*(textInput.original?.textBgRadiusRatio??textBgRadiusRatio??.35):0}}
+          placeholder="输入批注文字（Enter 确认 · Shift+Enter 换行）"
+          className="fixed z-50 min-w-12 resize-none overflow-hidden whitespace-pre rounded-lg bg-slate-950/85 font-semibold ring-1 ring-sky-400 outline-none [field-sizing:content]"
+          style={{
+            left: textInput.x - (bg ? 0.48 * font : 0),
+            top: textInput.y - (bg ? 0.24 * font : 0),
+            fontSize: font,
+            lineHeight: 1.24,
+            color: bg ? contrast(ink) : ink,
+            background: bg ? ink : undefined,
+            padding: bg ? ".24em .48em" : 0,
+            borderRadius: bg
+              ? font * 0.74 * (textInput.original?.textBgRadiusRatio ?? textBgRadiusRatio ?? 0.35)
+              : 0,
+          }}
         />
       )}
     </div>

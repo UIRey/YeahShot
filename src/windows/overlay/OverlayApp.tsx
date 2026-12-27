@@ -69,11 +69,13 @@ import type {
 } from "@/lib/types";
 import { LiquidGlassSurface } from "@/components/glass/LiquidGlassSurface";
 import { useAdaptiveGlassTier } from "@/lib/fpsMonitor";
-import { PixelMagnifier } from "@/components/capture/PixelMagnifier";
+import { PixelMagnifier, type PixelMagnifierHandle } from "@/components/capture/PixelMagnifier";
 import {
   AnnotationLayer,
   clearInpaintPatchCache,
+  compositeExportBinaryAsync,
   compositeExportWithBackdrop,
+  compositeExportWithBackdropAsync,
   computeExportLogicalRect,
   detectOutsideLuminance,
   hasOutsideAnnotations,
@@ -81,6 +83,7 @@ import {
   type AnnotationShape,
   type AnnotationTool,
   type BackdropMode,
+  type BinaryCompositeExport,
   type LoupeShapeKind,
 } from "@/components/capture/AnnotationLayer";
 import {
@@ -158,6 +161,141 @@ const StepBadgeIcon: React.FC<{ className?: string; strokeWidth?: number }> = ({
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
+
+function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+function snapRegionSig(list: DetectedWindow[]): string {
+  if (list.length === 0) return "";
+  let out = "";
+  for (let i = 0; i < list.length; i++) {
+    const w = list[i];
+    if (i > 0) out += "|";
+    out += `${w.x},${w.y},${w.width},${w.height},${w.kind ?? ""},${w.source ?? ""}`;
+  }
+  return out;
+}
+
+interface SmartSnapHighlightLayerProps {
+  hoveredWindow: DetectedWindow;
+  snappedLogical: LogicalRect;
+  stackDepth: number;
+  activeSnapIdx: number;
+  isFullMonitorLike: boolean;
+}
+
+const SmartSnapHighlightLayer = React.memo<SmartSnapHighlightLayerProps>(
+  function SmartSnapHighlightLayer({
+    hoveredWindow,
+    snappedLogical,
+    stackDepth,
+    activeSnapIdx,
+    isFullMonitorLike,
+  }) {
+    const kindMeta =
+      hoveredWindow.kind === "viewport"
+        ? {
+            border: "border-emerald-400 shadow-[0_0_26px_rgba(52,211,153,0.48)]",
+            tagBg: "bg-emerald-500/88 text-slate-950",
+            tagLabel: "网页内容区",
+            dimText: "text-emerald-300",
+          }
+        : hoveredWindow.kind === "card"
+          ? {
+              border: "border-cyan-400 shadow-[0_0_24px_rgba(34,211,238,0.45)]",
+              tagBg: "bg-cyan-400/90 text-slate-950",
+              tagLabel: "视觉卡片",
+              dimText: "text-cyan-300",
+            }
+          : hoveredWindow.kind === "panel"
+            ? {
+                border: "border-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]",
+                tagBg: "bg-sky-400/90 text-slate-950",
+                tagLabel: "界面分栏",
+                dimText: "text-sky-300",
+              }
+            : hoveredWindow.kind === "monitor"
+              ? {
+                  border: "border-indigo-400 shadow-[0_0_24px_rgba(129,140,248,0.42)]",
+                  tagBg: "bg-indigo-400/90 text-slate-950",
+                  tagLabel: "全屏区域",
+                  dimText: "text-indigo-300",
+                }
+              : {
+                  border: "border-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]",
+                  tagBg: "bg-sky-500/85 text-white",
+                  tagLabel: hoveredWindow.kind === "taskbar" ? "任务栏" : "应用窗口",
+                  dimText: "text-sky-300",
+                };
+    const showTitle =
+      hoveredWindow.title &&
+      hoveredWindow.title !== kindMeta.tagLabel &&
+      hoveredWindow.title !== "视觉卡片";
+
+    return (
+      <>
+        <div
+          className="pointer-events-none fixed inset-x-0 top-0 bg-slate-950/40"
+          style={{ height: snappedLogical.y }}
+        />
+        <div
+          className="pointer-events-none fixed inset-x-0 bottom-0 bg-slate-950/40"
+          style={{ top: snappedLogical.y + snappedLogical.height }}
+        />
+        <div
+          className="pointer-events-none fixed left-0 bg-slate-950/40"
+          style={{
+            top: snappedLogical.y,
+            height: snappedLogical.height,
+            width: snappedLogical.x,
+          }}
+        />
+        <div
+          className="pointer-events-none fixed right-0 bg-slate-950/40"
+          style={{
+            top: snappedLogical.y,
+            height: snappedLogical.height,
+            left: snappedLogical.x + snappedLogical.width,
+          }}
+        />
+        <div
+          className={`pointer-events-none fixed z-20 border-2 transition-all duration-75 ${kindMeta.border}`}
+          style={{
+            backgroundColor: isFullMonitorLike ? "rgba(2,6,23,.22)" : undefined,
+            left: snappedLogical.x,
+            top: snappedLogical.y,
+            width: snappedLogical.width,
+            height: snappedLogical.height,
+          }}
+        >
+          <div className="absolute left-2 top-2 flex max-w-[92%] items-center gap-2 whitespace-nowrap rounded-lg border border-white/25 bg-slate-950/86 px-2.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
+            <span
+              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${kindMeta.tagBg}`}
+            >
+              {kindMeta.tagLabel}
+            </span>
+            {showTitle && <span className="truncate font-medium">{hoveredWindow.title}</span>}
+            <span className={`shrink-0 font-mono ${kindMeta.dimText}`}>
+              {hoveredWindow.width}×{hoveredWindow.height}
+            </span>
+            {stackDepth > 1 && (
+              <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                层级 {activeSnapIdx + 1}/{stackDepth} · 滚轮/Tab 切换
+              </span>
+            )}
+            <span className="shrink-0 text-slate-400">单击锁定 · 拖拽框选</span>
+          </div>
+        </div>
+      </>
+    );
+  }
+);
 
 /**
  * Matches the screenshot's ORIGINAL font size directly from pixel-measured glyph ink metrics (`fontSizePx`).
@@ -256,7 +394,23 @@ export const OverlayApp: React.FC = () => {
   });
 
   const liveCursor = useRef({ x: 0, y: 0 });
-  const [cursorCss, setCursorCss] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const liveCursorPxRef = useRef({ x: 0, y: 0 });
+  const magnifierRef = useRef<PixelMagnifierHandle | null>(null);
+  const deferredRegionsRef = useRef<{ sessionId: number; regions: DetectedWindow[] } | null>(null);
+  const hoveredSigRef = useRef<string>("");
+  const cursorCss = useMemo(
+    () => ({
+      get x() {
+        return liveCursor.current.x;
+      },
+      get y() {
+        return liveCursor.current.y;
+      },
+    }),
+    []
+  );
+  const [aimCursorPx, setAimCursorPx] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [monitorAnchorCss, setMonitorAnchorCss] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [cornerPx,setCornerPx]=useState(0)
   const [selection, setSelection] = useState<LogicalRect | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -517,6 +671,7 @@ export const OverlayApp: React.FC = () => {
     if (rafMoveRef.current !== null) window.cancelAnimationFrame(rafMoveRef.current);
     rafMoveRef.current = null;
     pendingPointerRef.current = null;
+    deferredRegionsRef.current = null;
     dragRef.current = null;
     setIsDragging(false);
     setPreparingNested(false);
@@ -864,7 +1019,7 @@ export const OverlayApp: React.FC = () => {
     });
     if (!path) return;
     try {
-      await invoke("save_annotated_png", { pngBase64, path, sessionId: session.id });
+      await invoke("save_annotated_png", { pngBase64, customPath: path, sessionId: session.id });
       showToast({ text: "译图已保存", hex: "#10B981", textColor: "#FFFFFF" }, 850);
     } catch (err) {
       showToast({ text: `保存失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
@@ -949,7 +1104,9 @@ export const OverlayApp: React.FC = () => {
       const cssX = (payload.cursorX / Math.max(1, payload.width)) * curW;
       const cssY = (payload.cursorY / Math.max(1, payload.height)) * curH;
       liveCursor.current = { x: cssX, y: cssY };
-      setCursorCss(liveCursor.current);
+      liveCursorPxRef.current = { x: payload.cursorX, y: payload.cursorY };
+      setAimCursorPx({ x: payload.cursorX, y: payload.cursorY });
+      setMonitorAnchorCss({ x: cssX, y: cssY });
 
       try {
         const buf = await fetchFrame(payload.id, payload.width * payload.height * 4, load.signal);
@@ -1045,10 +1202,16 @@ export const OverlayApp: React.FC = () => {
       (event) => {
         if (!active) return;
         const { sessionId, regions } = event.payload;
+        // Stage 5 Selection Lock: never mutate active region list or snap choice while mousedown drag is in progress!
+        if (dragRef.current) {
+          deferredRegionsRef.current = { sessionId, regions };
+          return;
+        }
         setSession((prev) => {
           if (!prev || prev.id !== sessionId) return prev;
           return { ...prev, detectedWindows: regions };
         });
+        setAimCursorPx({ ...liveCursorPxRef.current });
       }
     );
 
@@ -1208,10 +1371,98 @@ export const OverlayApp: React.FC = () => {
     return computeExportLogicalRect(selection, shapes, backdropMode, viewportW, viewportH);
   }, [selection, shapes, backdropMode, viewportW, viewportH]);
 
-  const buildCompositePngIfNeeded = useCallback((): {
+  const buildCompositeExportIfNeeded = useCallback(async (
+    preferPng: boolean
+  ): Promise<{
+    binary: BinaryCompositeExport | null;
     pngBase64: string | null;
     exportPhys: { x: number; y: number; width: number; height: number };
-  } | null => {
+  } | null> => {
+    if (!selection || !session) return null;
+    const exportRect = exportInfo?.rect ?? selection;
+    const exportPhys = selectionToPhysical(exportRect);
+    const needsComposite = radiusPx>0 || shapes.length > 0 || outsideMaskActive || watermarkConfig.enabled;
+    if (!needsComposite || !rgbaRef.current) {
+      return { binary: null, pngBase64: null, exportPhys };
+    }
+    const useNativeBinary =
+      typeof window !== "undefined" &&
+      "__TAURI_INTERNALS__" in window &&
+      typeof HTMLCanvasElement !== "undefined";
+    if (useNativeBinary) {
+      const binary = await compositeExportBinaryAsync(
+        rgbaRef.current,
+        session.width,
+        session.height,
+        viewportW,
+        viewportH,
+        selection,
+        exportRect,
+        outsideMaskActive,
+        backdropIsLight,
+        backdropOpacity,
+        shapes,
+        watermarkConfig,
+        radiusPx,
+        preferPng
+      );
+      if (binary) {
+        return { binary, pngBase64: null, exportPhys };
+      }
+    }
+    const pngBase64 =
+      typeof HTMLCanvasElement !== "undefined" &&
+      typeof HTMLCanvasElement.prototype.toBlob === "function"
+        ? await compositeExportWithBackdropAsync(
+            rgbaRef.current,
+            session.width,
+            session.height,
+            viewportW,
+            viewportH,
+            selection,
+            exportRect,
+            outsideMaskActive,
+            backdropIsLight,
+            backdropOpacity,
+            shapes,
+            watermarkConfig,
+            radiusPx
+          )
+        : compositeExportWithBackdrop(
+            rgbaRef.current,
+            session.width,
+            session.height,
+            viewportW,
+            viewportH,
+            selection,
+            exportRect,
+            outsideMaskActive,
+            backdropIsLight,
+            backdropOpacity,
+            shapes,
+            watermarkConfig,
+            radiusPx
+          );
+    return { binary: null, pngBase64, exportPhys };
+  }, [
+    selection,
+    session,
+    exportInfo,
+    selectionToPhysical,
+    shapes,
+    outsideMaskActive,
+    viewportW,
+    viewportH,
+    backdropIsLight,
+    backdropOpacity,
+    watermarkConfig,
+    radiusPx,
+  ]);
+
+  const buildCompositePngIfNeeded = useCallback(async (): Promise<{
+    pngBase64: string | null;
+    exportPhys: { x: number; y: number; width: number; height: number };
+  } | null> => {
     if (!selection || !session) return null;
     const exportRect = exportInfo?.rect ?? selection;
     const exportPhys = selectionToPhysical(exportRect);
@@ -1219,21 +1470,39 @@ export const OverlayApp: React.FC = () => {
     if (!needsComposite || !rgbaRef.current) {
       return { pngBase64: null, exportPhys };
     }
-    const pngBase64 = compositeExportWithBackdrop(
-      rgbaRef.current,
-      session.width,
-      session.height,
-      viewportW,
-      viewportH,
-      selection,
-      exportRect,
-      outsideMaskActive,
-      backdropIsLight,
-      backdropOpacity,
-      shapes,
-      watermarkConfig,
-      radiusPx
-    );
+    const pngBase64 =
+      typeof HTMLCanvasElement !== "undefined" &&
+      typeof HTMLCanvasElement.prototype.toBlob === "function"
+        ? await compositeExportWithBackdropAsync(
+            rgbaRef.current,
+            session.width,
+            session.height,
+            viewportW,
+            viewportH,
+            selection,
+            exportRect,
+            outsideMaskActive,
+            backdropIsLight,
+            backdropOpacity,
+            shapes,
+            watermarkConfig,
+            radiusPx
+          )
+        : compositeExportWithBackdrop(
+            rgbaRef.current,
+            session.width,
+            session.height,
+            viewportW,
+            viewportH,
+            selection,
+            exportRect,
+            outsideMaskActive,
+            backdropIsLight,
+            backdropOpacity,
+            shapes,
+            watermarkConfig,
+            radiusPx
+          );
     return { pngBase64, exportPhys };
   }, [
     selection,
@@ -1369,13 +1638,26 @@ export const OverlayApp: React.FC = () => {
   }, [selection, session, redacting, redactCats, selectionToPhysical, viewportW, viewportH, showToast]);
 
   const handleCopySelection = useCallback(async () => {
-    const built = buildCompositePngIfNeeded();
+    const composeStart = performance.now();
+    const built = await buildCompositeExportIfNeeded(false);
+    const composeUs = Math.round((performance.now() - composeStart) * 1000);
     if (!built) return;
     const isNested = layerStackRef.current.length > 0;
     const curDepth = nestDepth;
 
     let stagedDataUrl: string | null = null;
-    if (built.pngBase64) {
+    if (built.binary && session) {
+      stagedDataUrl = await invoke<string | null>("copy_annotated_bytes", built.binary.bytes, {
+        headers: {
+          "x-session-id": String(session.id),
+          "x-compose-us": String(composeUs),
+          "x-format": built.binary.format,
+          "x-width": String(built.binary.width),
+          "x-height": String(built.binary.height),
+          "x-keep-nested": isNested ? "1" : "0",
+        },
+      });
+    } else if (built.pngBase64) {
       stagedDataUrl = await invoke<string | null>("copy_annotated_png", {
         sessionId: session?.id,
         pngBase64: built.pngBase64,
@@ -1413,7 +1695,7 @@ export const OverlayApp: React.FC = () => {
     setSelection(null);
     setStagedClips([]);
     rgbaRef.current = null;
-  }, [buildCompositePngIfNeeded, nestDepth, restorePreviousLayer, session]);
+  }, [buildCompositeExportIfNeeded, nestDepth, restorePreviousLayer, session]);
 
   const savingSession = useRef(0);
   const saveSelection = useCallback(async (choosePath: boolean) => {
@@ -1421,7 +1703,9 @@ export const OverlayApp: React.FC = () => {
     const sessionId = session.id;
     savingSession.current = sessionId;
     try {
-      const built = buildCompositePngIfNeeded();
+      const composeStart = performance.now();
+      const built = await buildCompositeExportIfNeeded(true);
+      const composeUs = Math.round((performance.now() - composeStart) * 1000);
       if (!built) return;
       let customPath: string | null = null;
       if (choosePath) {
@@ -1432,7 +1716,19 @@ export const OverlayApp: React.FC = () => {
         if (!customPath || sessionId !== lastSessionIdRef.current) return;
       }
       const isNested = layerStackRef.current.length > 0;
-      if (built.pngBase64) {
+      if (built.binary) {
+        const headers: Record<string, string> = {
+          "x-session-id": String(sessionId),
+          "x-compose-us": String(composeUs),
+          "x-format": built.binary.format,
+          "x-width": String(built.binary.width),
+          "x-height": String(built.binary.height),
+        };
+        if (customPath) {
+          headers["x-custom-path-b64"] = encodeUtf8Base64(customPath);
+        }
+        await invoke("save_annotated_bytes", built.binary.bytes, { headers });
+      } else if (built.pngBase64) {
         await invoke("save_annotated_png", { sessionId, customPath, pngBase64: built.pngBase64 });
       } else {
         await invoke("save_selection_image", { sessionId, customPath, ...built.exportPhys });
@@ -1456,7 +1752,7 @@ export const OverlayApp: React.FC = () => {
     } finally {
       if (savingSession.current === sessionId) savingSession.current = 0;
     }
-  }, [session, buildCompositePngIfNeeded, nestDepth, restorePreviousLayer, showToast]);
+  }, [session, buildCompositeExportIfNeeded, nestDepth, restorePreviousLayer, showToast]);
 
   const handleQuickSave = useCallback(() => saveSelection(false), [saveSelection]);
   const handleSaveAs = useCallback(() => saveSelection(true), [saveSelection]);
@@ -1464,7 +1760,7 @@ export const OverlayApp: React.FC = () => {
   const handlePinSelection = useCallback(async () => {
     if (!selection || !session) return;
 
-    const built = buildCompositePngIfNeeded(); if(!built)return;
+    const built = await buildCompositePngIfNeeded(); if(!built)return;
     const targetPhys = built.exportPhys;
     const isNested = layerStackRef.current.length > 0;
     const curDepth = nestDepth;
@@ -1512,7 +1808,7 @@ export const OverlayApp: React.FC = () => {
 
   // Direction A: 0ms Multi-Region Collect (adds current selection to Staged Tray & lets you drag next region!)
   const handleCollectClip = useCallback(async () => {
-    const built = buildCompositePngIfNeeded();
+    const built = await buildCompositePngIfNeeded();
     if (!built) return;
     try {
       const dto = await invoke<{ id: string; width: number; height: number }>(
@@ -1593,6 +1889,19 @@ export const OverlayApp: React.FC = () => {
     setIsDragging(false);
     setActiveSnapGuides({ x: null, y: null });
 
+    // Apply any background region updates that were deferred while selection lock was active
+    const deferred = deferredRegionsRef.current;
+    if (deferred) {
+      deferredRegionsRef.current = null;
+      if (deferred.sessionId === lastSessionIdRef.current) {
+        setSession((prev) =>
+          prev && prev.id === deferred.sessionId
+            ? { ...prev, detectedWindows: deferred.regions }
+            : prev
+        );
+      }
+    }
+
     if (drag.kind === "create" && !drag.movedEnough) {
       if (drag.snapCandidate) {
         const snappedRect = physRectToLogical(drag.snapCandidate);
@@ -1617,19 +1926,93 @@ export const OverlayApp: React.FC = () => {
     });
   }, [mode, physRectToLogical, runTranslation]);
 
+  const physSelRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
+  physSelRef.current = physSel;
+  const selectionStateRef = useRef<LogicalRect | null>(null);
+  selectionStateRef.current = selection;
+  const modeStateRef = useRef<CaptureMode>(mode);
+  modeStateRef.current = mode;
+  const samplingStateRef = useRef<boolean>(sampling);
+  samplingStateRef.current = sampling;
+  const evaluateAimStackRef = useRef<(pxX: number, pxY: number) => DetectedWindow[]>(() => []);
+
+  const cursorMonitorRect = useMemo(
+    () =>
+      findMonitorRectForPoint(
+        session?.monitors ?? [],
+        session?.width ?? 1,
+        session?.height ?? 1,
+        viewportW,
+        viewportH,
+        monitorAnchorCss.x,
+        monitorAnchorCss.y
+      ),
+    [session, viewportW, viewportH, monitorAnchorCss.x, monitorAnchorCss.y]
+  );
+  const cursorMonitorRectRef = useRef<LogicalRect>(cursorMonitorRect);
+  cursorMonitorRectRef.current = cursorMonitorRect;
+
   useEffect(() => {
+    const syncMonitorAnchorIfChanged = (cssX: number, cssY: number) => {
+      const s = sessionRef.current;
+      if (!s || s.monitors.length <= 1) return;
+      const nextMon = findMonitorRectForPoint(
+        s.monitors,
+        s.width || 1,
+        s.height || 1,
+        viewportW,
+        viewportH,
+        cssX,
+        cssY
+      );
+      const curMon = cursorMonitorRectRef.current;
+      if (
+        nextMon.x !== curMon.x ||
+        nextMon.y !== curMon.y ||
+        nextMon.width !== curMon.width ||
+        nextMon.height !== curMon.height
+      ) {
+        setMonitorAnchorCss({ x: cssX, y: cssY });
+      }
+    };
+
     const flushPointerFrame = () => {
       rafMoveRef.current = null;
       const pt = pendingPointerRef.current;
       if (!pt) return;
       pendingPointerRef.current = null;
 
-      if (!staticSelection.current || dragRef.current) {
-        setCursorCss(liveCursor.current);
-      }
+      const pxX = toPhysX(pt.x);
+      const pxY = toPhysY(pt.y);
+      liveCursorPxRef.current = { x: pxX, y: pxY };
+      syncMonitorAnchorIfChanged(pt.x, pt.y);
 
       const drag = dragRef.current;
-      if (!drag) return;
+      if (!drag) {
+        // Imperatively update isolated Magnifier / Crosshair / Coordinates layer (0 root React renders!)
+        const curSelPhys = physSelRef.current;
+        magnifierRef.current?.updatePointer(
+          pt.x,
+          pt.y,
+          pxX,
+          pxY,
+          curSelPhys ? { width: curSelPhys.width, height: curSelPhys.height } : null
+        );
+
+        // Only wake React root when aiming AND the snapped region stack actually changed!
+        if (
+          !selectionStateRef.current &&
+          modeStateRef.current !== "color_picker" &&
+          !samplingStateRef.current
+        ) {
+          const nextStack = evaluateAimStackRef.current(pxX, pxY);
+          const nextSig = snapRegionSig(nextStack);
+          if (nextSig !== hoveredSigRef.current) {
+            setAimCursorPx({ x: pxX, y: pxY });
+          }
+        }
+        return;
+      }
 
       if ((pt.buttons & 1) === 0) {
         finalizeDrag();
@@ -1644,13 +2027,27 @@ export const OverlayApp: React.FC = () => {
         if (!drag.movedEnough && Math.hypot(dx, dy) >= 5) {
           drag.movedEnough = true;
         }
-        if (!drag.movedEnough) return;
+        if (!drag.movedEnough) {
+          magnifierRef.current?.updatePointer(pt.x, pt.y, pxX, pxY, null);
+          return;
+        }
 
         const x = Math.min(drag.startX, pt.x);
         const y = Math.min(drag.startY, pt.y);
         const width = Math.abs(pt.x - drag.startX);
         const height = Math.abs(pt.y - drag.startY);
-        setSelection({ x, y, width, height });
+        const nextRect = { x, y, width, height };
+        const nextPhys = width >= MIN_SELECTION_PX && height >= MIN_SELECTION_PX
+          ? selectionToPhysical(nextRect)
+          : null;
+        magnifierRef.current?.updatePointer(
+          pt.x,
+          pt.y,
+          pxX,
+          pxY,
+          nextPhys ? { width: nextPhys.width, height: nextPhys.height } : null
+        );
+        setSelection(nextRect);
         return;
       }
 
@@ -1686,8 +2083,17 @@ export const OverlayApp: React.FC = () => {
             gy = sb.guide;
           }
         }
+        const nextRect = { x: nx, y: ny, width: o.width, height: o.height };
+        const nextPhys = selectionToPhysical(nextRect);
+        magnifierRef.current?.updatePointer(
+          pt.x,
+          pt.y,
+          pxX,
+          pxY,
+          { width: nextPhys.width, height: nextPhys.height }
+        );
         setActiveSnapGuides((prev) => (prev.x === gx && prev.y === gy ? prev : { x: gx, y: gy }));
-        setSelection({ x: nx, y: ny, width: o.width, height: o.height });
+        setSelection(nextRect);
         return;
       }
 
@@ -1739,8 +2145,17 @@ export const OverlayApp: React.FC = () => {
         }
       }
 
+      const nextRect = { x: left, y: top, width: right - left, height: bottom - top };
+      const nextPhys = selectionToPhysical(nextRect);
+      magnifierRef.current?.updatePointer(
+        pt.x,
+        pt.y,
+        pxX,
+        pxY,
+        { width: nextPhys.width, height: nextPhys.height }
+      );
       setActiveSnapGuides((prev) => (prev.x === gx && prev.y === gy ? prev : { x: gx, y: gy }));
-      setSelection({ x: left, y: top, width: right - left, height: bottom - top });
+      setSelection(nextRect);
     };
 
     const onWinMouseMove = (e: MouseEvent) => {
@@ -1783,7 +2198,7 @@ export const OverlayApp: React.FC = () => {
       window.removeEventListener("mouseup", onWinMouseUp);
       window.removeEventListener("blur", onWinBlur);
     };
-  }, [finalizeDrag, viewportW, viewportH, magneticGuides, snapEdgeToGuides]);
+  }, [finalizeDrag, viewportW, viewportH, magneticGuides, snapEdgeToGuides, toPhysX, toPhysY, selectionToPhysical]);
 
   // Selection controls follow the selection, even across displays. Resume
   // cursor rendering before paint when monitor-relative UI becomes visible.
@@ -1791,12 +2206,28 @@ export const OverlayApp: React.FC = () => {
   React.useLayoutEffect(() => {
     const freeze = !sampling&&!!selection && mode !== "color_picker" && !isDragging &&
       !toast && nestDepth === 1 && !stagedClips.length && !!session;
-    if (staticSelection.current && !freeze) setCursorCss(liveCursor.current);
+    if (staticSelection.current && !freeze) {
+      const cx = liveCursor.current.x;
+      const cy = liveCursor.current.y;
+      const pxX = toPhysX(cx);
+      const pxY = toPhysY(cy);
+      liveCursorPxRef.current = { x: pxX, y: pxY };
+      setMonitorAnchorCss({ x: cx, y: cy });
+      setAimCursorPx({ x: pxX, y: pxY });
+      const curSel = physSelRef.current;
+      magnifierRef.current?.updatePointer(
+        cx,
+        cy,
+        pxX,
+        pxY,
+        curSel ? { width: curSel.width, height: curSel.height } : null
+      );
+    }
     staticSelection.current = freeze;
-  }, [sampling,selection, mode, isDragging, toast, nestDepth, stagedClips.length, session]);
+  }, [sampling,selection, mode, isDragging, toast, nestDepth, stagedClips.length, session, toPhysX, toPhysY]);
 
-  const cursorPxX = toPhysX(cursorCss.x);
-  const cursorPxY = toPhysY(cursorCss.y);
+  const cursorPxX = aimCursorPx.x;
+  const cursorPxY = aimCursorPx.y;
 
   // Build Z-order-aware parent-child region stack at cursor (innermost card/viewport -> window -> monitor)
   const regionsAt = useCallback((cursorPxX:number, cursorPxY:number):DetectedWindow[] => {
@@ -1862,12 +2293,30 @@ export const OverlayApp: React.FC = () => {
 
     // Sort strictly from smallest (innermost card/viewport) to largest (enclosing window -> monitor)
     deduped.sort((a, b) => a.width * a.height - b.width * b.height);
-    // Prefer a confirmed card over a smaller child control. Tab/wheel
-    // can still reach the child and all enclosing windows.
-    const cardIndex = deduped.findIndex(c=>c.source==="visual" && c.kind==="card" &&
-      session.detectedWindows.some(peer=>peer.kind==="card" && peer.source==="visual" &&
-        peer.zOrder===c.zOrder && Math.abs(c.y-peer.y)<=3 && Math.abs(c.height-peer.height)<=4 &&
-        (peer.x+peer.width<=c.x || c.x+c.width<=peer.x)));
+    // Prefer a confirmed card over a smaller child control or single-line UIA text fragment.
+    // Tab/wheel can still reach the child and all enclosing windows.
+    const cardIndex = deduped.findIndex((c, idx) => {
+      if (c.source !== "visual" || c.kind !== "card") return false;
+      const hasAlignedPeer = session.detectedWindows.some(
+        (peer) =>
+          peer.kind === "card" &&
+          peer.source === "visual" &&
+          peer.zOrder === c.zOrder &&
+          Math.abs(c.y - peer.y) <= 3 &&
+          Math.abs(c.height - peer.height) <= 4 &&
+          (peer.x + peer.width <= c.x || c.x + c.width <= peer.x)
+      );
+      if (hasAlignedPeer) return true;
+      // Standalone visual card (e.g., chat bubble): prefer over thin/fragment UIA text lines inside it
+      return (
+        idx > 0 &&
+        deduped.slice(0, idx).every(
+          (inner) =>
+            inner.source === "uia" &&
+            (inner.kind !== "card" || inner.height < 28 || inner.width / Math.max(1, inner.height) > 9)
+        )
+      );
+    });
     // An aligned dashboard column may itself contain a smaller chat card.
     if (cardIndex > 0 && !deduped.slice(0, cardIndex).some(c => c.source === "visual" && c.kind === "card"))
       deduped.unshift(...deduped.splice(cardIndex,1));
@@ -1901,26 +2350,73 @@ export const OverlayApp: React.FC = () => {
     if(mode==="ocr")void runOcrOnly(logical);
     if(mode==="translate")void runTranslation(logical);
   };
-  // The frame is immutable. A confirmed card cannot disappear merely because
-  // the local scan lines now cross a logo, text or a rounded corner.
+  // Stage 5 Snap Hysteresis:
+  // 1) A confirmed local/visual/grid card stays locked while inside or within a 6px border hysteresis margin
+  //    (unless the cursor clearly entered a distinct sibling card/grid).
+  // 2) While mousedown drag hasn't exceeded the 5px manual drag threshold, lock the mousedown snap candidate!
   const lastCard = useRef<{id:number;card:DetectedWindow}|null>(null);
-  const hoveredStack = useMemo(() => {
-    if (!session || selection || mode==="color_picker") return [];
-    const stack=regionsAt(cursorPxX,cursorPxY);
-    const previous=lastCard.current;
-    if (!previous || previous.id!==session.id || stack[0]?.source==="grid") return stack;
-    const c=previous.card;
-    if (cursorPxX<c.x || cursorPxY<c.y || cursorPxX>=c.x+c.width || cursorPxY>=c.y+c.height ||
-        stack.some(w=>w.kind!=="monitor" && (w.zOrder??0)!==(c.zOrder??0))) return stack;
-    const same=stack.findIndex(w=>Math.abs(w.x-c.x)<=3 && Math.abs(w.y-c.y)<=3 &&
-      Math.abs(w.width-c.width)<=4 && Math.abs(w.height-c.height)<=4);
-    if (same>=0) stack.splice(same,1);
-    stack.unshift(c);
-    return stack;
-  },[session,selection,mode,regionsAt,cursorPxX,cursorPxY]);
+  const computeAimStack = useCallback(
+    (pxX: number, pxY: number): DetectedWindow[] => {
+      if (!session || selection || mode === "color_picker") return [];
+      if (isDragging && dragRef.current?.kind === "create" && !dragRef.current.movedEnough) {
+        return dragRef.current.snapCandidate ? [dragRef.current.snapCandidate] : [];
+      }
+      const stack = regionsAt(pxX, pxY);
+      const previous = lastCard.current;
+      if (!previous || previous.id !== session.id) return stack;
+      const c = previous.card;
+      const insideStrict =
+        pxX >= c.x && pxY >= c.y && pxX < c.x + c.width && pxY < c.y + c.height;
+      const HYST = 6;
+      const insideHysteresis =
+        pxX >= c.x - HYST &&
+        pxY >= c.y - HYST &&
+        pxX < c.x + c.width + HYST &&
+        pxY < c.y + c.height + HYST;
+      if (
+        !insideHysteresis ||
+        stack.some((w) => w.kind !== "monitor" && (w.zOrder ?? 0) !== (c.zOrder ?? 0))
+      ) {
+        return stack;
+      }
+      // If a confirmed grid tile owns this pixel, grid wins when inside strict bounds
+      if (stack[0]?.source === "grid") {
+        return stack;
+      }
+      // Outside strict bounds (in 6px hysteresis band): yield immediately if cursor entered a sibling card
+      if (
+        !insideStrict &&
+        stack[0] &&
+        (stack[0].kind === "card" || stack[0].source === "local") &&
+        (Math.abs(stack[0].x - c.x) > 4 || Math.abs(stack[0].y - c.y) > 4)
+      ) {
+        return stack;
+      }
+      if (c.source === "local" || !insideStrict) {
+        const same = stack.findIndex(
+          (w) =>
+            Math.abs(w.x - c.x) <= 3 &&
+            Math.abs(w.y - c.y) <= 3 &&
+            Math.abs(w.width - c.width) <= 4 &&
+            Math.abs(w.height - c.height) <= 4
+        );
+        if (same >= 0) stack.splice(same, 1);
+        stack.unshift(c);
+      }
+      return stack;
+    },
+    [session, selection, mode, isDragging, regionsAt]
+  );
+  evaluateAimStackRef.current = computeAimStack;
+
+  const hoveredStack = useMemo(
+    () => computeAimStack(cursorPxX, cursorPxY),
+    [computeAimStack, cursorPxX, cursorPxY]
+  );
   React.useLayoutEffect(()=>{
+    hoveredSigRef.current = snapRegionSig(hoveredStack);
     const card=hoveredStack[0];
-    lastCard.current=session && card?.source==="local"
+    lastCard.current=session && card && (card.source==="local" || card.source==="visual" || card.source==="grid")
       ? {id:session.id,card} : null;
   },[session,hoveredStack]);
 
@@ -2186,15 +2682,24 @@ export const OverlayApp: React.FC = () => {
 
       if (
         selection &&
-
         annotationTool === "none" &&
         ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)
       ) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 1;
+        const resizeEdge = e.ctrlKey || e.metaKey;
         setSelection((prev) => {
           if (!prev) return prev;
           let { x, y, width, height } = prev;
+          if (resizeEdge) {
+            if (e.key === "ArrowUp") height -= step;
+            if (e.key === "ArrowDown") height += step;
+            if (e.key === "ArrowLeft") width -= step;
+            if (e.key === "ArrowRight") width += step;
+            width = clamp(width, MIN_SELECTION_PX, Math.max(MIN_SELECTION_PX, viewportW - x));
+            height = clamp(height, MIN_SELECTION_PX, Math.max(MIN_SELECTION_PX, viewportH - y));
+            return { x, y, width, height };
+          }
           if (e.key === "ArrowUp") y -= step;
           if (e.key === "ArrowDown") y += step;
           if (e.key === "ArrowLeft") x -= step;
@@ -2315,20 +2820,6 @@ export const OverlayApp: React.FC = () => {
       }
     }
   };
-
-  const cursorMonitorRect = useMemo(
-    () =>
-      findMonitorRectForPoint(
-        session?.monitors ?? [],
-        session?.width ?? 1,
-        session?.height ?? 1,
-        viewportW,
-        viewportH,
-        cursorCss.x,
-        cursorCss.y
-      ),
-    [session, viewportW, viewportH, cursorCss.x, cursorCss.y]
-  );
 
   const selectionMonitorRect = useMemo(() => {
     if (!selection) return cursorMonitorRect;
@@ -2487,108 +2978,27 @@ export const OverlayApp: React.FC = () => {
         <div className="pointer-events-none fixed inset-0 bg-slate-950/36" />
       )}
 
-      {/* Tri-Engine Smart Region Snap Highlight (Viewport / Card / Panel / Window / Monitor + Wheel Hierarchy) */}
-      {mode !== "color_picker" && !selection && snappedLogical && hoveredWindow && (() => {
-        const kindMeta =
-          hoveredWindow.kind === "viewport"
-            ? {
-                border: "border-emerald-400 shadow-[0_0_26px_rgba(52,211,153,0.48)]",
-                tagBg: "bg-emerald-500/88 text-slate-950",
-                tagLabel: "网页内容区",
-                dimText: "text-emerald-300",
-              }
-            : hoveredWindow.kind === "card"
-              ? {
-                  border: "border-cyan-400 shadow-[0_0_24px_rgba(34,211,238,0.45)]",
-                  tagBg: "bg-cyan-400/90 text-slate-950",
-                  tagLabel: "视觉卡片",
-                  dimText: "text-cyan-300",
-                }
-              : hoveredWindow.kind === "panel"
-                ? {
-                    border: "border-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]",
-                    tagBg: "bg-sky-400/90 text-slate-950",
-                    tagLabel: "界面分栏",
-                    dimText: "text-sky-300",
-                  }
-                : hoveredWindow.kind === "monitor"
-                  ? {
-                      border: "border-indigo-400 shadow-[0_0_24px_rgba(129,140,248,0.42)]",
-                      tagBg: "bg-indigo-400/90 text-slate-950",
-                      tagLabel: "全屏区域",
-                      dimText: "text-indigo-300",
-                    }
-                  : {
-                      border: "border-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]",
-                      tagBg: "bg-sky-500/85 text-white",
-                      tagLabel: hoveredWindow.kind === "taskbar" ? "任务栏" : "应用窗口",
-                      dimText: "text-sky-300",
-                    };
-        const showTitle =
-          hoveredWindow.title &&
-          hoveredWindow.title !== kindMeta.tagLabel &&
-          hoveredWindow.title !== "视觉卡片";
-
-        return (
-          <>
-            <div
-              className="pointer-events-none fixed inset-x-0 top-0 bg-slate-950/40"
-              style={{ height: snappedLogical.y }}
-            />
-            <div
-              className="pointer-events-none fixed inset-x-0 bottom-0 bg-slate-950/40"
-              style={{ top: snappedLogical.y + snappedLogical.height }}
-            />
-            <div
-              className="pointer-events-none fixed left-0 bg-slate-950/40"
-              style={{
-                top: snappedLogical.y,
-                height: snappedLogical.height,
-                width: snappedLogical.x,
-              }}
-            />
-            <div
-              className="pointer-events-none fixed right-0 bg-slate-950/40"
-              style={{
-                top: snappedLogical.y,
-                height: snappedLogical.height,
-                left: snappedLogical.x + snappedLogical.width,
-              }}
-            />
-            <div
-              className={`pointer-events-none fixed z-20 border-2 transition-all duration-75 ${kindMeta.border}`}
-              style={{
-                backgroundColor: hoveredWindow.kind==="monitor" || session?.monitors.some(m=>
-                  hoveredWindow.width>=m.width*0.96 && hoveredWindow.height>=m.height*0.92 &&
-                  Math.abs(hoveredWindow.x-m.x)<m.width*0.05 && Math.abs(hoveredWindow.y-m.y)<m.height*0.08
-                ) ? "rgba(2,6,23,.22)" : undefined,
-                left: snappedLogical.x,
-                top: snappedLogical.y,
-                width: snappedLogical.width,
-                height: snappedLogical.height,
-              }}
-            >
-              <div className="absolute left-2 top-2 flex max-w-[92%] items-center gap-2 whitespace-nowrap rounded-lg border border-white/25 bg-slate-950/86 px-2.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
-                <span
-                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${kindMeta.tagBg}`}
-                >
-                  {kindMeta.tagLabel}
-                </span>
-                {showTitle && <span className="truncate font-medium">{hoveredWindow.title}</span>}
-                <span className={`shrink-0 font-mono ${kindMeta.dimText}`}>
-                  {hoveredWindow.width}×{hoveredWindow.height}
-                </span>
-                {hoveredStack.length > 1 && (
-                  <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
-                    层级 {activeSnapIdx + 1}/{hoveredStack.length} · 滚轮/Tab 切换
-                  </span>
-                )}
-                <span className="shrink-0 text-slate-400">单击锁定 · 拖拽框选</span>
-              </div>
-            </div>
-          </>
-        );
-      })()}
+      {/* Tri-Engine Smart Region Snap Highlight (Isolated Memoized Layer) */}
+      {mode !== "color_picker" && !selection && snappedLogical && hoveredWindow && (
+        <SmartSnapHighlightLayer
+          hoveredWindow={hoveredWindow}
+          snappedLogical={snappedLogical}
+          stackDepth={hoveredStack.length}
+          activeSnapIdx={activeSnapIdx}
+          isFullMonitorLike={
+            hoveredWindow.kind === "monitor" ||
+            Boolean(
+              session?.monitors.some(
+                (m) =>
+                  hoveredWindow.width >= m.width * 0.96 &&
+                  hoveredWindow.height >= m.height * 0.92 &&
+                  Math.abs(hoveredWindow.x - m.x) < m.width * 0.05 &&
+                  Math.abs(hoveredWindow.y - m.y) < m.height * 0.08
+              )
+            )
+          }
+        />
+      )}
 
       {/* 7px Magnetic Edge Snap Alignment Guide Lines (active while moving/resizing selection) */}
       {isDragging && activeSnapGuides.x !== null && (
@@ -3796,17 +4206,18 @@ const propertyBar=hasProperties?(
         </div>
       )}
 
-      {/* Pixel Magnifier with 1x1 / 3x3 / 5x5 average sampling & single-blit GPU zoom */}
+      {/* Pixel Magnifier with 1x1 / 3x3 / 5x5 average sampling & imperative 144Hz zero-VDOM updates */}
       {showMagnifier && session && (
         <PixelMagnifier
+          ref={magnifierRef}
           bgCanvas={bgCanvasRef.current}
           rgba={rgbaRef.current}
           frameWidth={session.width}
           frameHeight={session.height}
           cursorCssX={cursorCss.x}
           cursorCssY={cursorCss.y}
-          cursorPxX={cursorPxX}
-          cursorPxY={cursorPxY}
+          cursorPxX={liveCursorPxRef.current.x}
+          cursorPxY={liveCursorPxRef.current.y}
           viewportWidth={viewportW}
           viewportHeight={viewportH}
           colorFormat={colorFormat}
