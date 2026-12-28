@@ -409,6 +409,10 @@ html[data-theme=light] :is(.ys-settings,.prism-shell-bg,.ys-hud-shell,.glass-sur
   --ys-tint:249,250,251;
   --ys-border-glass:#22252b28;--ys-border-subtle:#22252b19;
   --ys-input-bg:#ffffffcf;
+  --color-amber-100:#784300;--color-amber-400:#885000;
+  --color-emerald-100:#006440;--color-emerald-400:#00704c;
+  --color-violet-100:#6334a9;--color-cyan-300:#006278;
+  --color-rose-100:#a31b37;--color-rose-200:#a31b37;--color-red-300:#a8263b;
   --color-slate-50:#191c1f;--color-slate-100:#191c1f;--color-slate-200:#24272c;
   --color-slate-300:#343941;--color-slate-400:#505966;--color-slate-500:#606875;
   --color-slate-600:#69717b;--color-slate-700:#ced2d8;--color-slate-800:#e7eaef;
@@ -425,6 +429,36 @@ html[data-theme=light] .ys-workspace.prism-shell-bg {
 html[data-theme=light] .ys-workspace [role=banner] { background-color: #fafbfc }
 html[data-theme=light] .ys-workspace [role=banner] button:hover:not([aria-label="关闭"]) { color: #17202c }
 html[data-theme=light] .ys-workspace [role=banner] button[aria-label="关闭"]:hover { color: white }
+/* Theme surfaces independently of whether they live in the workspace or a popup. */
+html[data-theme=light] :is(.ys-hud-shell, .ys-quick, .ys-image-preview) {
+  background-color: #f8f9fa;
+}
+html[data-theme=light] .ys-assets {
+  background: #eef1f4;
+  border-color: #17253524;
+}
+html[data-theme=light] .ys-assets .ys-history-date { background: #eef1f4f5 }
+html[data-theme=light] .ys-assets .ys-asset-card {
+  background: white;
+  border-color: #1725351c;
+  box-shadow: 0 1px 3px #17253509;
+}
+html[data-theme=light] .ys-assets .ys-asset-card:is(:hover,:focus-within) {
+  background: #f8fcff;
+  border-color: #0786c49c;
+}
+html[data-theme=light] .ys-assets input::placeholder { color: #59636f }
+html[data-theme=light] :is(.ys-workspace,.ys-hud-shell,.ys-pin-dock) [class*="hover:text-white"]:hover:not(.glass-btn-sky) { color: #152535 }
+html[data-theme=light] :is(.ys-workspace,.ys-hud-shell) :is(.glass-btn-sky,button.bg-sky-500,button[aria-pressed=true][class~="aria-pressed:bg-sky-500"]) {
+  background: #036b9f;
+  color: white;
+  text-shadow: none;
+}
+html[data-theme=light] :is(.ys-workspace,.ys-hud-shell) .glass-btn-sky:hover:not(:disabled) { background: #005986 }
+html[data-theme=light] .ys-hud-shell button[aria-pressed=true][class*="aria-pressed:bg-sky-500/"] {
+  color: #05537c;
+  background-color: #cceafa;
+}
 html[data-theme=light] .ys-settings.prism-shell-bg,html[data-theme=light] .ys-settings > div > header.ys-hud-bar{background:#f8f9fa}
 html[data-theme=light] .ys-settings aside{background:#eef0f3;border-color:#0001}
 html[data-theme=light] .ys-theme{background:#e6e9ed}
@@ -442,22 +476,20 @@ html[data-theme=light] :is(.ys-pill-btn-active,.glass-btn,.ys-glass-input){color
 html[data-theme=light] .glass-btn{background:#ffffffbd;box-shadow:0 1px 4px #0001;border-color:#0002}
 html[data-theme=light] .rs.prism-shell-bg{--line:#17243426;--muted:#475569;--soft:#2339540f;--active:#0ea5e922;--ink:#191c1f;--accent:#036696;--paper:#fff;color-scheme:light}
 html[data-theme=light] .rs .rsLayout.glass-surface{background:transparent}
-html[data-theme=light] .rs .rsWord:not([aria-pressed=true])::before{background:#1725350e;box-shadow:inset 0 0 0 1px #1725351a}
+html[data-theme=light] .rs .rsWord:not(.related):not([aria-pressed=true])::before{background:#1725350e;box-shadow:inset 0 0 0 1px #1725351a}
 html[data-theme=light] .ys-mat{--mat-top:#fff;--mat-base:#f1f3f5}
 html[data-theme=light] [data-ys-tools] .glass-surface{background:#f8fafce8;border-color:#15273830}
 html[data-theme=light] [data-ys-tools] .glass-surface >canvas{opacity:.15}
 html[data-theme=light] .ys-hud-shell .text-white:not([class*="bg-"]){color:#232832}
-html[data-theme=light] .ys-hud-shell :is(button[aria-pressed=true],button.bg-sky-500){color:white}
 
 html[data-theme=light] .rs .rsBody{background:#ffffffb8}
 html[data-theme=light] .rs :is(.rsMenu,.rsPopover,.rsDialog,.rsNotice,.rsEditArea){background:#fff;color:#202328;border-color:#0002;box-shadow:0 6px 22px #0002}
 html[data-theme=light] .rs .rsHead{color:#555e69}
-html[data-theme=light] :is(.ys-settings,.ys-hud-shell) button[aria-pressed=true][class*="aria-pressed:bg-sky-500"]{color:white}
 html[data-theme=light] .ys-settings button[class*="bg-sky-500/18"]{color:#036294}
 html[data-theme=light] .ys-settings [class*="divide-white"] > * {border-color:#0001}
 html[data-theme=light] .ys-settings :is(.clip-card header,.clip-card .clip-actions){color:#52606b}
-html[data-theme=light] .ys-settings .clip-card .clip-body{color:#202328}
-html[data-theme=light] .ys-settings .clip-card .clip-body:hover{color:#075784}
+html[data-theme=light] .clip-card .clip-body{color:#202328}
+html[data-theme=light] .clip-card .clip-body:hover{color:#075784}
 html[data-theme=light] .ys-settings .clip-card button:focus-visible{outline-color:#0071ae}
 html[data-theme=light] .ys-pin-dock{background:#f8f9faf5;color:#222326;border-color:#0002;box-shadow:0 3px 10px #0002}
 html[data-theme=light] .ys-pin-dock :is(span,button){color:#234059}
@@ -476,6 +508,20 @@ html[data-theme=light] .ys-hud-shell .gifRow .glass-btn-sky{color:#fff}
 html[data-theme=light] .ys-hud-shell :is([class*="text-red-300"],[class*="text-red-400"]){color:#a8263b}
 html[data-theme=light] .ys-settings .clip-grid .clip-card header{background:none}
 html[data-theme=light] .ys-settings :is(input,select,textarea)::placeholder{color:#666d77}
+
+html[data-theme=light] [data-ys-tools] :is([data-watermark-strip] select,[data-watermark-strip] input:not([type=range])) {
+  background: #fff; color: #172535; border: 1px solid #17253526;
+}
+html[data-theme=light] [data-ys-tools] button[class*="hover:text-white"]:hover:not([aria-pressed=true]):not(.bg-sky-500) { color: #075784 }
+html[data-theme=light] .ys-hud-shell .gifTools { color: #fff }
+html[data-theme=light] .tray-card [role=switch][aria-checked=false] > span { background-color: #778391 }
+html[data-theme=light] .tray-card button:hover { background-color: #dce6f0 }
+html[data-theme=light] .ys-pin-dock button:hover { background-color: #19202b14 }
+html[data-theme=light] .ys-hud-shell .text-amber-500 { color: #895000 }
+html[data-theme=light] .rs .rsWord[aria-pressed=true]::before { background: linear-gradient(#0879ad,#00629d) }
+html[data-theme=light] .rs button.main { background: #036b9f }
+html[data-theme=light] .rs button.main:hover:not(:disabled) { background: #005986 }
+html[data-theme=light] .ys-quick button[class~="bg-sky-500/85"] { background: #036b9f }
 
 /* A single clipped glass layer includes the pointer. The SVG only strokes its edge. */
 [data-ys-tools] .ys-sub-popup {

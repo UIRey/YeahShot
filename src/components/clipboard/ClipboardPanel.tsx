@@ -453,7 +453,7 @@ export function ClipboardPanel({
                   ev,
                 )
               }
-              className="group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
+              className="ys-asset-card group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
             >
               <div className="mb-1.5 flex items-center justify-between gap-1 text-[11px] text-slate-400">
                 <span className="flex items-center gap-1">
@@ -538,7 +538,7 @@ export function ClipboardPanel({
                     alt="剪贴板图片"
                     loading="lazy"
                     draggable={false}
-                    className="max-h-32 w-full rounded-lg bg-black/30 object-contain"
+                    className="max-h-32 w-full rounded-lg bg-slate-800/30 object-contain"
                     src={"http://capture.localhost/clipboard-thumb/" + e.id}
                   />
                 ) : (

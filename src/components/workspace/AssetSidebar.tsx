@@ -146,7 +146,7 @@ const FavoritesPanel: React.FC<{
                 <article
                   key={`h-${item.id}`}
                   onPointerDown={(ev) => beginAssetPointerDown(dragPayload, ev)}
-                  className="group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
+                  className="ys-asset-card group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
                 >
                   <div className="mb-1.5 flex items-center justify-between text-[10.5px] text-slate-400">
                     <span className="flex items-center gap-1.5">
@@ -194,7 +194,7 @@ const FavoritesPanel: React.FC<{
                         alt=""
                         loading="lazy"
                         draggable={false}
-                        className="max-h-28 w-full rounded-lg bg-black/30 object-contain"
+                        className="max-h-28 w-full rounded-lg bg-slate-800/30 object-contain"
                       />
                     </button>
                   ) : (
@@ -247,7 +247,7 @@ const FavoritesPanel: React.FC<{
                 <article
                   key={`c-${entry.id}`}
                   onPointerDown={(ev) => beginAssetPointerDown(clipDragPayload, ev)}
-                  className="group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
+                  className="ys-asset-card group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
                 >
                   <div className="mb-1.5 flex items-center justify-between text-[10.5px] text-slate-400">
                     <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-200">
@@ -303,7 +303,7 @@ const FavoritesPanel: React.FC<{
                         alt=""
                         loading="lazy"
                         draggable={false}
-                        className="max-h-28 w-full rounded-lg bg-black/30 object-contain"
+                        className="max-h-28 w-full rounded-lg bg-slate-800/30 object-contain"
                       />
                     </button>
                   ) : (
@@ -383,7 +383,7 @@ export const AssetSidebar: React.FC<AssetSidebarProps> = ({
   return (
     <aside
       style={{ width }}
-      className={`flex h-full shrink-0 flex-col border-r border-white/12 bg-[#1e1f22]/92 backdrop-blur-xl ${
+      className={`flex h-full shrink-0 flex-col border-r border-white/12 ys-assets bg-slate-900/92 backdrop-blur-xl ${
         overlayMode ? "absolute bottom-0 left-11 top-0 z-30 shadow-2xl" : "relative z-20"
       }`}
     >

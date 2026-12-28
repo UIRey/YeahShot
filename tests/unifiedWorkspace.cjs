@@ -329,6 +329,31 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   document.querySelector('button[aria-label="历史"]').click();
   await tick(180);
   const historySidebarOpen = !!document.querySelector("aside") && document.body.textContent.includes("昨天");
+  function verifyLightSurface(selector) {
+    const node = document.querySelector(selector);
+    if (!node) throw Error("Missing "+selector);
+    node.getAnimations().forEach(anim => anim.finish());
+    const css = getComputedStyle(node);
+    const luminance = color => {
+      const ctx = document.createElement("canvas").getContext("2d");
+      ctx.fillStyle=color;
+      ctx.fillRect(0,0,1,1);
+      const rgb = Array.from(ctx.getImageData(0,0,1,1).data).slice(0,3).map(n => n/255)
+        .map(n => n<=.04045 ? n/12.92 : ((n+.055)/1.055)**2.4);
+      return .2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
+    };
+    const bg = luminance(css.backgroundColor);
+    if(bg<.75 || (bg+.05)/(luminance(css.color)+.05)<4.5)
+      throw Error(selector+" "+css.color+" on "+css.backgroundColor);
+  }
+  const before = getComputedStyle(document.querySelector("aside")).backgroundColor;
+  document.documentElement.dataset.theme = "light";
+  verifyLightSurface("aside");
+  verifyLightSurface(".ys-history-date");
+  verifyLightSurface("aside article");
+  document.documentElement.dataset.theme = "dark";
+  if (getComputedStyle(document.querySelector("aside")).backgroundColor !== before) throw Error("dark sidebar");
+  document.documentElement.dataset.theme = "light";
   // 2b. Also drag the GIF history item onto canvas!
   const histCards = document.querySelectorAll("aside article");
   const gifCard = histCards[0]; // today's GIF appears above yesterday's screenshot
@@ -355,6 +380,7 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   // 3. Switch to Clipboard sidebar & drag BOTH clipboard image AND clipboard text onto canvas!
   document.querySelector('aside button:first-child').click();
   await tick(150);
+  verifyLightSurface("aside article");
   const clipCards = document.querySelectorAll("aside article");
   const clipCard = clipCards[0];
   if (!clipCard) throw new Error("missing clipboard card");
@@ -391,6 +417,7 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   // 4. Favorites tab aggregates both History and Clipboard stars
   findBtn("收藏").click();
   await tick(150);
+  verifyLightSurface(".ys-assets .ys-asset-card");
   const favoritesAggregated =
     document.querySelector("aside")?.textContent.includes("历史") &&
     document.querySelector("aside")?.textContent.includes("剪贴板");
@@ -512,6 +539,8 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
 
   findBtn("快译").click();
   await tick(180);
+  verifyLightSurface(".ys-quick");
+  document.documentElement.dataset.theme = "dark";
   const quickTranslateOpen = document.body.textContent.includes("粘贴文字、拖图翻译");
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await tick(100);

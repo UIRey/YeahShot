@@ -127,7 +127,7 @@ export const StitchHudApp:React.FC=()=>{
       <div className="flex rounded-lg bg-black/10"><button className={btn} onClick={()=>finish("save")}>保存</button>
         <button className={btn} title="另存为" onClick={()=>pan?setMore(!more):finish("saveAs")}><FolderDown size={14}/></button></div>
       <button className={btn+" glass-btn-sky"} onClick={()=>finish("copy")}><Copy size={14}/>复制</button>
-      {more&&<div className="absolute bottom-full right-3 rounded-xl border border-white/15 bg-neutral-800 p-2 text-white shadow-xl">
+      {more&&<div className="absolute bottom-full right-3 rounded-xl border border-white/15 bg-slate-800 p-2 text-slate-100 shadow-xl">
         <label className="flex gap-2 p-2"><input type="checkbox" checked={!autoCrop} onChange={()=>setAutoCrop(!autoCrop)}/>保留完整轮廓</label>
         <button className={btn+" w-full"} onClick={()=>finish("saveAs")}>另存为 PNG…</button>
       </div>}

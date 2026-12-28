@@ -87,6 +87,7 @@ pub fn blur(app: &AppHandle, label: &str) {
     });
 }
 mod tray;
+pub(crate) use tray::light_theme;
 pub fn native_tray(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {

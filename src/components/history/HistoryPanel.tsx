@@ -304,7 +304,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
           ) : (
             groupedItems.map((group) => (
               <div key={group.label} className="space-y-2">
-                <div className="sticky top-0 z-10 bg-[#1e1f22]/90 py-0.5 text-[10.5px] font-medium text-slate-400 backdrop-blur-sm">
+                <div className="sticky top-0 z-10 ys-history-date bg-slate-900/90 py-0.5 text-[10.5px] font-medium text-slate-400 backdrop-blur-sm">
                   {group.label}
                 </div>
                 {group.rows.map((item) => {
@@ -342,7 +342,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       data-asset-row={item.id}
                       key={item.id}
                       onPointerDown={(ev) => beginAssetPointerDown(dragPayload, ev)}
-                      className="group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
+                      className="ys-asset-card group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
                     >
                       <div className="mb-1.5 flex items-center justify-between gap-1 text-[10.5px] text-slate-400">
                         <span className="flex items-center gap-1">
@@ -408,7 +408,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                             alt=""
                             loading="lazy"
                             draggable={false}
-                            className="max-h-32 w-full rounded-lg bg-black/30 object-contain"
+                            className="max-h-32 w-full rounded-lg bg-slate-800/30 object-contain"
                           />
                         </button>
                       )}
@@ -428,7 +428,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                             alt=""
                             loading="lazy"
                             draggable={false}
-                            className="max-h-28 w-full rounded-lg bg-black/30 object-contain"
+                            className="max-h-28 w-full rounded-lg bg-slate-800/30 object-contain"
                           />
                           <span className="absolute right-1.5 top-1.5 rounded bg-rose-500/85 px-1 py-0.5 font-mono text-[9px] font-bold text-white">
                             GIF
@@ -464,7 +464,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                                   ev,
                                 );
                               }}
-                              className="max-h-20 w-full rounded-lg bg-black/30 object-contain"
+                              className="max-h-20 w-full rounded-lg bg-slate-800/30 object-contain"
                             />
                           )}
                           <div className="line-clamp-2 text-[11px] text-slate-400">
@@ -884,7 +884,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                           key={fmt}
                           type="button"
                           onClick={() => void handleCopyText(`${item.id}-${fmt}`, val)}
-                          className="rounded-lg border border-white/10 bg-[#161719] px-2 py-0.5 font-mono text-[11px] text-slate-200 hover:border-sky-400/50 hover:text-sky-200"
+                          className="rounded-lg border border-white/10 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-200 hover:border-sky-400/50 hover:text-sky-200"
                           title={`点击复制 ${fmt}`}
                         >
                           {copiedId === `${item.id}-${fmt}` ? "✓ 已复制" : val}
@@ -892,10 +892,10 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       ))}
                     </div>
                     <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                      <span className="rounded bg-white/90 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-900">
+                      <span className="rounded bg-white/90 px-1.5 py-0.5 font-mono text-[10px] font-medium text-black">
                         白底对比度 {item.contrastWhite || "--"}
                       </span>
-                      <span className="rounded bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white ring-1 ring-white/15">
+                      <span className="rounded bg-neutral-950 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white ring-1 ring-white/15">
                         黑底对比度 {item.contrastBlack || "--"}
                       </span>
                     </div>

@@ -6208,7 +6208,11 @@ pub(crate) static LIGHT_UI: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
 pub fn sync_appearance(window:tauri::WebviewWindow,light:bool,mode:Option<String>){
-    if !matches!(window.label(),"settings"|"overlay"|"tray-menu"|"clipboard-popup"|"text-float") && !window.label().starts_with("pin-"){return}
+    if !matches!(window.label(), "settings" | "overlay" | "tray-menu" | "clipboard-popup" | "text-float" | "staged-tray")
+        && !["pin-", "overlay-", "gif-hud-", "stitch-hud-"].iter().any(|prefix| window.label().starts_with(*prefix))
+    {
+        return;
+    }
     // The tray can open before the first WebView, without access to localStorage.
     if window.label()=="settings" {
         if let Some(mode @ ("light" | "dark" | "auto")) = mode.as_deref() {

@@ -18,13 +18,16 @@ globalThis.mock={events,calls,invoke:async(cmd,args)=>{
  calls.push([cmd,args]);
  if(cmd==="get_stitch_status")return status;
  if(cmd==="get_settings")return {hotkeys:{gifStop:"F9"}};
- if(cmd==="get_gif_status")return {phase:location.hash==="#ready"?"ready":"recording",elapsedMs:5400,width:1920,height:1080,fps:15,scalePreset:"original"};
+ if(cmd==="get_gif_status")return {phase:location.hash==="#ready"?"ready":"recording",elapsedMs:5400,showCursor:true,width:1920,height:1080,fps:15,scalePreset:"original"};
  if(cmd==="finish_stitch"&&args.action==="copy")throw Error("正在使用剪贴板");
 }};
 (async()=>{
  const mode=location.hash.slice(1);
  if(mode==="pan"){
   root.render(<StitchHudApp/>);await wait();
+  document.documentElement.dataset.theme="light";
+  const selected = el('button[aria-pressed="true"]');
+  expect(getComputedStyle(selected).color==="rgb(5, 83, 124)","low contrast quality button");
   expect(el("fieldset").scrollWidth<=360,"actions overflow");
   expect(el("img").width<110,"tall preview stretched");
   expect(!document.body.innerText.includes("补拍"),"expert control");
@@ -53,6 +56,8 @@ globalThis.mock={events,calls,invoke:async(cmd,args)=>{
  }else if(mode==="ready"){
   root.render(<GifHudApp/>);await wait();
   const start=Array.from(document.querySelectorAll("button")).find(b=>b.textContent.includes("开始录制"));
+  document.documentElement.dataset.theme="light";
+  expect(getComputedStyle(el('button[aria-pressed="true"]')).color==="rgb(5, 83, 124)","low contrast GIF preset");
   expect(start.getBoundingClientRect().bottom<=innerHeight,"record hidden "+start.getBoundingClientRect().bottom);
   expect(start.textContent.includes("F9"),"stop hint");
   start.click();await wait();

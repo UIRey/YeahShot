@@ -52,9 +52,9 @@ export const QuickTranslateModal: React.FC<QuickTranslateModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="prism-shell-bg flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/15 shadow-2xl">
+      <div className="ys-quick prism-shell-bg flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/15 shadow-2xl">
         <div className="flex h-11 shrink-0 items-center justify-between border-b border-white/10 px-4">
-          <div className="flex items-center gap-2 text-xs font-semibold text-white">
+          <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
             <Languages className="h-4 w-4 text-sky-400" />
             <span>快译</span>
             <span className="text-[11px] font-normal text-slate-400">
@@ -81,11 +81,11 @@ export const QuickTranslateModal: React.FC<QuickTranslateModalProps> = ({
             >
               <div className="mb-1.5 flex items-center justify-between">
                 <Languages className="h-4 w-4 text-sky-300" />
-                <kbd className="rounded bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                <kbd className="rounded bg-slate-800/60 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                   {settings.hotkeys.translateCapture}
                 </kbd>
               </div>
-              <div className="text-xs font-semibold text-white">截图翻译</div>
+              <div className="text-xs font-semibold text-slate-100">截图翻译</div>
             </button>
 
             <button
@@ -95,11 +95,11 @@ export const QuickTranslateModal: React.FC<QuickTranslateModalProps> = ({
             >
               <div className="mb-1.5 flex items-center justify-between">
                 <Repeat className="h-4 w-4 text-sky-300" />
-                <kbd className="rounded bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                <kbd className="rounded bg-slate-800/60 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                   {settings.hotkeys.repeatTranslate?.trim() || "未设置"}
                 </kbd>
               </div>
-              <div className="text-xs font-semibold text-white">重译上次选区</div>
+              <div className="text-xs font-semibold text-slate-100">重译上次选区</div>
             </button>
 
             <button
@@ -109,11 +109,11 @@ export const QuickTranslateModal: React.FC<QuickTranslateModalProps> = ({
             >
               <div className="mb-1.5 flex items-center justify-between">
                 <Camera className="h-4 w-4 text-sky-300" />
-                <kbd className="rounded bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                <kbd className="rounded bg-slate-800/60 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                   {settings.hotkeys.screenshotCapture}
                 </kbd>
               </div>
-              <div className="text-xs font-semibold text-white">截图</div>
+              <div className="text-xs font-semibold text-slate-100">截图</div>
             </button>
 
             <button
@@ -123,11 +123,11 @@ export const QuickTranslateModal: React.FC<QuickTranslateModalProps> = ({
             >
               <div className="mb-1.5 flex items-center justify-between">
                 <Pipette className="h-4 w-4 text-sky-300" />
-                <kbd className="rounded bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                <kbd className="rounded bg-slate-800/60 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                   {settings.hotkeys.colorPicker}
                 </kbd>
               </div>
-              <div className="text-xs font-semibold text-white">屏幕取色</div>
+              <div className="text-xs font-semibold text-slate-100">屏幕取色</div>
             </button>
           </div>
 
@@ -142,7 +142,7 @@ export const QuickTranslateModal: React.FC<QuickTranslateModalProps> = ({
           />
 
           {monitors.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/20 px-3.5 py-2 text-[11px] text-slate-400">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-800/45 px-3.5 py-2 text-[11px] text-slate-400">
               <div className="flex flex-wrap items-center gap-2">
                 <Monitor className="h-3.5 w-3.5 text-sky-400" />
                 {monitors.map((m) => (

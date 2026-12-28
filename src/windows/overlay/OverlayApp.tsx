@@ -4324,7 +4324,7 @@ function CornerInput({value,max,set}:CornerProps){
 
 function WatermarkStrip({config,update,close}:{config:WatermarkConfig;update:(patch:Partial<WatermarkConfig>)=>void;close:()=>void}){
   const sizes=Array.from(new Set([12,14,16,18,22,26,32,config.fontSize])).sort((a,b)=>a-b)
-  return <div data-watermark-strip className="flex h-11 items-center gap-2 [color-scheme:dark]">
+  return <div data-watermark-strip className="flex h-11 items-center gap-2">
     <Stamp size={16}/>
     <input aria-label="水印文案" className="h-7 w-44 rounded-lg bg-black/30 px-2 outline-sky-400" value={config.text} placeholder="水印文案" onChange={e=>update({text:e.target.value})}/>
     <select aria-label="水印位置" className="h-7 rounded-lg bg-white/10 px-1" value={config.mode} onChange={e=>update({mode:e.target.value as WatermarkMode})}>

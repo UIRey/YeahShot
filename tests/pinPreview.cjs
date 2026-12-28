@@ -30,6 +30,7 @@ const fetch=async()=>{
  ctx.clearRect(0,0,w,h);ctx.drawImage(img,0,0)
  return {ok:true,arrayBuffer:async()=>ctx.getImageData(0,0,w,h).data.buffer}
 }
+if(location.hash==="#light")document.documentElement.dataset.theme="light";
 createRoot(document.querySelector('#root')).render(<PinApp/>)
 setTimeout(()=>document.querySelector("canvas")?.dispatchEvent(new MouseEvent("mouseover",{bubbles:true})),500)
 setTimeout(async()=>{
@@ -40,6 +41,7 @@ setTimeout(async()=>{
  const alpha=(x,y)=>ctx.getImageData(x,y,1,1).data[3]
  document.title=JSON.stringify([innerWidth,innerHeight,box.toJSON(),style.borderRadius,alpha(0,0),alpha(280,150)])
  const buttons=['关闭贴图','开启鼠标穿透'].map(title=>document.querySelector('[title^="'+title+'"]'))
+ if(location.hash==="#light" && getComputedStyle(buttons[0]).color!=="rgb(35, 64, 89)")throw Error("pin toolbar contrast")
  const reachable=()=>buttons.every(b=>{
    const a=b.getBoundingClientRect()
    return b.contains(document.elementFromPoint(a.x+a.width/2,a.y+a.height/2))
@@ -89,11 +91,11 @@ try {
       "--user-data-dir=" + path.join(dir, "profile"),
       "--window-size=624,515",
       "--hide-scrollbars",
-      "--virtual-time-budget=1800",
+      "--virtual-time-budget=3500",
       preview
         ? "--screenshot=" + path.resolve("release/YeahShot-pin-preview.png")
         : "--dump-dom",
-      require("node:url").pathToFileURL(path.join(dir, "pin.html")).href+(preview?"#preview":""),
+      require("node:url").pathToFileURL(path.join(dir, "pin.html")).href+(preview?"#preview":process.argv.includes("--light")?"#light":""),
     ],
     { encoding: "utf8", windowsHide: true, timeout: 20000 },
   );

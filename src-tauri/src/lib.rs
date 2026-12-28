@@ -139,6 +139,8 @@ pub fn run() {
     let keep_overlay = std::env::args_os().any(|s| s == "--keep-overlay");
     let delay = std::time::Duration::from_secs(if fast_idle {5} else {15});
     let mut state = AppState::new();
+    // Native pins may open before the first WebView on tray-only startup.
+    commands::LIGHT_UI.store(popup::light_theme(), std::sync::atomic::Ordering::Relaxed);
     state.idle = commands::idle::IdleWindows::new(Some(delay), (!keep_overlay).then_some(delay));
     let tray_only = std::env::args_os().skip(1).any(|s| s == "--tray");
     let mut context = tauri::generate_context!();

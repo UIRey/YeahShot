@@ -12,7 +12,6 @@ function ClipboardPopupApp() {
       <FloatingGlass />
       <main
         className="ys-hud-shell h-screen p-3 rounded-2xl"
-        style={{ backgroundColor: "rgba(32,33,35,.96)" }}
       >
         <ClipboardPanel quick />
       </main>

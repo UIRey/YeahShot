@@ -1919,7 +1919,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
 
         {/* Toast Feedback */}
         {saveFailed && (
-          <div role="alert" className="absolute top-3 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-neutral-900 px-4 py-2 text-sm text-white shadow">
+          <div role="alert" className="absolute top-3 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-slate-900 px-4 py-2 text-sm text-slate-100 shadow">
             画板未保存
             <button className="ml-3 text-sky-300" onClick={() => void persistNow().catch(() => {})}>重试</button>
           </div>

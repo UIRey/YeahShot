@@ -528,7 +528,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
               }
             }}
             placeholder="在此输入或粘贴需要翻译的文本（Ctrl+Enter 快捷翻译，也支持 Ctrl+V 直接粘贴图片）..."
-            className="min-h-[168px] flex-1 resize-none rounded-xl border border-white/[0.06] bg-black/20 p-3 text-[13px] leading-relaxed text-slate-100 outline-none focus:border-sky-400/50"
+            className="min-h-[168px] flex-1 resize-none rounded-xl border border-white/[0.06] bg-slate-800/45 p-3 text-[13px] leading-relaxed text-slate-100 outline-none focus:border-sky-400/50"
           />
         </div>
 
@@ -595,7 +595,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
             </div>
           </div>
 
-          <div className="min-h-[168px] flex-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-black/20 p-3 text-[13px] leading-relaxed text-slate-100">
+          <div className="min-h-[168px] flex-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-slate-800/45 p-3 text-[13px] leading-relaxed text-slate-100">
             {busy ? (
               <div className="flex h-full items-center justify-center gap-2 text-xs text-sky-300">
                 <Loader2 className="h-4 w-4 animate-spin" />

@@ -751,7 +751,7 @@ unsafe fn create(
     Ok(hwnd)
 }
 
-fn light_theme() -> bool {
+pub(crate) fn light_theme() -> bool {
     match std::fs::read_to_string(crate::storage::app_data_root().join("tray-theme")).as_deref() {
         Ok("light") => true,
         Ok("dark") => false,
