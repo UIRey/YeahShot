@@ -1,6 +1,6 @@
 [package]
 name = "yeahshot"
-version = "2.12.1"
+version = "2.12.2"
 description = "Windows screenshot, color picker, scrolling stitch & in-place AI translation tool"
 authors = ["YeahShot Contributors"]
 license = "GPL-3.0-or-later"
@@ -16,6 +16,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[features]
+directml = ["oar-ocr/directml"]
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
@@ -56,6 +59,8 @@ windows = { version = "0.58", features = [
   "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite",
   "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
   "Globalization",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",

@@ -89,7 +89,14 @@ pub struct HotkeySettings {
     pub nested_capture: String,
     #[serde(default = "default_board_hotkey")]
     pub board_toggle: String,
+    #[serde(default="gif_stop_key")] pub gif_stop: String,
+    #[serde(default="gif_pause_key")] pub gif_pause: String,
+    #[serde(default="trace_key")] pub board_trace: String,
 }
+
+fn gif_stop_key()->String {"F9".into()}
+fn gif_pause_key()->String {"F8".into()}
+fn trace_key()->String {"Ctrl+Alt+T".into()}
 
 impl Default for HotkeySettings {
     fn default() -> Self {
@@ -101,6 +108,7 @@ impl Default for HotkeySettings {
             clipboard_translate: default_clipboard_hotkey(),clipboard_history:clip_key(),
             nested_capture: default_nested_hotkey(),
             board_toggle: default_board_hotkey(),
+            gif_stop:gif_stop_key(),gif_pause:gif_pause_key(),board_trace:trace_key(),
         }
     }
 }

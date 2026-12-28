@@ -1,3 +1,4 @@
+import { useVirtualRows } from "@/lib/useVirtualRows";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -90,21 +91,46 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     return ()=>{canRelease.current=false};
   });
   const querySeq = useRef(0);
+  const paging = useRef(false);
+  const more = useRef(false);
+  const pageSize = sidebar ? 100 : 200;
   const refreshTimer = useRef<number | undefined>(undefined);
   const loadHistory = useCallback(async function refresh() {
     const seq = ++querySeq.current;
+    paging.current = false;
+    more.current = false;
     window.clearTimeout(refreshTimer.current);
     const res = await invoke<HistoryQueryResult>("query_history", {
       kind: kindFilter === "all" ? null : kindFilter,
       search,
       favoritesOnly,
-      limit: 200,
+      limit: pageSize,
     });
     if (seq !== querySeq.current) return;
+    more.current = !res.pending && res.items.length === pageSize;
     if (res.pending) refreshTimer.current = window.setTimeout(() => void refresh(), 250);
     setItems(res.items);
     setStats(res.stats);
-  }, [kindFilter, search, favoritesOnly]);
+  }, [kindFilter, search, favoritesOnly, pageSize]);
+
+  const loadMore = async (el: HTMLDivElement) => {
+    if (!more.current || paging.current || el.scrollTop + el.clientHeight < el.scrollHeight - 700) return;
+    const seq = querySeq.current;
+    paging.current = true;
+    try {
+      const res = await invoke<HistoryQueryResult>("query_history", {
+        kind: kindFilter === "all" ? null : kindFilter, search, favoritesOnly,
+        after: items.at(-1)?.id, limit: pageSize,
+      });
+      if (seq !== querySeq.current) return;
+      const known = new Set(items.map(item => item.id));
+      const fresh = res.items.filter(item => !known.has(item.id));
+      more.current = fresh.length === pageSize;
+      if (fresh.length) setItems(prev => [...prev, ...fresh]);
+    } finally {
+      if (seq === querySeq.current) paging.current = false;
+    }
+  };
 
   useEffect(() => {
     void loadHistory();
@@ -136,10 +162,13 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     markCopied(`board-${id}`);
   };
 
+  const wall = useRef<HTMLDivElement>(null);
+  const list = useVirtualRows(wall, items, sidebar, i => i.thumbFile ? 170 : 105,
+    JSON.stringify([kindFilter, favoritesOnly, search]), i => dateBucketLabel(i.createdAt));
   const groupedItems = useMemo(() => {
     if (!sidebar) return [];
     const groups: Array<{ label: string; rows: HistoryItem[] }> = [];
-    for (const item of items) {
+    for (const item of list.visible) {
       const label = dateBucketLabel(item.createdAt);
       const last = groups[groups.length - 1];
       if (last && last.label === label) {
@@ -149,7 +178,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       }
     }
     return groups;
-  }, [items, sidebar]);
+  }, [list.visible, sidebar]);
 
   const handleSaveOriginal = async (item: HistoryItem) => {
     setSavingOriginal(true);
@@ -268,7 +297,8 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5">
+        <div ref={wall} onScroll={e => void loadMore(e.currentTarget)} className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5">
+        {list.padding && <div aria-hidden style={{height:list.padding.paddingTop}} />}
           {items.length === 0 ? (
             <p className="py-10 text-center text-slate-500">暂无匹配的历史记录</p>
           ) : (
@@ -309,6 +339,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                             };
                   return (
                     <article
+                      data-asset-row={item.id}
                       key={item.id}
                       onPointerDown={(ev) => beginAssetPointerDown(dragPayload, ev)}
                       className="group cursor-grab rounded-xl border border-white/10 bg-white/[0.04] p-2.5 transition hover:border-sky-400/40 hover:bg-white/[0.07] active:cursor-grabbing"
@@ -470,6 +501,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
               </div>
             ))
           )}
+        {list.padding && <div aria-hidden style={{height:list.padding.paddingBottom}} />}
         </div>
 
         {previewItem && (

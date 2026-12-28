@@ -701,6 +701,7 @@ async fn handoff(
         height,
         primary_scale: 1.,
         rgba,
+        scan: Default::default(),
         selection_cache: Default::default(),
     });
     if tasks.latest.load(Ordering::Acquire) != id {
@@ -997,6 +998,7 @@ mod tests {
             height: 1,
             primary_scale: 1.,
             rgba: vec![0; 4],
+            scan: Default::default(),
             selection_cache: Default::default(),
         })
     }

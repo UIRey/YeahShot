@@ -10,7 +10,7 @@ pub(super) fn placement(
     place(monitors, (x, y, w, h), (width, height), false)
 }
 
-pub(super) const STITCH: (u32, u32) = (348, 558);
+pub(super) const STITCH: (u32, u32) = (360, 416);
 pub(super) const READY: (u32, u32) = (304, 352);
 pub(super) const EDIT: (u32, u32) = (400, 464);
 pub(super) fn same_screen_placement(
@@ -64,12 +64,10 @@ fn place(
     let fits = |a: i32, b: i32, sw: i32, sh: i32| {
         a + sw <= x - 12 || a >= x + w as i32 + 12 || b + sh <= y - 12 || b >= y + h as i32 + 12
     };
-    for (a, b) in [
-        (x + w as i32 + 14, hy),
-        (x - hw - 14, hy),
-        (hx, y + h as i32 + 14),
-        (hx, y - hh - 14),
-    ] {
+    let sides=[(x+w as i32+14,hy),(x-hw-14,hy)];
+    let vertical=[(hx,y-hh-14),(hx,y+h as i32+14)];
+    let order=if height<=60 {[vertical,sides]}else{[sides,vertical]};
+    for (a,b) in order.into_iter().flatten() {
         if a >= host.x && b >= host.y && a + hw <= right && b + hh <= bottom {
             return (a, b, hw as u32, hh as u32);
         }
@@ -128,13 +126,17 @@ fn hud_tracks_destination_dpi_and_negative_origins() {
     // Full-screen panorama stays on the host even if the other display is free.
     assert_eq!(
         same_screen_placement(&monitors, (0, 0, 2560, 1440), STITCH),
-        (1852, 12, 696, 1116)
+        (1828, 12, 720, 832)
     );
     assert_eq!(
         same_screen_placement(&monitors, (-1920, -120, 1920, 1080), STITCH),
-        (-534, -108, 522, 837)
+        (-552, -108, 540, 624)
     );
     assert!(same_screen_placement(&monitors, (-1300, 0, 1600, 800), STITCH).0 < 0);
+    let strip = (400, 220, 1220, 920);
+    let (sx,sy,sw,sh)=same_screen_placement(&monitors,strip,(270,50));
+    assert_eq!((sw,sh),(540,100));
+    assert!(!overlaps(strip,Some((sx,sy,sx+sw as i32,sy+sh as i32))));
     let area = (200, 120, 640, 520);
     let (x, y, w, h) = same_screen_placement(&monitors, area, STITCH);
     assert!(!overlaps(area, Some((x, y, x + w as i32, y + h as i32))));

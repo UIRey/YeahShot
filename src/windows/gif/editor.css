@@ -221,25 +221,8 @@
   height: 38px;
   flex: 1;
 }
-.gifBoardRow {
-  display: flex;
-}
-.gifBoardRow button {
-  width: 100%;
-  height: 34px;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  border-radius: 10px;
-  border: 1px solid #38bdf844;
-  background: linear-gradient(170deg, #38bdf822, #38bdf810);
-  color: #bae6fd;
-}
-html[data-theme=light] .gifEdit .gifBoardRow button {
-  background: #e0f2fe;
-  border-color: #0284c744;
-  color: #0369a1;
-}
+.gifRow {gap: 6px;}
+.gifRow > button {min-width:0; padding:0 5px;white-space:nowrap;}
 .gifRow button {
   gap: 7px;
   font-weight: 500;
@@ -250,7 +233,7 @@ html[data-theme=light] .gifEdit .gifBoardRow button {
 }
 .gifRow .gifSave {
   display: flex;
-  flex: 1.45;
+  flex: 1.65;
 }
 .gifSave button:first-child {
   flex: 1;

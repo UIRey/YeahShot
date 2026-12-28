@@ -142,7 +142,9 @@ fn select_tray_action(app: &AppHandle) -> windows::core::Result<Option<&'static 
         ("clipboard", "剪贴板".into()),
         ("board", format!("画板\t{}", k.board_toggle)),
     ];
+    if commands::controls::tracing() { rows.push(("board-restore", "恢复画板交互".into())); }
     if commands::gif_active(&state) {
+        rows.push(("gif-controls", "找回录制条并暂停".into()));
         rows.push(("gif", "停止 GIF 录制".into()));
     }
     if crate::pin::picture::visibility(None) + crate::pin::card::visibility(None) > 0
@@ -385,13 +387,17 @@ async fn dispatch(app: AppHandle, action: String, source: Option<tauri::WebviewW
         }
         let board_count = state.board_for(s.incognito_mode).count(s.incognito_mode);
         return Ok(
-            serde_json::json!({"keys":s.hotkeys,"private":s.incognito_mode,"enabled":s.clipboard_history_enabled,"gif":commands::gif_active(&state),"pins":pins,"hidden":HIDDEN.load(SeqCst),"boardCount":board_count}),
+            serde_json::json!({"keys":s.hotkeys,"private":s.incognito_mode,"enabled":s.clipboard_history_enabled,"gif":commands::gif_active(&state),"tracing":commands::controls::tracing(),"pins":pins,"hidden":HIDDEN.load(SeqCst),"boardCount":board_count}),
         );
     }
     if let Some(window) = source.filter(|w| matches!(w.label(), "tray-menu" | "clipboard-popup")) {
         hide(&app, window.label())
     }
     match action.as_str() {
+        "canvas" => {
+            commands::controls::restore(&app);
+            navigate_settings(&app, action);
+        }
         "home" | "history" | "general" | "clipboard" => {
             navigate_settings(&app, action);
         }
@@ -403,6 +409,8 @@ async fn dispatch(app: AppHandle, action: String, source: Option<tauri::WebviewW
                 .flush_pending(std::time::Duration::from_secs(5));
             app.exit(0);
         }
+        "board-restore" => commands::controls::restore(&app),
+        "gif-controls" => commands::reveal_gif_controls(&app),
         "gif" => {
             let _ = commands::stop_gif_recording(app.clone(), app.state());
         }

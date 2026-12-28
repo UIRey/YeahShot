@@ -77,6 +77,7 @@ impl GifRecConfig {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GifRecStatusDto {
+    pub capture_failed: bool,
     pub frame_delays_ms:Vec<u32>,pub strip_count:usize,
     pub stream_supported: bool,
     pub stream_enabled: bool,
@@ -109,6 +110,7 @@ pub struct ClickRipple {
 }
 
 pub struct GifRecSession {
+    consecutive_failures: u8,
     pub abs_x: i32,
     pub abs_y: i32,
     pub raw_w: u32,
@@ -140,6 +142,7 @@ impl GifRecSession {
             raw_h,
             config,
             phase: GifRecPhase::Ready,
+            consecutive_failures: 0,
             frames: Vec::new(),
             handed_off: 0,
             live: None,
@@ -156,6 +159,24 @@ impl GifRecSession {
         }
     }
 
+    pub(crate) fn clear_capture_error(&mut self) {
+        self.error = None;
+        self.consecutive_failures = 0;
+    }
+
+    pub(crate) fn capture_failed(&self) -> bool {
+        self.consecutive_failures >= 5
+    }
+
+    pub(crate) fn note_capture_failure(&mut self) -> bool {
+        if self.phase != GifRecPhase::Recording { return false; }
+        self.consecutive_failures += 1;
+        if !self.capture_failed() { return false; }
+        self.phase = GifRecPhase::Paused;
+        self.error = Some("无法获取画面，请检查显示器后重试".into());
+        true
+    }
+
     pub fn output_dims(&self) -> (u32, u32) {
         self.config.compute_output_dims(self.raw_w, self.raw_h)
     }
@@ -170,7 +191,7 @@ impl GifRecSession {
         self.timeline=None; self.encoded_gif = None;
         self.first_frame_rgba = None;
         self.saved_path.clear();
-        self.error = None;
+        self.clear_capture_error();
         self.ripples.clear();
         self.prev_lbutton = false;
         self.preview_version += 1;
@@ -207,6 +228,7 @@ impl GifRecSession {
 
         let stream_supported = self.stream_supported();
         GifRecStatusDto {
+            capture_failed: self.capture_failed(),
             stream_supported,
             stream_enabled: self.stream_requested && stream_supported,
             phase: self.phase,
@@ -255,6 +277,7 @@ impl GifRecSession {
         if self.phase != GifRecPhase::Recording {
             return false;
         }
+        self.consecutive_failures = 0;
         let dt = dt_ms.clamp(20, 500);
         let (ow, oh) = self.output_dims();
 
@@ -589,6 +612,23 @@ mod tests {
         drop(tx);
         assert!(worker.join().unwrap().unwrap() == expected);
         assert!(encode_stream(129,73,std::iter::empty(),10).is_err());
+    }
+
+    #[test]
+    fn only_sustained_failures_pause_and_preserve_frames() {
+        let mut s = GifRecSession::new(0,0,80,80,GifRecConfig::default());
+        s.phase = GifRecPhase::Recording;
+        for _ in 0..4 { assert!(!s.note_capture_failure()); }
+        s.push_raw_frame(vec![255;80*80*4],67,None);
+        for _ in 0..4 { assert!(!s.note_capture_failure()); }
+        assert!(s.note_capture_failure());
+        assert!(s.status().capture_failed);
+        assert_eq!(s.phase,GifRecPhase::Paused);
+        assert_eq!(s.frame_count(),1);
+        s.clear_capture_error();
+        assert!(!s.status().capture_failed);
+        assert!(s.error.is_none());
+        assert_eq!(s.frame_count(),1);
     }
 
     #[test]

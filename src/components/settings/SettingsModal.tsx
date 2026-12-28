@@ -129,6 +129,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     | "translateCapture"
     | "screenshotCapture"
     | "nestedCapture"
+    | "gifStop" | "gifPause" | "boardTrace"
     | "boardToggle"
     | "colorPicker"
     | "repeatTranslate"
@@ -1453,6 +1454,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         ["clipboardHistory", "剪贴板历史", "快速选择并粘贴最近的记录"],
                         ["screenshotCapture", "截图", "框选、标注或钉图"],
                         ["nestedCapture", "多层截图", "在当前截图上继续截图，最多三层"],
+                        ["gifStop", "停止录制", "仅录制 GIF 时生效"],
+                        ["gifPause", "暂停 / 继续", "仅录制 GIF 时生效"],
+                        ["boardTrace", "恢复画板交互", "仅画板穿透时生效"],
                         ["boardToggle", "画板", "打开或隐藏无限画布主窗口"],
                         ["colorPicker", "取色", "放大并复制屏幕颜色"],
                       ] as const

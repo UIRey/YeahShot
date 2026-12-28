@@ -213,6 +213,8 @@ pub struct CollageRequest {
     pub mode: String, // "horizontal" | "vertical" | "grid" | "free"
     pub item_ids: Vec<String>,
     #[serde(default)]
+    pub text_cards: HashMap<String, String>,
+    #[serde(default)]
     pub free_items: Vec<FreeCollageItem>,
     #[serde(default = "default_true")]
     pub align_max: bool,
@@ -234,6 +236,46 @@ fn default_gap() -> u32 { 16 }
 fn default_padding() -> u32 { 20 }
 fn default_bg() -> String { "dark".to_string() }
 
+type Media = (Arc<Vec<u8>>, &'static str);
+
+// Originals awaiting a successful write and private originals live outside this LRU.
+#[derive(Default)]
+struct PreviewCache {
+    entries: std::collections::VecDeque<(String, BoardLod, Media)>,
+    bytes: usize,
+}
+
+impl PreviewCache {
+    const BUDGET: usize = 24 * 1024 * 1024;
+
+    fn get(&mut self, id: &str, lod: BoardLod) -> Option<Media> {
+        let pos = self.entries.iter().position(|(key, level, _)| key == id && *level == lod)?;
+        let hit = self.entries.remove(pos)?;
+        let media = hit.2.clone();
+        self.entries.push_back(hit);
+        Some(media)
+    }
+
+    fn put(&mut self, id: &str, lod: BoardLod, media: Media) {
+        let size = media.0.capacity();
+        if size > Self::BUDGET { return; }
+        while self.bytes + size > Self::BUDGET {
+            let Some((_, _, old)) = self.entries.pop_front() else { break };
+            self.bytes -= old.0.capacity();
+        }
+        self.bytes += size;
+        self.entries.push_back((id.to_owned(), lod, media));
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.entries.retain(|(key, _, media)| {
+            if key != id { return true; }
+            self.bytes -= media.0.capacity();
+            false
+        });
+    }
+}
+
 pub struct BoardStore {
     layout_writer: parking_lot::Mutex<()>,
     pending_removals: parking_lot::Mutex<Vec<String>>,
@@ -242,9 +284,10 @@ pub struct BoardStore {
     layout: RwLock<BoardLayoutFile>,
     loaded: RwLock<bool>,
     /// In-memory original PNG/GIF cache (always used in incognito mode; cleared on window hide in persistent mode)
-    mem_pngs: RwLock<HashMap<String, Vec<u8>>>,
-    mem_previews: RwLock<HashMap<String, Vec<u8>>>,
-    mem_thumbs: RwLock<HashMap<String, Vec<u8>>>,
+    mem_pngs: RwLock<HashMap<String, Arc<Vec<u8>>>>,
+    previews: parking_lot::Mutex<PreviewCache>,
+    // Same item always uses the same lane. Bound simultaneous preview decodes.
+    decode_lanes: [parking_lot::Mutex<()>; 3],
 }
 
 impl BoardStore {
@@ -257,8 +300,8 @@ impl BoardStore {
             layout: RwLock::new(BoardLayoutFile::default()),
             loaded: RwLock::new(false),
             mem_pngs: RwLock::new(HashMap::new()),
-            mem_previews: RwLock::new(HashMap::new()),
-            mem_thumbs: RwLock::new(HashMap::new()),
+            previews: Default::default(),
+            decode_lanes: Default::default(),
         }
     }
 
@@ -272,8 +315,8 @@ impl BoardStore {
             layout: RwLock::new(BoardLayoutFile::default()),
             loaded: RwLock::new(false),
             mem_pngs: RwLock::new(HashMap::new()),
-            mem_previews: RwLock::new(HashMap::new()),
-            mem_thumbs: RwLock::new(HashMap::new()),
+            previews: Default::default(),
+            decode_lanes: Default::default(),
         }
     }
 
@@ -419,7 +462,7 @@ impl BoardStore {
             for item in &snap.items {
                 if let Some(bytes) = pending.get(&item.id) {
                     let path = if item.kind == "gif" { self.gif_path(&item.id) } else { self.img_path(&item.id) };
-                    fs::write(path, bytes).map_err(failure)?;
+                    fs::write(path, bytes.as_slice()).map_err(failure)?;
                     pending.remove(&item.id);
                 }
             }
@@ -441,8 +484,7 @@ impl BoardStore {
     pub fn release_memory_cache(&self, incognito: bool) {
         if !incognito {
             // Normal-mode originals in memory are awaiting a successful disk write.
-            self.mem_previews.write().clear();
-            self.mem_thumbs.write().clear();
+            *self.previews.lock() = PreviewCache::default();
         }
     }
 
@@ -499,135 +541,68 @@ impl BoardStore {
 
     /// Reads media bytes + MIME for a board item at the requested LOD tier (`Low`=480px, `Mid`=1440px, `Full`=original).
     pub fn read_media_bytes(&self, id: &str, lod: BoardLod, incognito: bool) -> Option<(Vec<u8>, &'static str)> {
-        if !Self::is_safe_id(id) {
-            return None;
-        }
+        let (data, mime) = self.shared_media(id, lod, incognito)?;
+        // Tauri responses require owned bytes. Keep this copy at the transport boundary.
+        Some((Arc::unwrap_or_clone(data), mime))
+    }
+
+    pub(crate) fn shared_media(&self, id: &str, lod: BoardLod, incognito: bool) -> Option<Media> {
+        if !Self::is_safe_id(id) { return None; }
         self.ensure_loaded(incognito);
-
-        let meta = self.layout.read().items.iter().find(|i| i.id == id).map(|i| (i.kind.clone(), i.width, i.height));
-        let (kind, nat_w, nat_h) = meta.unwrap_or_else(|| ("image".to_string(), 0, 0));
-        if kind == "text" {
-            return None;
+        if lod != BoardLod::Full {
+            if let Some(hit) = self.previews.lock().get(id, lod) { return Some(hit); }
         }
-
-        // Animated GIF handling: Full returns lossless animated GIF; Low/Mid return static first-frame PNG for tiny thumbnails/collage previews
-        if kind == "gif" {
-            if lod == BoardLod::Full {
-                if let Some(bytes) = self.mem_pngs.read().get(id) {
-                    return Some((bytes.clone(), "image/gif"));
-                }
-                if !incognito {
-                    if let Ok(bytes) = fs::read(self.gif_path(id)) {
-                        return Some((bytes, "image/gif"));
-                    }
-                }
-                return None;
-            }
-            // Cached static first-frame preview for GIFs when zoomed far out or inside CollageModal
-            if let Some(bytes) = self.mem_thumbs.read().get(id) {
-                return Some((bytes.clone(), "image/png"));
-            }
-            if !incognito {
-                if let Ok(bytes) = fs::read(self.thumb_path(id)) {
-                    return Some((bytes, "image/png"));
-                }
-            }
-            let raw_gif = if let Some(bytes) = self.mem_pngs.read().get(id) {
-                bytes.clone()
-            } else if !incognito {
-                fs::read(self.gif_path(id)).ok()?
+        let lane = id.bytes().fold(0usize, |n, b| n.wrapping_mul(31).wrapping_add(b as usize)) % self.decode_lanes.len();
+        let _permit = (lod != BoardLod::Full).then(|| self.decode_lanes[lane].lock());
+        let (gif, edge) = {
+            let layout = self.layout.read();
+            let item = layout.items.iter().find(|item| item.id == id)?;
+            if item.kind == "text" { return None; }
+            (item.kind == "gif", item.width.max(item.height))
+        };
+        let lod = if gif && lod != BoardLod::Full { BoardLod::Low } else { lod };
+        let original = || {
+            if let Some(bytes) = self.mem_pngs.read().get(id) { return Some(bytes.clone()); }
+            if incognito { return None; }
+            let path = if gif { self.gif_path(id) } else { self.img_path(id) };
+            fs::read(path).ok().map(Arc::new)
+        };
+        let mime = if gif { "image/gif" } else { "image/png" };
+        if lod == BoardLod::Full { return Some((original()?, mime)); }
+        if let Some(hit) = self.previews.lock().get(id, lod) { return Some(hit); }
+        let low = lod == BoardLod::Low;
+        let target = if low { THUMB_MAX_EDGE } else { PREVIEW_MAX_EDGE };
+        let path = if low { self.thumb_path(id) } else { self.preview_path(id) };
+        let disk = if incognito { None } else {
+            low.then(|| fs::read(self.thumb_jpg_path(id)).ok()).flatten()
+                .map(|v| (Arc::new(v), "image/jpeg"))
+                .or_else(|| fs::read(&path).ok().map(|v| (Arc::new(v), "image/png")))
+        };
+        let media = if let Some(hit) = disk { hit } else {
+            let bytes = original()?;
+            let generated = if gif {
+                let (w, h, pixels) = decode_gif_first_frame(&bytes)?;
+                let png = commands::encode_rgba_to_png_bytes(&pixels, w, h)?;
+                Some((make_preview_png(&png, target).unwrap_or(png), "image/png"))
+            } else if edge > 0 && edge <= target {
+                None
+            } else if low {
+                make_low_lod_bytes(&bytes, target)
             } else {
-                return None;
+                make_preview_png(&bytes, target).map(|v| (v, "image/png"))
             };
-            if let Some((w, h, rgba)) = decode_gif_first_frame(&raw_gif) {
-                let first_png = commands::encode_rgba_to_png_bytes(&rgba, w, h)?;
-                let out = make_preview_png(&first_png, THUMB_MAX_EDGE).unwrap_or(first_png);
-                if incognito {
-                    self.mem_thumbs.write().insert(id.to_string(), out.clone());
-                } else {
-                    let _ = fs::create_dir_all(self.root_dir());
-                    let _ = fs::write(self.thumb_path(id), &out);
+            if let Some((preview, kind)) = generated {
+                if !incognito {
+                    let path = if kind == "image/jpeg" { self.thumb_jpg_path(id) } else { path };
+                    let _ = fs::write(path, &preview);
                 }
-                return Some((out, "image/png"));
-            }
-            return Some((raw_gif, "image/gif"));
-        }
-
-        // Static image 3-tier LOD: Low (480px JPEG/PNG) -> Mid (1440px PNG) -> Full (original PNG)
-        if lod == BoardLod::Low {
-            if let Some(bytes) = self.mem_thumbs.read().get(id) {
-                let mime = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                    "image/jpeg"
-                } else {
-                    "image/png"
-                };
-                return Some((bytes.clone(), mime));
-            }
-            if !incognito {
-                if let Ok(bytes) = fs::read(self.thumb_jpg_path(id)) {
-                    return Some((bytes, "image/jpeg"));
-                }
-                if let Ok(bytes) = fs::read(self.thumb_path(id)) {
-                    return Some((bytes, "image/png"));
-                }
-            }
-        } else if lod == BoardLod::Mid {
-            if let Some(bytes) = self.mem_previews.read().get(id) {
-                return Some((bytes.clone(), "image/png"));
-            }
-            if !incognito {
-                if let Ok(bytes) = fs::read(self.preview_path(id)) {
-                    return Some((bytes, "image/png"));
-                }
-            }
-        }
-
-        let orig = if let Some(bytes) = self.mem_pngs.read().get(id) {
-            bytes.clone()
-        } else if !incognito {
-            fs::read(self.img_path(id)).ok()?
-        } else {
-            return None;
+                (Arc::new(preview), kind)
+            } else { (bytes, mime) }
         };
-
-        let target_edge = match lod {
-            BoardLod::Full => return Some((orig, "image/png")),
-            BoardLod::Mid => PREVIEW_MAX_EDGE,
-            BoardLod::Low => THUMB_MAX_EDGE,
-        };
-
-        if nat_w > 0 && nat_h > 0 && nat_w.max(nat_h) <= target_edge {
-            return Some((orig, "image/png"));
-        }
-
-        if lod == BoardLod::Low {
-            if let Some((downscaled, mime)) = make_low_lod_bytes(&orig, target_edge) {
-                if incognito {
-                    self.mem_thumbs.write().insert(id.to_string(), downscaled.clone());
-                } else {
-                    let _ = fs::create_dir_all(self.root_dir());
-                    let path = if mime == "image/jpeg" {
-                        self.thumb_jpg_path(id)
-                    } else {
-                        self.thumb_path(id)
-                    };
-                    let _ = fs::write(path, &downscaled);
-                }
-                return Some((downscaled, mime));
-            }
-            return Some((orig, "image/png"));
-        }
-
-        if let Some(downscaled) = make_preview_png(&orig, target_edge) {
-            if incognito {
-                self.mem_previews.write().insert(id.to_string(), downscaled.clone());
-            } else {
-                let _ = fs::create_dir_all(self.root_dir());
-                let _ = fs::write(self.preview_path(id), &downscaled);
-            }
-            return Some((downscaled, "image/png"));
-        }
-        Some((orig, "image/png"))
+        let layout = self.layout.read();
+        if !layout.items.iter().any(|i| i.id == id) { return None; }
+        self.previews.lock().put(id, lod, media.clone());
+        Some(media)
     }
 
     /// Reads original or 1440px-preview PNG bytes for a board item.
@@ -638,7 +613,7 @@ impl BoardStore {
 
     pub fn decode_rgba(&self, id: &str, incognito: bool) -> Result<(u32, u32, Vec<u8>), String> {
         let (bytes, mime) = self
-            .read_media_bytes(id, BoardLod::Full, incognito)
+            .shared_media(id, BoardLod::Full, incognito)
             .ok_or_else(|| "画板中未找到该图片".to_string())?;
         if mime == "image/gif" || bytes.starts_with(b"GIF8") {
             return decode_gif_first_frame(&bytes).ok_or_else(|| "解码 GIF 首帧失败".to_string());
@@ -666,12 +641,12 @@ impl BoardStore {
         let id = if incognito { format!("private-{seq}") } else { format!("bd-{seq}") };
 
         if incognito {
-            self.mem_pngs.write().insert(id.clone(), png_bytes);
+            self.mem_pngs.write().insert(id.clone(), Arc::new(png_bytes));
         } else {
             let dir = self.root_dir();
             let _ = fs::create_dir_all(&dir);
             if fs::write(self.img_path(&id), &png_bytes).is_err() {
-                self.mem_pngs.write().insert(id.clone(), png_bytes);
+                self.mem_pngs.write().insert(id.clone(), Arc::new(png_bytes));
             }
         }
 
@@ -707,12 +682,12 @@ impl BoardStore {
         let id = if incognito { format!("private-{seq}") } else { format!("bd-{seq}") };
 
         if incognito {
-            self.mem_pngs.write().insert(id.clone(), gif_bytes);
+            self.mem_pngs.write().insert(id.clone(), Arc::new(gif_bytes));
         } else {
             let dir = self.root_dir();
             let _ = fs::create_dir_all(&dir);
             if fs::write(self.gif_path(&id), &gif_bytes).is_err() {
-                self.mem_pngs.write().insert(id.clone(), gif_bytes);
+                self.mem_pngs.write().insert(id.clone(), Arc::new(gif_bytes));
             }
         }
 
@@ -748,7 +723,7 @@ impl BoardStore {
         let id = if incognito { format!("private-{seq}") } else { format!("bd-{seq}") };
 
         if incognito {
-            self.mem_pngs.write().insert(id.clone(), bytes);
+            self.mem_pngs.write().insert(id.clone(), Arc::new(bytes));
         } else {
             let dst = self.gif_path(&id);
             crate::platform::link_or_copy_file(src_path, &dst).map_err(|e| e.to_string())?;
@@ -828,7 +803,7 @@ impl BoardStore {
 
         if incognito {
             let bytes = fs::read(src_path).map_err(|e| format!("读取图片失败: {e}"))?;
-            self.mem_pngs.write().insert(id.clone(), bytes);
+            self.mem_pngs.write().insert(id.clone(), Arc::new(bytes));
         } else {
             let dst = self.img_path(&id);
             crate::platform::link_or_copy_file(src_path, &dst).map_err(|e| e.to_string())?;
@@ -965,8 +940,7 @@ impl BoardStore {
         };
         self.persist_removals(old_ids, incognito);
         self.mem_pngs.write().clear();
-        self.mem_previews.write().clear();
-        self.mem_thumbs.write().clear();
+        *self.previews.lock() = PreviewCache::default();
     }
 
     pub fn apply_layout_patch(&self, patch: BoardLayoutPatch, incognito: bool) -> Result<(), String> {
@@ -1036,8 +1010,7 @@ impl BoardStore {
 
     fn delete_backing_files(&self, id: &str, incognito: bool) {
         self.mem_pngs.write().remove(id);
-        self.mem_previews.write().remove(id);
-        self.mem_thumbs.write().remove(id);
+        self.previews.lock().remove(id);
         if !incognito && Self::is_safe_id(id) {
             let _ = fs::remove_file(self.img_path(id));
             let _ = fs::remove_file(self.gif_path(id));
@@ -1860,6 +1833,7 @@ pub fn open_board_window(app: &AppHandle, focus: bool) {
 }
 
 pub fn toggle_board_window(app: &AppHandle) {
+    if crate::commands::controls::tracing() {crate::commands::controls::restore(app);return;}
     if !legacy_board_mode() {
         if let Some(win) = app.get_webview_window("settings") {
             if win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false) {
@@ -1880,6 +1854,7 @@ pub fn toggle_board_window(app: &AppHandle) {
 }
 
 pub fn hide_board_window(app: &AppHandle) {
+    crate::commands::controls::restore(app);
     let state = app.state::<AppState>();
     let incognito = state.settings.read().incognito_mode;
     if !legacy_board_mode() {
@@ -2802,7 +2777,6 @@ pub async fn compose_board_collage(
             .read()
             .items
             .iter()
-            .filter(|i| !i.is_collage)
             .map(|i| i.id.clone())
             .collect()
     };
@@ -2811,25 +2785,23 @@ pub async fn compose_board_collage(
         return Err("至少需要 1 张图片才能导出".to_string());
     }
     if req.mode != "free" && ordered_ids.len() < 2 {
-        return Err("至少需要 2 张图片才能拼图".to_string());
+        return Err("至少需要 2 项素材".to_string());
     }
 
     let mut raw_rgba: Vec<(String, u32, u32, Vec<u8>)> = Vec::with_capacity(ordered_ids.len());
+    let board = state.board_for(incognito);
     for id in &ordered_ids {
-        if let Some(it) = state.board_for(incognito).get_item(id, incognito) {
-            if it.kind == "text" {
-                continue;
-            }
-        }
-        if let Ok((w, h, rgba)) = state.board_for(incognito).decode_rgba(id, incognito) {
-            raw_rgba.push((id.clone(), w, h, rgba));
-        }
-    }
-    if raw_rgba.is_empty() {
-        return Err("未找到有效图片数据".to_string());
-    }
-    if req.mode != "free" && raw_rgba.len() < 2 {
-        return Err("至少需要 2 张图片才能拼图".to_string());
+        let item = board.get_item(id, incognito).ok_or("画板内容已变化，请重新拼图")?;
+        let (w, h, rgba) = if item.kind == "text" {
+            let encoded = req.text_cards.get(id).ok_or("文字卡未加载，请重新拼图")?;
+            let bytes = BASE64.decode(encoded).map_err(|_| "文字卡读取失败")?;
+            let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .map_err(|_| "文字卡读取失败")?.into_rgba8();
+            (image.width(), image.height(), image.into_raw())
+        } else {
+            board.decode_rgba(id, incognito).map_err(|_| "图片读取失败，请重新拼图")?
+        };
+        raw_rgba.push((id.clone(), w, h, rgba));
     }
 
     let mode = req.mode.clone();
@@ -2999,6 +2971,21 @@ mod tests {
         }];
         let (nx, ny) = find_free_spot(&pinned, 300.0, 200.0);
         assert!(!overlaps_any(&pinned, nx, ny, 300.0, 200.0, 0.0));
+    }
+
+    #[test]
+    fn private_preview_shares_bytes_and_eviction_preserves_originals() {
+        let store = BoardStore::new();
+        let item = store.push_image(1, 1, vec![1,2,3], 1, false, None, true);
+        let get = || store.shared_media(&item.id, BoardLod::Low, true).unwrap().0;
+        let a = get();
+        assert!(Arc::ptr_eq(&a, &get()));
+        store.previews.lock().put("other", BoardLod::Mid,
+            (Arc::new(Vec::with_capacity(PreviewCache::BUDGET)), "image/png"));
+        assert!(store.previews.lock().get(&item.id, BoardLod::Low).is_none());
+        assert!(Arc::ptr_eq(&a, &get()));
+        store.clear_all(true);
+        assert!(store.shared_media(&item.id, BoardLod::Low, true).is_none());
     }
 
     #[test]

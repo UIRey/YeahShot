@@ -419,6 +419,12 @@ html[data-theme=light] :is(.ys-settings,.prism-shell-bg,.ys-hud-shell,.glass-sur
   --color-violet-200:#663ba5;--color-violet-300:#6334a9;--color-indigo-200:#433ea9;--color-indigo-300:#4946a9;
   color:#191c1f;
 }
+html[data-theme=light] .ys-workspace.prism-shell-bg {
+  background: linear-gradient(145deg, #f6f7f8, #e9ebee);
+}
+html[data-theme=light] .ys-workspace [role=banner] { background-color: #fafbfc }
+html[data-theme=light] .ys-workspace [role=banner] button:hover:not([aria-label="关闭"]) { color: #17202c }
+html[data-theme=light] .ys-workspace [role=banner] button[aria-label="关闭"]:hover { color: white }
 html[data-theme=light] .ys-settings.prism-shell-bg,html[data-theme=light] .ys-settings > div > header.ys-hud-bar{background:#f8f9fa}
 html[data-theme=light] .ys-settings aside{background:#eef0f3;border-color:#0001}
 html[data-theme=light] .ys-theme{background:#e6e9ed}
@@ -492,4 +498,50 @@ html[data-theme=light] [data-ys-tools] .ys-sub-popup { --ys-popup-edge: #1527383
 [data-ys-tools] [data-ys-actions] button:not([data-ys-terminal]):not(:disabled):is(:active,[aria-pressed=true],[aria-expanded=true],.bg-sky-500) {
   background-color: #0284c7;
   color: white;
+}
+
+/* Keep cards and recovery instructions steady while the desktop appears. */
+/* Apply alpha exactly once. In trace mode only the composited materials
+   fade, keeping the recovery shortcut readable and overlapping cards solid
+   relative to each other. Keep the startup background until React mounts. */
+html:has(.ys-workspace), body:has(.ys-workspace), #root:has(.ys-workspace) {
+  background: transparent !important;
+}
+.ys-workspace { opacity: var(--board-opacity, 1) }
+body.ys-trace .ys-workspace.prism-shell-bg {
+  background: transparent !important;
+  opacity: 1;
+}
+.ys-trace .ys-workspace [data-board-world] { opacity: var(--board-opacity, 1) }
+@keyframes ys-trace-fade { from { opacity: var(--board-opacity, 1) } to { opacity: 0 } }
+@media (prefers-reduced-motion: no-preference) {
+  .ys-trace .ys-workspace::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(148deg,#ffffff19,#ffffff04 45%,#00000010),rgb(32 33 35);
+    animation: ys-trace-fade 240ms ease-out forwards;
+  }
+  html[data-theme=light] .ys-trace .ys-workspace::before {
+    background: linear-gradient(145deg,#f6f7f8,#e9ebee);
+  }
+  .ys-trace .ys-workspace :is([role=banner],aside,nav,[data-board-chrome]) {
+    visibility: visible !important;
+    display: flex !important;
+    animation: ys-trace-fade 180ms ease-out forwards;
+  }
+}
+.ys-trace [style*="radial-gradient"] { background-image:none!important }
+.ys-trace [data-board-item] { box-shadow:none!important;outline:none!important }
+.ys-trace [data-board-item] button,.ys-trace [data-board-item] [data-resize],.ys-trace [data-board-chrome] {display:none!important}
+
+.ys-trace [role=banner],.ys-trace aside,.ys-trace nav,.ys-trace [data-board-stage] > :not([data-board-world]),
+.ys-trace [data-board-world] > :not([data-board-item]),
+.ys-trace [data-board-item] > .absolute {visibility:hidden!important}
+.ys-trace [data-board-stage] {background-image:none!important}
+
+@media (prefers-reduced-motion:no-preference) {
+  .gif-record-strip > * {animation:ys-strip-in 160ms ease-out both}
+  @keyframes ys-strip-in {from{opacity:0;transform:translateY(4px)}}
 }

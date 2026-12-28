@@ -54,7 +54,7 @@ try{
  const run=require('node:child_process').spawnSync(process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',['--headless','--disable-background-networking','--no-first-run','--disable-extensions','--user-data-dir='+path.join(d,'profile'),'--virtual-time-budget=2500','--dump-dom',require('node:url').pathToFileURL(path.join(d,'index.html')).href],{windowsHide:true,encoding:'utf8',timeout:25000})
  assert.equal(run.status,0,run.stderr)
  const r=JSON.parse(run.stdout.match(/<title>([^<]+)<\/title>/)[1])
- console.log(r);assert.deepEqual(r.order,['重录','保存','另存为','复制']);assert.equal(r.dialogs,1);assert.equal(r.calls[1].customPath,null);assert.equal(r.initial,'10');assert.ok(r.closed && r.blocked);assert.equal(r.calls[0].options.targetMaxBytes,10485760)
+ console.log(r);assert.deepEqual(r.order,['重录','在画板查看','保存','另存为','复制']);assert.equal(r.dialogs,1);assert.equal(r.calls[1].customPath,null);assert.equal(r.initial,'10');assert.ok(r.closed && r.blocked);assert.equal(r.calls[0].options.targetMaxBytes,10485760)
  assert.deepEqual(r.range,['2','9']);assert.ok(r.single);assert.equal(r.strip,10)
  assert.ok(r.warning.includes('上限过小'));assert.ok(r.success.includes('已保存'))
  assert.deepEqual(r.calls.map(x=>x.action),['copy','save'])

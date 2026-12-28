@@ -138,6 +138,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
   const saveTimerRef = useRef<number | null>(null);
   const spaceDownRef = useRef(false);
   const activePointerOpRef = useRef(false);
+  const panAhead = useRef({ x: 0, y: 0 });
 
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 960, h: 640 });
   const [docHidden, setDocHidden] = useState(
@@ -883,6 +884,27 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     [applyDomViewport, schedulePersist],
   );
 
+  useEffect(()=>{
+    if (!items.length) return;
+    const ids=items.map(item=>item.id);
+    void invoke<string|null>("take_board_focus",{ids}).then(id=>{
+      if(!id)return;
+      requestAnimationFrame(()=>{
+        const s=useBoardStore.getState(), el=stageRef.current;
+        const item=s.items.find(i=>i.id===id);
+        if(!item||!el)return;
+        const back=s.preFocusViewport??{...vpRef.current};
+        const vp=computeFitViewport([item],el.clientWidth,el.clientHeight,36,4);
+        if(item.displayH>item.displayW*2.5){
+          vp.zoom=Math.min(4,Math.max(.1,(el.clientWidth-72)/item.displayW));
+          vp.panX=(el.clientWidth-item.displayW*vp.zoom)/2-item.x*vp.zoom;
+          vp.panY=36-item.y*vp.zoom;
+        }
+        applyDomViewport(vp);s.setViewport(vp);s.setFocusedReturn(id,back);s.setSelectedIds([id]);
+      });
+    }).catch(()=>{});
+  },[items.length,items.at(-1)?.id,applyDomViewport]);
+
   useImperativeHandle(
     boardRef,
     () => ({
@@ -1011,6 +1033,9 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
           setContextMenu(null);
         } else if (openMenu) {
           setOpenMenu(null);
+        } else if (useBoardStore.getState().preFocusViewport) {
+          const s=useBoardStore.getState(),back=s.preFocusViewport!;
+          applyDomViewport(back);s.setViewport(back);s.setFocusedReturn(null,null);s.clearSelection();schedulePersist();
         } else if (useBoardStore.getState().immersion) {
           useBoardStore.getState().setImmersion(false);
         } else if (useBoardStore.getState().selectedIds.length > 0) {
@@ -1150,8 +1175,12 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
           applyDomViewport(latest);
           // Refill the 360px preload ring before new cards reach the viewport.
           const base = committedVpRef.current;
-          if (Math.max(Math.abs(latest.panX - base.panX), Math.abs(latest.panY - base.panY)) >= 160)
+          const dx = base.panX - latest.panX, dy = base.panY - latest.panY;
+          if (Math.max(Math.abs(dx), Math.abs(dy)) >= 160) {
+            const lead = Math.min(2, 560 / Math.max(Math.abs(dx), Math.abs(dy)));
+            panAhead.current = {x: dx * lead, y: dy * lead};
             useBoardStore.getState().setViewport(latest);
+          }
         });
       };
       const onUp = (ev: PointerEvent) => {
@@ -1160,6 +1189,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onUp);
+        panAhead.current = {x: 0, y: 0};
         const end = ev.type === "pointercancel" ? latest : position(ev);
         applyDomViewport(end);
         useBoardStore.getState().setViewport(end);
@@ -1496,19 +1526,13 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
 
   const openCollage = (mode: CollageMode) => {
     setOpenMenu(null);
-    const visualSelected = selectedItems.filter((i) => i.kind !== "text");
-    const visualAll = items.filter((i) => i.kind !== "text");
-    const pool =
-      visualSelected.length >= 2
-        ? visualSelected
-        : visualAll.filter((i) => !i.isCollage);
-    const list = pool.length > 0 ? pool : visualAll;
+    const list = selectedItems.length >= 2 ? selectedItems : items;
     if (mode !== "free" && list.length < 2) {
-      flash("至少需要 2 张图片或动图才能拼图");
+      flash("至少需要 2 项素材");
       return;
     }
     if (!list.length) {
-      flash("画板中还没有可拼图的图片");
+      flash("画板暂无素材");
       return;
     }
     setCollageModal({ items: list, mode });
@@ -1534,11 +1558,12 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
   const cullBounds = useMemo(() => {
     const z = Math.max(0.1, viewport.zoom);
     const pad = 360 / z;
+    const {x, y} = panAhead.current;
     return {
-      minX: -viewport.panX / z - pad,
-      minY: -viewport.panY / z - pad,
-      maxX: (stageSize.w - viewport.panX) / z + pad,
-      maxY: (stageSize.h - viewport.panY) / z + pad,
+      minX: (Math.min(0,x) - viewport.panX) / z - pad,
+      minY: (Math.min(0,y) - viewport.panY) / z - pad,
+      maxX: (stageSize.w + Math.max(0,x) - viewport.panX) / z + pad,
+      maxY: (stageSize.h + Math.max(0,y) - viewport.panY) / z + pad,
     };
   }, [viewport.panX, viewport.panY, viewport.zoom, stageSize.w, stageSize.h]);
 
@@ -1693,6 +1718,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
 
       {/* Infinite Canvas Viewport */}
       <div
+        data-board-stage=""
         ref={stageRef}
         onWheel={onStageWheel}
         onPointerDown={onStagePointerDown}

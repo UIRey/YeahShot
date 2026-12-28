@@ -23,15 +23,6 @@ function formatTimer(ms: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
 }
 
-function formatSize(bytes: number, estimatedKb: number): string {
-  if (bytes > 0) {
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  }
-  if (estimatedKb < 1024) return `≈ ${estimatedKb} KB`;
-  return `≈ ${(estimatedKb / 1024).toFixed(2)} MB`;
-}
-
 import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
 
 export const GifHudApp: React.FC = () => {
@@ -39,6 +30,13 @@ export const GifHudApp: React.FC = () => {
   const [status, setStatus] = useState<GifRecStatusDto | null>(null);
   const [busy, setBusy] = useState(false);
   const locked = React.useRef(false);
+  const [stopKey,setStopKey]=useState("");
+  const [keys,setKeys] = useState(["",""]);
+  useEffect(()=>{
+    void invoke<{hotkeys:{gifStop:string}}>("get_settings").then(s=>setStopKey(s.hotkeys.gifStop)).catch(()=>{});
+    const off=listen<string[]>("gif-controls",e=>setKeys(e.payload));
+    return ()=>{void off.then(f=>f())}
+  },[]);
 
   useEffect(() => {
     let active = true;
@@ -114,8 +112,37 @@ export const GifHudApp: React.FC = () => {
   };
 
   const phase = status?.phase ?? "ready";
-  const maxMs = (status?.maxDurationSecs ?? 60) * 1000;
-  const timePct = Math.min(100, ((status?.elapsedMs ?? 0) / maxMs) * 100);
+
+  if (status && (phase==="recording" || phase==="paused")) {
+    const paused=phase==="paused";
+    if (paused && status.captureFailed) {
+      return <div data-tauri-drag-region className="ys-hud-shell gif-record-strip flex h-screen items-center justify-between gap-1 px-2 text-xs">
+        <span className="pointer-events-none text-amber-300">无法获取画面</span>
+        <button className="rounded-lg bg-white/10 px-2 py-2 hover:bg-white/20" title="检查显示器后继续录制" onClick={()=>void invoke("toggle_gif_pause")}>重试</button>
+        <button className="rounded-lg bg-red-600 px-2 py-2 text-white" onClick={()=>void invoke("stop_gif_recording")}>停止</button>
+      </div>;
+    }
+    if (paused && status.error) {
+      return <div data-tauri-drag-region className="ys-hud-shell gif-record-strip flex h-screen items-center justify-between gap-1 px-2 text-xs">
+        <span className="pointer-events-none text-amber-300">移出选区</span>
+        <button className="rounded-lg p-2 hover:bg-white/15" title="移出选区后继续" onClick={()=>void invoke("toggle_gif_pause")}><Play size={15}/></button>
+        <button className="rounded-lg bg-white/10 px-2 py-2 hover:bg-white/20"
+          title={"右键托盘图标可找回控制条或停止录制"+(keys[0]?" · "+keys[0]+" 停止":"")}
+          onClick={()=>void invoke("gif_continue_in_tray")}>收至托盘继续</button>
+        <button className="rounded-lg bg-red-600 px-2 py-2 text-white" onClick={()=>void invoke("stop_gif_recording")}>停止</button>
+      </div>;
+    }
+    return <div data-tauri-drag-region className="ys-hud-shell gif-record-strip flex h-screen items-center justify-between gap-1 px-2 text-xs">
+      <span className={`pointer-events-none h-2 w-2 rounded-full ${paused?"bg-amber-400":"animate-pulse bg-red-500"}`}/>
+      <span className="pointer-events-none font-mono tabular-nums">{formatTimer(status.elapsedMs)}</span>
+      <button aria-label={paused?"继续":"暂停"} className="rounded-lg p-2 hover:bg-white/15" title={(paused?"继续":"暂停")+" "+keys[1]} onClick={()=>void invoke("toggle_gif_pause")}>
+        {paused?<Play size={16}/>:<Pause size={16}/>}
+      </button>
+      <button className="flex h-8 min-w-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-red-600 px-3 font-medium text-white hover:bg-red-500" onClick={()=>void invoke("stop_gif_recording")}>
+        <Square size={11} fill="currentColor"/>停止 {keys[0] && <small className="truncate" title={keys[0]}>{keys[0]}</small>}
+      </button>
+    </div>;
+  }
 
   return (
     <div className="ys-hud-shell flex h-screen w-screen flex-col overflow-hidden text-slate-100">
@@ -126,12 +153,7 @@ export const GifHudApp: React.FC = () => {
       >
         <div className="pointer-events-none flex items-center gap-2.5">
           <div
-            className={`flex h-7 w-7 items-center justify-center rounded-xl border ${
-              phase === "recording"
-                ? "border-rose-400/45 bg-rose-500/20 text-rose-300"
-                : phase === "paused"
-                  ? "border-amber-400/45 bg-amber-500/20 text-amber-300"
-                  : phase === "done"
+            className={`flex h-7 w-7 items-center justify-center rounded-xl border ${phase === "done"
                     ? "border-emerald-400/45 bg-emerald-500/20 text-emerald-300"
                     : "border-sky-400/40 bg-sky-500/20 text-sky-300"
             }`}
@@ -141,17 +163,6 @@ export const GifHudApp: React.FC = () => {
           <div>
             <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
               <span>{phase === "done" ? "编辑 GIF" : "录制 GIF"}</span>
-              {phase === "recording" && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/25 px-1.5 py-0.5 text-[9px] font-bold text-rose-200 ring-1 ring-rose-400/40">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />
-                  REC
-                </span>
-              )}
-              {phase === "paused" && (
-                <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200 ring-1 ring-amber-400/40">
-                  已暂停
-                </span>
-              )}
             </div>
             <div className="font-mono text-[10px] text-slate-400">
               {status
@@ -294,94 +305,9 @@ export const GifHudApp: React.FC = () => {
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-rose-500 to-pink-500 py-2.5 text-xs font-semibold text-white shadow-lg shadow-rose-500/25 transition hover:brightness-110"
             >
               <span className="h-2.5 w-2.5 rounded-full bg-white" />
-              <span>开始录制 GIF (Space)</span>
+              <span className="shrink-0">开始录制</span>
+              {stopKey && <span className="min-w-0 truncate text-[11px] opacity-85" title={stopKey+" 停止"}>· {stopKey} 停止</span>}
             </button>
-          </>
-        )}
-
-        {/* PHASE 2: RECORDING / PAUSED */}
-        {(phase === "recording" || phase === "paused") && status && (
-          <>
-            <div className="prism-glass-card flex flex-1 flex-col items-center justify-center gap-3 rounded-xl p-4">
-              <div className="flex items-baseline gap-2">
-                <span className="font-mono text-3xl font-bold tracking-tight text-white">
-                  {formatTimer(status.elapsedMs)}
-                </span>
-                <span className="font-mono text-xs text-slate-400">
-                  / 01:00
-                </span>
-              </div>
-
-              {/* Progress bar towards 60s safety limit */}
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                <div
-                  className={`h-full rounded-full transition-all duration-150 ${
-                    phase === "recording" ? "bg-rose-400" : "bg-amber-400"
-                  }`}
-                  style={{ width: `${timePct}%` }}
-                />
-              </div>
-
-              <div className="grid w-full grid-cols-3 gap-2 pt-1 text-center">
-                <div className="rounded-lg bg-white/[0.04] py-1.5">
-                  <div className="font-mono text-xs font-semibold text-slate-100">
-                    {status.frameCount}
-                  </div>
-                  <div className="text-[10px] text-slate-400">有效帧</div>
-                </div>
-                <div className="rounded-lg bg-white/[0.04] py-1.5">
-                  <div className="font-mono text-xs font-semibold text-sky-300">
-                    {formatSize(0, status.estimatedKb)}
-                  </div>
-                  <div className="text-[10px] text-slate-400">预估体积</div>
-                </div>
-                <div className="rounded-lg bg-white/[0.04] py-1.5">
-                  <div className="font-mono text-xs font-semibold text-slate-100">
-                    {status.fps}
-                  </div>
-                  <div className="text-[10px] text-slate-400">
-                    {status.streamEnabled ? "FPS · 节省内存" : "目标帧率"}
-                  </div>
-                </div>
-              </div>
-
-              <div className="text-[11px] text-slate-400">
-                静止画面自动合并省体积 · 按 Enter 随时停止生成
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => void invoke("toggle_gif_pause")}
-                className={`flex items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-medium transition ${
-                  phase === "paused"
-                    ? "border-amber-400/45 bg-amber-500/20 text-amber-200"
-                    : "border-white/12 bg-white/[0.06] text-slate-100 hover:bg-white/[0.12]"
-                }`}
-              >
-                {phase === "paused" ? (
-                  <>
-                    <Play className="h-3.5 w-3.5" />
-                    <span>继续 (Space)</span>
-                  </>
-                ) : (
-                  <>
-                    <Pause className="h-3.5 w-3.5" />
-                    <span>暂停 (Space)</span>
-                  </>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void invoke("stop_gif_recording")}
-                className="flex items-center justify-center gap-1.5 rounded-xl bg-sky-500 py-2.5 text-xs font-semibold text-white shadow-md transition hover:bg-sky-400"
-              >
-                <Square className="h-3.5 w-3.5 fill-current" />
-                <span>停止并生成</span>
-              </button>
-            </div>
           </>
         )}
 

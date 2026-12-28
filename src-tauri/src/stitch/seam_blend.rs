@@ -1121,3 +1121,124 @@ pub(crate) fn composite_pan2d_block_seam(
 
     (out_rgba, invalid_px, owner_frame)
 }
+
+// Preserve a word as one exposure. Locate compact high-contrast runs in the
+// consensus image, then pick the clean frame closest to that consensus.
+// Never fill holes, reintroduce masked controls, or blend across glyph edges.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn preserve_detail_runs(
+    frames: &[AcceptedFrame],
+    rw: usize,
+    rh: usize,
+    dw: usize,
+    dh: usize,
+    mask: &[bool],
+    min_x: i32,
+    min_y: i32,
+    cw: usize,
+    ch: usize,
+    rgba: &mut [u8],
+    invalid: &[u8],
+    owners: &mut [u16],
+) {
+    if frames.len() < 2 {
+        return;
+    }
+    const CELL: usize = 4;
+    let cols = cw.div_ceil(CELL);
+    let rows = ch.div_ceil(CELL);
+    let mut edges = vec![false; cols * rows];
+    for y in 1..ch {
+        for x in 1..cw {
+            let cell = y / CELL * cols + x / CELL;
+            if edges[cell] {
+                continue;
+            }
+            let i = y * cw + x;
+            if invalid[i] | invalid[i - 1] | invalid[i - cw] != 0 {
+                continue;
+            }
+            let g = rgba[i * 4 + 1];
+            edges[cell] = g
+                .abs_diff(rgba[(i - 1) * 4 + 1])
+                .max(g.abs_diff(rgba[(i - cw) * 4 + 1]))
+                > 72;
+        }
+    }
+    let mut queue = VecDeque::new();
+    for start in 0..edges.len() {
+        if !edges[start] {
+            continue;
+        }
+        edges[start] = false;
+        queue.push_back(start);
+        let (mut left, mut right, mut top, mut bottom) = (cols, 0, rows, 0);
+        while let Some(cell) = queue.pop_front() {
+            let (x, y) = (cell % cols, cell / cols);
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+            for ny in y.saturating_sub(1)..=(y + 1).min(rows - 1) {
+                for nx in x.saturating_sub(2)..=(x + 2).min(cols - 1) {
+                    let j = ny * cols + nx;
+                    if std::mem::take(&mut edges[j]) {
+                        queue.push_back(j);
+                    }
+                }
+            }
+        }
+        if right - left < 2 || right - left > 96 || bottom - top > 15 {
+            continue;
+        }
+        let x0 = (left * CELL).saturating_sub(5);
+        let x1 = ((right + 1) * CELL + 5).min(cw);
+        let y0 = (top * CELL).saturating_sub(3);
+        let y1 = ((bottom + 1) * CELL + 3).min(ch);
+        let mut best = (u64::MAX, 0usize);
+        'frame: for (fi, f) in frames.iter().enumerate() {
+            let ox = (f.gx - min_x) as usize;
+            let oy = (f.gy - min_y) as usize;
+            if x0 < ox || y0 < oy || x1 > ox + rw || y1 > oy + rh {
+                continue;
+            }
+            let mut cost = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let dst = y * cw + x;
+                    if invalid[dst] != 0
+                        || !frame_clean_at(f, rw, rh, dw, dh, min_x, min_y, x, y, mask)
+                    {
+                        continue 'frame;
+                    }
+                    let src = ((y - oy) * rw + x - ox) * 4;
+                    for c in 0..3 {
+                        cost += f.rgba[src + c]
+                            .abs_diff(rgba[dst * 4 + c])
+                            .saturating_sub(8) as u64;
+                    }
+                }
+                if cost >= best.0 {
+                    continue 'frame;
+                }
+            }
+            best = (cost, fi);
+            if cost == 0 {
+                break;
+            }
+        }
+        if best.0 > ((x1 - x0) * (y1 - y0) * 36) as u64 {
+            continue;
+        }
+        let f = &frames[best.1];
+        for y in y0..y1 {
+            let dst = y * cw + x0;
+            let src = (y - (f.gy - min_y) as usize) * rw + x0 - (f.gx - min_x) as usize;
+            let len = x1 - x0;
+            rgba[dst * 4..(dst + len) * 4].copy_from_slice(&f.rgba[src * 4..(src + len) * 4]);
+            if !owners.is_empty() {
+                owners[dst..dst + len].fill(best.1 as u16);
+            }
+        }
+    }
+}

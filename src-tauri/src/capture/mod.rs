@@ -1,3 +1,5 @@
+mod continuous;
+pub(crate) use continuous::Continuous;
 mod compose;
 mod view;
 pub(crate) use view::RgbaView;
@@ -65,6 +67,7 @@ pub struct MonitorRegion {
 
 #[derive(Debug)]
 pub struct CapturedFrame {
+    pub(crate) scan: crate::commands::regions::Scan,
     pub selection_cache: crate::ocr::SelectionCache,
     pub id: u64,
     /// Unified virtual desktop physical top-left origin (can be negative when secondary monitor is left/above)
@@ -345,6 +348,7 @@ pub fn capture_virtual_desktop() -> Result<VirtualDesktopCapture, String> {
 
     let id = NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed);
     let frame = Arc::new(CapturedFrame {
+        scan: Default::default(),
         selection_cache: Default::default(),
         id,
         origin_x: vd_x,
@@ -632,6 +636,7 @@ pub fn capture_virtual_desktop_including_layered() -> Result<VirtualDesktopCaptu
 
     let id = NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed);
     let frame = Arc::new(CapturedFrame {
+        scan: Default::default(),
         selection_cache: Default::default(),
         id,
         origin_x: vd_x,

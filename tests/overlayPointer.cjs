@@ -9,7 +9,7 @@ const d = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'PrismShot-pointe
 
 let src=fs.readFileSync(process.argv[2] || path.join(dir,'OverlayApp.tsx'),'utf8')
 .replace('import { fetchFrame } from "./fetchFrame";',`const fetchFrame=async()=>{const data=new Uint8ClampedArray(1000*600*4);for(let j=0;j<data.length;j+=4){data[j]=j/4%1000>=500?255:0;data[j+3]=255;}for(let y=400;y<460;y++)for(let x=300;x<360;x++)data[4*(1000*y+x)+1]=195;return data.buffer;};`)
-.replace('import { Channel, invoke } from "@tauri-apps/api/core";',`class Channel{};let copied='';const invoke=async(cmd,arg)=>{if(cmd==='copy_text')copied=arg.text;return null;};`)
+.replace('import { Channel, invoke } from "@tauri-apps/api/core";',`class Channel{};let copied='';const scanStates=[];const invoke=async(cmd,arg)=>{if(cmd==='set_region_scan_paused')scanStates.push(arg.paused);if(cmd==='copy_text')copied=arg.text;return null;};`)
 .replace('import { listen } from "@tauri-apps/api/event";',`const callbacks={};const listen=async (name,fn)=>{callbacks[name]=fn;return ()=>{};};`)
 .replace('export const OverlayApp: React.FC = () => {','export const OverlayApp: React.FC = () => { renders++;')
 .replace('  const isFramePainted =','  view={hoveredWindow,cycleSnap,radiusPx,regionsAt,selection,mode,isDragging,cursorCss,cursorMonitorRect,showMagnifier,toast,session,setSelection,setMode,setNestDepth,setStagedClips,setToast}; const isFramePainted =');
@@ -82,6 +82,7 @@ if(Math.round(view.selection?.width*1000/W)!==120)throw Error('mousedown selecti
 flushSync(()=>{view.setSelection(null);updateRegions(payload.detectedWindows);});
 document.querySelector('main>div').dispatchEvent(new MouseEvent('mousedown',{bubbles:true,clientX:20,clientY:20,buttons:1}));
 move(320,190,1);flush();window.dispatchEvent(new MouseEvent('mouseup',{clientX:320,clientY:190}));await tick();
+if(scanStates.slice(-3).join()!=='true,false,true') throw Error('scan pause/resume: '+scanStates);
 result.drag=view.selection?.width===300&&view.selection?.height===170;
 const input=document.querySelector('[aria-label="截图圆角"]')
 const grip=document.querySelector('[aria-label="拖动调整圆角"]')

@@ -21,6 +21,10 @@ const probe=async()=>{
  const main=document.querySelector("main");
  check(main.offsetHeight>=initial+70,"height "+initial+" "+main.offsetHeight);check(main.scrollHeight<=main.clientHeight&&main.scrollWidth<=main.clientWidth,"tray overflow");
  check(!calls.some(c=>c.action==="close"),"dismissed");
+ check(btn("找回并暂停")&&btn("停止 GIF 录制"),"record actions");
+ btn("找回并暂停").click();await tick();
+ check(calls.some(c=>c.action==="gif-controls"),"restore recording");
+
  root.render(React.createElement(ClipboardPanel,{quick:true}));await tick();await tick();
  const input=document.querySelector("input");
  const key=async(key,shiftKey=false)=>{input.dispatchEvent(new KeyboardEvent("keydown",{key,shiftKey,bubbles:true}));await tick()};

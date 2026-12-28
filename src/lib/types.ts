@@ -10,6 +10,7 @@ export interface HotkeySettings {
   screenshotCapture: string;
   nestedCapture: string;
   boardToggle: string;
+  gifStop:string; gifPause:string; boardTrace:string;
   colorPicker: string;
   repeatTranslate: string;
   clipboardTranslate: string; clipboardHistory:string;
@@ -426,6 +427,7 @@ export type StitchMode = "scroll1d" | "pan2d";
 export type GifRecPhase = "ready" | "recording" | "paused" | "encoding" | "done";
 
 export interface GifRecStatusDto {
+  captureFailed?: boolean;
   streamSupported: boolean;
   streamEnabled: boolean;
   frameDelaysMs:number[];

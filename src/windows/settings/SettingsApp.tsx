@@ -1,8 +1,10 @@
 import "@/lib/appearance";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import React, { Suspense, lazy, startTransition, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  Blend, Copy, Minus, MousePointer2, Square, X,
   ClipboardList,
   History,
   Languages,
@@ -35,6 +37,7 @@ const LazySettingsModal = lazy(() => import("@/components/settings/SettingsModal
 const LazyQuickTranslateModal = lazy(() => import("@/components/workspace/QuickTranslateModal"));
 
 type NavigationTarget =
+  | "canvas"
   | "board"
   | "home"
   | "clipboard"
@@ -93,6 +96,39 @@ const WorkspaceStage: React.FC<{
   );
 };
 
+function WindowControls() {
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    const win = getCurrentWindow();
+    let active = true;
+    const sync = () => void win.isMaximized().then(v => {
+      if (active) setMaximized(v);
+    }).catch(() => {});
+    sync();
+    const unlisten = win.onResized(sync);
+    return () => {
+      active = false;
+      void unlisten.then(stop => stop()).catch(() => {});
+    };
+  }, []);
+
+  const button = "grid h-full w-9 place-items-center transition-colors md:w-10";
+  const sizeLabel = maximized ? "还原" : "最大化";
+  return (
+    <div className="flex h-full shrink-0 items-center text-slate-200">
+      <span className="mx-1 h-4 w-px bg-current opacity-20" />
+      <button title="最小化" aria-label="最小化" className={button+" hover:bg-white/10"}
+        onClick={() => void getCurrentWindow().minimize()}><Minus size={14}/></button>
+      <button title={sizeLabel} aria-label={sizeLabel} className={button+" hover:bg-white/10"}
+        onClick={() => void getCurrentWindow().toggleMaximize()}>
+        {maximized ? <Copy size={13}/> : <Square size={12}/>}
+      </button>
+      <button title="关闭" aria-label="关闭" className={button+" hover:bg-[#c42b1c] hover:text-white"}
+        onClick={() => void getCurrentWindow().close()}><X size={15}/></button>
+    </div>
+  );
+}
+
 export const SettingsApp: React.FC = () => {
   const [settings, setSettings] = useState<SettingsDto | null>(null);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
@@ -140,7 +176,116 @@ export const SettingsApp: React.FC = () => {
   const canRedo = useBoardStore((s) => s.future.length > 0);
   const hideOnCapture = useBoardStore((s) => s.hideOnCapture);
   const showGrid = useBoardStore((s) => s.showGrid);
+  const [trace,setTrace]=useState(false);
+  const [alpha,setAlpha]=useState(100);
+  const [alphaOpen,setAlphaOpen]=useState(false);
+  const [traceHint,setTraceHint]=useState<string | null>(null);
+  const alphaControls = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!alphaOpen) return;
+    const outside = (e: Event) => {
+      if (!alphaControls.current?.contains(e.target as Node)) setAlphaOpen(false);
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      setAlphaOpen(false);
+      alphaControls.current?.querySelector("button")?.focus();
+    };
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside);
+    document.addEventListener("keydown", escape, true);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside);
+      document.removeEventListener("keydown", escape, true);
+    };
+  }, [alphaOpen]);
   const immersion = useBoardStore((s) => s.immersion);
+  useEffect(()=>{
+    const reset=(percent=100)=>{setTrace(false);setAlpha(percent);setAlphaOpen(false);setTraceHint(null);};
+    const sub=listen<number>("board-interactive",({payload})=>reset(payload));
+    const hide=listen("settings-hidden",()=>{reset();void invoke("board_reference",{percent:100,through:false})});
+    return ()=>{for(const p of [sub,hide]) void p.then(f=>f())};
+  },[]);
+  useEffect(()=>{
+    document.body.classList.toggle("ys-trace",trace);
+    if (!trace) return;
+    let resizeTimer = 0;
+    let active = true;
+    let includeHint = true;
+    // Keep the native window intact until the backdrop has faded out.
+    let ready = false;
+    const updateClip = () => {
+      const stage = document.querySelector("[data-board-stage]")?.getBoundingClientRect();
+      if (!ready || !active || !stage) return;
+      const physical = (n:number) => Math.round(n * window.devicePixelRatio);
+      const rects = Array.from(document.querySelectorAll<HTMLElement>("[data-board-item]"), el => {
+        const r = el.getBoundingClientRect();
+        return {
+          id: el.dataset.boardItem,
+          lod: el.querySelector<HTMLImageElement>("img")?.dataset.lod ?? "full",
+          radius: physical(el.dataset.boardKind === "text" ? 12 : 4),
+          bounds: [r.left,r.top,r.right,r.bottom].map(physical),
+          visible: [Math.max(r.left,stage.left), Math.max(r.top,stage.top),
+            Math.min(r.right,stage.right), Math.min(r.bottom,stage.bottom)].map(physical),
+        };
+      }).filter(({visible:[l,t,r,b]}) => r > l && b > t);
+      const cancel = (message:string) => {
+        if (!active || !document.body.classList.contains("ys-trace")) return;
+        void invoke("board_reference",{percent:100,through:false});
+        boardRef.current?.flashMessage(message);
+      };
+      if (!rects.length) {
+        cancel("请先将素材移到画板可见区域");
+        return;
+      }
+      const hint = includeHint && document.querySelector("[data-trace-hint]")?.getBoundingClientRect();
+      if (hint) {
+        const bounds = [hint.left,hint.top,hint.right,hint.bottom].map(physical);
+        rects.push({id:"",lod:"hint",radius:physical(12),bounds,visible:bounds});
+      }
+      void invoke("clip_reference",{rects}).catch(err=>cancel(String(err)));
+    };
+    const onResize = () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(updateClip, 100);
+    };
+    const observer = new MutationObserver(onResize);
+    const world = document.querySelector("[data-board-world]");
+    if (world) observer.observe(world,{subtree:true,childList:true,attributes:true,attributeFilter:["data-lod","style"]});
+    window.addEventListener("resize", onResize);
+    const initialClip = window.setTimeout(() => {
+      ready = true;
+      updateClip();
+    }, window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 280);
+    const timer = window.setTimeout(() => {
+      includeHint = false;
+      setTraceHint(null);
+      updateClip();
+    }, 6000);
+    return () => {
+      active = false;
+      clearTimeout(initialClip);
+      clearTimeout(timer);
+      clearTimeout(resizeTimer);
+      observer.disconnect();
+      window.removeEventListener("resize", onResize);
+      document.body.classList.remove("ys-trace");
+    };
+  },[trace]);
+  const reference=async(value:number,through=false)=>{
+    const percent=Math.max(15,Math.min(100,Math.round(value)));
+    setAlpha(percent);
+    if (!through) return;
+    try{
+      const key=await invoke<string>("board_reference",{percent,through});
+      if(through){
+        setAlphaOpen(false);setTrace(true);
+        setTraceHint(key || "");
+      }
+    }catch(err){setAlpha(alpha);boardRef.current?.flashMessage(String(err))}
+  };
   const canUndo = useBoardStore((s) => s.past.length > 0);
 
   useCaptureHotkeys(recordingHotkey);
@@ -250,7 +395,12 @@ export const SettingsApp: React.FC = () => {
     (target: NavigationTarget | null) => {
       if (!target) return;
       setTopMenuOpen(false);
-      if (target === "board") {
+      if (target === "canvas" || target === "board") {
+        if (target === "canvas") {
+          setAlphaOpen(false);
+          setSidebarOpenAnchored(false);
+          useBoardStore.getState().setImmersion(false);
+        }
         setSettingsSection(null);
         setQuickTranslateOpen(false);
         return;
@@ -487,6 +637,7 @@ export const SettingsApp: React.FC = () => {
   if (!settings) {
     return (
       <div className="prism-shell-bg flex h-screen items-center justify-center text-xs text-slate-400">
+        <div data-tauri-drag-region className="absolute inset-x-0 top-0 flex h-11 justify-end"><WindowControls /></div>
         {loadFailed ? (
           <div role="alert" className="space-y-3 text-center">
             <p>暂时无法读取设置</p>
@@ -508,21 +659,35 @@ export const SettingsApp: React.FC = () => {
       getDropRect={() => boardRef.current?.getStageRect() ?? null}
       onDropOnCanvas={handleDropAssetOnCanvas}
     >
-      <div className="prism-shell-bg relative flex h-screen w-screen flex-col overflow-hidden select-none text-slate-100">
+      <div style={{ "--board-opacity": alpha / 100 } as React.CSSProperties} className="ys-workspace prism-shell-bg relative flex h-screen w-screen flex-col overflow-hidden select-none text-slate-100">
+        {traceHint !== null && (
+          <div data-trace-hint="" role="status" className="pointer-events-none absolute left-1/2 top-5 z-50 flex -translate-x-1/2 items-center gap-3 whitespace-nowrap rounded-xl border border-white/40 bg-black px-5 py-3 text-sm text-white">
+            <MousePointer2 size={20} />
+            <div>
+              <div className="font-semibold">鼠标穿透已开启</div>
+              <div className="mt-1 text-xs">右键托盘图标，选择「恢复画板交互」</div>
+            </div>
+            {traceHint && <div className="ml-2 flex items-center gap-2">
+              <kbd className="rounded-md bg-white px-2 py-1 font-semibold text-black">{traceHint}</kbd>
+              恢复
+            </div>}
+          </div>
+        )}
         {/* Unified Top Bar (hidden in Tab immersion mode) */}
         {!immersion && (
           <div
             role="banner"
-            className="relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-white/10 bg-[#1e1f22]/90 px-3 backdrop-blur-xl"
+            data-tauri-drag-region
+            className="relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-white/10 bg-slate-900/90 pl-3 backdrop-blur-xl"
           >
             {/* Left: Brand + Current Board Info */}
-            <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex min-w-0 items-center gap-2.5 whitespace-nowrap">
               <img
                 src={new URL("../../../src-tauri/icons/128x128.png", import.meta.url).href}
                 alt=""
-                className="size-6 shrink-0"
+                className="pointer-events-none size-6 shrink-0"
               />
-              <span className="text-xs font-semibold tracking-tight text-white">YeahShot</span>
+              <span className="hidden text-xs font-semibold tracking-tight text-slate-100 lg:inline">YeahShot</span>
               <span className="h-3.5 w-px bg-white/15" />
               {renamingBoard ? (
                 <input
@@ -572,7 +737,7 @@ export const SettingsApp: React.FC = () => {
                     setRenamingBoard(true);
                   }}
                   title="点击重命名画板"
-                  className="group flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[11.5px] font-medium text-slate-100 transition hover:border-sky-400/40 hover:bg-white/[0.09]"
+                  className="group flex min-w-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[11.5px] font-medium text-slate-100 transition hover:border-sky-400/40 hover:bg-white/[0.09]"
                 >
                   <span className="max-w-[160px] truncate">{boardName || "临时收集"}</span>
                   <Pencil className="h-2.5 w-2.5 opacity-45 transition group-hover:opacity-90" />
@@ -581,7 +746,7 @@ export const SettingsApp: React.FC = () => {
               <span className="rounded-md bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] text-slate-300">
                 {boardItemCount} 张
               </span>
-              <span className="hidden rounded-md border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-[10px] text-slate-400 sm:inline-block">
+              <span className="hidden rounded-md border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-[10px] text-slate-400 lg:inline-block">
                 {arrangeMode === "auto" ? "自动排列" : "自由排列"}
               </span>
               {settings.incognitoMode && (
@@ -591,8 +756,9 @@ export const SettingsApp: React.FC = () => {
               )}
             </div>
 
+            <div data-tauri-drag-region className="h-full min-w-12 flex-1" />
             {/* Right: Board quick controls + Quick Translate + Settings */}
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               {canUndo && (
                 <button
                   type="button"
@@ -614,18 +780,33 @@ export const SettingsApp: React.FC = () => {
                 </button>
               )}
 
+              <div className="relative" ref={alphaControls}>
+                <button title="透明度" aria-label="透明度" aria-expanded={alphaOpen}
+                  className="grid h-7 w-7 place-items-center rounded-lg hover:bg-white/10"
+                  onClick={()=>setAlphaOpen(!alphaOpen)} onDoubleClick={()=>void reference(100)}>
+                  <Blend size={15}/>
+                </button>
+                {alphaOpen && <div className="absolute right-0 top-9 z-50 flex w-56 items-center gap-2 rounded-xl border border-white/15 bg-slate-800 p-3 text-xs text-slate-100 shadow-lg"
+                  onWheel={e=>void reference(alpha+(e.deltaY<0?1:-1))}>
+                  <input type="range" className="min-w-0 flex-1 accent-sky-500" min="15" max="100" aria-label="调整透明度" value={alpha} onChange={e=>void reference(+e.target.value)}/>
+                  <input key={alpha} className="w-11 bg-transparent text-right" aria-label="透明度数值" type="number" min="15" max="100" defaultValue={alpha}
+                    onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur()}}
+                    onBlur={e=>{if (e.target.value && +e.target.value !== alpha) void reference(+e.target.value); else e.target.value=String(alpha)}}/>%
+                </div>}
+              </div>
+              <button disabled={!boardItemCount} type="button" title="穿透" aria-label="穿透" className="grid h-7 w-7 place-items-center rounded-lg hover:bg-white/10"
+                onClick={()=>void reference(alpha,true)}><MousePointer2 size={15}/></button>
               <button
                 type="button"
                 onClick={() => void boardRef.current?.toggleAlwaysOnTop()}
-                className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] transition ${
+                className={`grid h-7 w-7 place-items-center rounded-lg transition ${
                   alwaysOnTop
                     ? "bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40"
                     : "text-slate-300 hover:bg-white/10 hover:text-white"
                 }`}
-                title={alwaysOnTop ? "已置顶（点击取消）" : "置顶主窗口"}
+                aria-pressed={alwaysOnTop} aria-label="置顶" title={alwaysOnTop ? "取消置顶" : "置顶"}
               >
-                <Pin size={12.5} />
-                <span className="hidden sm:inline">置顶</span>
+                <Pin size={15} />
               </button>
 
               <div ref={topMenuRef} className="relative">
@@ -715,7 +896,7 @@ export const SettingsApp: React.FC = () => {
                 }`}
                 title="快译（文字、拖图与剪贴板翻译）"
               >
-                <Languages size={13.5} className="text-sky-300" />
+                <Languages size={13.5} className="text-slate-300" />
                 <span>快译</span>
               </button>
 
@@ -738,6 +919,7 @@ export const SettingsApp: React.FC = () => {
                 <span>设置</span>
               </button>
             </div>
+            <WindowControls />
           </div>
         )}
 
@@ -747,7 +929,7 @@ export const SettingsApp: React.FC = () => {
           {!immersion && (
             <nav
               aria-label="素材侧栏切换"
-              className="z-30 flex w-11 shrink-0 flex-col items-center gap-1.5 border-r border-white/10 bg-[#1a1b1e]/95 py-2.5"
+              className="z-30 flex w-11 shrink-0 flex-col items-center gap-1.5 border-r border-white/10 bg-slate-900/95 py-2.5"
             >
               {(
                 [
@@ -784,7 +966,7 @@ export const SettingsApp: React.FC = () => {
               fallback={
                 <aside
                   style={{ width: sidebarWidth }}
-                  className="flex h-full shrink-0 items-center justify-center border-r border-white/10 bg-[#1e1f22]/90 text-xs text-slate-400"
+                  className="flex h-full shrink-0 items-center justify-center border-r border-white/10 bg-slate-900/90 text-xs text-slate-400"
                 >
                   加载素材栏…
                 </aside>

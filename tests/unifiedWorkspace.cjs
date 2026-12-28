@@ -66,6 +66,8 @@ window.__TAURI_INTERNALS__ = {
   },
   async invoke(cmd, args = {}) {
     calls.push({ cmd, args });
+    if (cmd==="board_reference") return "Ctrl+Alt+T";
+    if (cmd==="take_board_focus" && args.ids.includes("view-after-export")) return "view-after-export";
     if (cmd === "plugin:event|listen") {
       events[args.event] = args.handler;
       return args.handler;
@@ -149,7 +151,7 @@ window.__TAURI_INTERNALS__ = {
         displayH: isClipText ? 120 : 200,
         zIndex: boardItems.length + 1,
         depth: 1,
-        isCollage: false,
+        isCollage: !isClipText && !isHistGif,
         createdLabel: "15:00:00",
         pinnedPos: typeof args.anchorX === "number",
         groupId: null,
@@ -201,6 +203,13 @@ window.__TAURI_INTERNALS__ = {
       return makeBoardDto();
     }
     if (cmd === "query_history") {
+      if (window.large) {
+        const first = args.after ? Number(args.after.slice(2)) + 1 : 0;
+        return {items:Array.from({length:Math.min(500-first,args.limit)},(_,k)=>({
+          id:"h-"+(first+k),kind:"translate",createdAt:Math.floor(Date.now()/1000),
+          createdLabel:"test",sourceText:"text",translatedText:"ok",thumbFile:"",width:0,height:0
+        })),stats:{totalCount:500,storageBytes:0}};
+      }
       return {
         items: [
           {
@@ -261,6 +270,7 @@ window.__TAURI_INTERNALS__ = {
       return { private: false, enabled: true, keys: {} };
     }
     if (cmd === "list_clipboard_entries") {
+      if (window.large) return Array.from({length:500},(_,i)=>({id:"c-"+i,kind:"Text",text:"sample "+i,pinned:false}));
       return [
         { id: "0123456789abcdef", kind: "Image", text: "图片 640x400", pinned: true },
         { id: "fedcba9876543210", kind: "Text", text: "hello clipboard", pinned: false },
@@ -288,6 +298,26 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   createRoot(document.getElementById("root")).render(<SettingsApp />);
   await tick(140);
   await tick(100);
+
+  const banner = document.querySelector('[role="banner"]');
+  const drag = banner.querySelector('[data-tauri-drag-region]');
+  const controls = ["最小化","最大化","关闭"].map(label => banner.querySelector('button[aria-label="'+label+'"]'));
+  const fits = [720,1060].every(width => {
+    banner.style.width = width+"px";
+    return drag.offsetWidth >= 48 && banner.scrollWidth <= width &&
+      controls.every(b => b.offsetWidth >= 36 && b.getBoundingClientRect().right <= width);
+  });
+  banner.style.width = "";
+  controls.forEach(b => b.click());
+  const titleControls = fits && ["minimize","toggle_maximize","close"].every(action =>
+    calls.some(c => c.cmd === "plugin:window|"+action && c.args.label === "settings"));
+
+  document.documentElement.dataset.theme = "light";
+  const tools = ["透明度","穿透","置顶"].map(label => banner.querySelector('button[aria-label="'+label+'"]'));
+  const lightToolbar = getComputedStyle(banner).backgroundColor === "rgb(250, 251, 252)" &&
+    tools.every(b => !b.textContent.trim() && b.querySelector("svg") && b.offsetWidth === 28) &&
+    getComputedStyle(findBtn("快译").querySelector("svg")).color === getComputedStyle(findBtn("设置").querySelector("svg")).color;
+  document.documentElement.dataset.theme = "dark";
 
   // 1. Default open shows unified board ("临时收集"), sidebar collapsed
   const defaultBoardHome =
@@ -378,7 +408,10 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   const collageOpened = document.body.textContent.includes("拼图与导出");
   findBtn("拼图并复制").click();
   await tick(100);
-  const collageCalled = calls.some((c) => c.cmd === "compose_board_collage");
+  const collageReq = calls.find(c => c.cmd === "compose_board_collage")?.args.req;
+  const collageCalled = boardItems.some(it => it.isCollage) && boardItems.some(it => it.kind === "text") &&
+    boardItems.every(it => collageReq?.itemIds.includes(it.id) &&
+      (it.kind !== "text" || collageReq.textCards[it.id]?.startsWith("iVBOR")));
 
   // 6. Viewport culling: push 48 spread-out items via board-state-updated and verify off-screen <img> are unloaded!
   const manyItems = [];
@@ -484,6 +517,13 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   await tick(100);
   const quickTranslateClosed = !document.body.textContent.includes("粘贴文字、拖图翻译");
 
+  findBtn("快译").click();
+  await tick(120);
+  nextTab = "canvas";
+  emit("navigate-tab", null);
+  await tick(120);
+  const trayCanvas = !document.querySelector("aside") && !document.body.textContent.includes("粘贴文字、拖图翻译") && !!document.querySelector("[data-board-stage]");
+
   // 8. Tab immersion hides banner, Esc exits immersion
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
   await tick(80);
@@ -563,7 +603,94 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   await tick(80);
   const textEscCancelled = textNode.textContent.includes("原始文案") && !textNode.textContent.includes("不应保存的草稿");
 
+  window.requestAnimationFrame = cb => setTimeout(() => cb(performance.now()), 16);
+  window.cancelAnimationFrame = clearTimeout;
+  const originalLeft = textNode.style.left;
+  const imported = {...manyItems[0], id:"view-after-export", x:12000, y:14000, displayH:1400};
+  emit("board-state-updated",{...makeBoardDto(),items:[textCard,imported]});
+  await tick(180);
+  const viewItem=document.querySelector('[data-board-item="view-after-export"]');
+  const autoFocused=Math.abs(parseFloat(viewItem.style.top)-36)<2 && !!viewItem.querySelector("img");
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));
+  await tick(120);
+  const restoredView=originalLeft===textNode.style.left;
+  window.requestAnimationFrame = nativeRaf; window.cancelAnimationFrame = nativeCancel;
+  document.querySelector('[aria-label="透明度"]').click();
+  await tick(40);
+  const slider = document.querySelector('[aria-label="调整透明度"]');
+  slider.focus();
+  const painted = [];
+  for (const step of [65,99,100,75,100]) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(slider,String(step));
+    slider.dispatchEvent(new Event("input",{bubbles:true}));
+    await tick(30);
+    painted.push(+getComputedStyle(document.querySelector('.ys-workspace')).opacity);
+  }
+  const sliderOpen = slider.isConnected && slider.value==="100" &&
+    painted.join(",")==="0.65,0.99,1,0.75,1";
+  document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape", bubbles:true}));
+  await tick(30);
+  const sliderClosed = !slider.isConnected;
+  document.querySelector('[aria-label="穿透"]').click();
+  await tick(100);
+  const through=document.body.classList.contains("ys-trace") && calls.some(c=>c.cmd==="board_reference" && c.args.through && c.args.percent===100);
+  const hint = document.querySelector("[data-trace-hint]");
+  const fade = getComputedStyle(document.querySelector(".ys-workspace"),"::before");
+  const gradual = fade.animationName === "ys-trace-fade" && !calls.some(c => c.cmd==="clip_reference") && hint?.querySelector("kbd")?.textContent==="Ctrl+Alt+T";
+  await tick(3200);
+  const hintStillVisible = hint?.isConnected && calls.some(c=>c.cmd==="clip_reference" && c.args.rects.some(r=>r.lod==="hint"));
+  await tick(3000);
+  const materialOnly=calls.filter(c=>c.cmd==="clip_reference").at(-1)?.args.rects.every(x=>x.id && x.bounds.length===4 && x.visible.length===4);
+  const clipCount=()=>calls.filter(c=>c.cmd==="clip_reference" && c.args.rects.length>0).length;
+  const initialClip=clipCount();
+  window.dispatchEvent(new Event("resize"));
+  await tick(200);
+  const traceResized=materialOnly && initialClip>0 && clipCount()>initialClip;
+  emit("board-interactive",100);
+  await tick(100);
+  const restoredBoard=through&&!document.body.classList.contains("ys-trace");
+  document.querySelector('[aria-label="透明度"]').click();
+  await tick(50);
+  const range = document.querySelector('[aria-label="调整透明度"]');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(range,"68");
+  range.dispatchEvent(new Event("input",{bubbles:true}));
+  await tick(50);
+  document.querySelector('[aria-label="穿透"]').click();
+  await tick(80);
+  const material = document.querySelector("[data-board-item]");
+  const world = material.closest("[data-board-world]");
+  const materialAlpha = getComputedStyle(world).opacity==="0.68"
+    && getComputedStyle(document.querySelector(".ys-workspace")).opacity==="1"
+    && getComputedStyle(document.querySelector("[data-trace-hint]")).opacity==="1";
+  const inherited = materialAlpha && calls.filter(c => c.cmd==="board_reference" && c.args.through).at(-1)?.args.percent===68;
+  emit("board-interactive",68);
+  await tick(60);
+  document.querySelector('[aria-label="透明度"]').click();
+  await tick(60);
+  const retainedAlpha = inherited && getComputedStyle(world).opacity==="1" && getComputedStyle(document.querySelector(".ys-workspace")).opacity==="0.68" && document.querySelector('[aria-label="调整透明度"]').value==="68";
+  document.querySelector('[aria-label="透明度"]').click();
+  window.large = true;
+  document.querySelector('button[aria-label="历史"]').click();
+  await tick(220);
+  const rows = () => document.querySelectorAll("aside [data-asset-row]");
+  async function scrollEnd() {
+    if (!rows().length) throw Error("missing virtual rows");
+    let el = rows()[0].parentElement;
+    while (el && getComputedStyle(el).overflowY !== "auto") el = el.parentElement;
+    el.scrollTop = el.scrollHeight;
+    el.dispatchEvent(new Event("scroll"));
+    await tick(160);
+  }
+  await scrollEnd();
+  const paged = calls.some(c => c.cmd === "query_history" && c.args.after === "h-99") && rows().length < 50;
+  document.querySelector('aside button:first-child').click();
+  await tick(180);
+  await scrollEnd();
+  const clipped = rows().length < 50 && !!document.querySelector('[data-asset-row="c-499"]');
+
   parent.document.title = JSON.stringify({
+    retainedAlpha, sliderOpen, sliderClosed, gradual, hintStillVisible, paged, clipped, autoFocused, restoredView, restoredBoard, traceResized,
+    lightToolbar, trayCanvas, titleControls,
     defaultBoardHome,
     historySidebarOpen,
     histDropOk: !!histDropCall && typeof histDropCall.args.anchorX === "number",
@@ -600,7 +727,7 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
 })().catch((e) => (parent.document.title = "error " + (e.stack || e.message)));
 `;
 
-try {
+if(require.main !== module) { module.exports={entryCode,d}; } else try {
   require("esbuild").buildSync({
     stdin: { contents: entryCode, loader: "tsx", resolveDir: process.cwd() },
     bundle: true,
@@ -640,7 +767,7 @@ try {
       "--user-data-dir=" + path.join(d, "profile"),
       "--window-size=1060,720",
       "--hide-scrollbars",
-      "--virtual-time-budget=8000",
+      "--virtual-time-budget=22000",
       "--dump-dom",
       require("node:url").pathToFileURL(path.join(d, "host.html")).href,
     ],
@@ -650,6 +777,9 @@ try {
   const raw = run.stdout.match(/<title>([\s\S]*?)<\/title>/)[1];
   const result = JSON.parse(raw);
   console.log("Unified workspace E2E:", result);
+  assert.equal(result.lightToolbar,true);
+  assert.equal(result.trayCanvas,true);
+  assert.equal(result.titleControls, true);
   assert.equal(result.defaultBoardHome, true);
   assert.equal(result.historySidebarOpen, true);
   assert.equal(result.histDropOk, true);
@@ -684,6 +814,13 @@ try {
   assert.equal(result.ctxMenuClosedOnEsc, true);
   assert.equal(result.ctxMenuClosedOutside, true);
   assert.equal(result.textEscCancelled, true);
+  assert.equal(result.paged, true);
+  assert.equal(result.clipped, true);
+  assert.equal(result.autoFocused,true);
+  assert.equal(result.restoredView,true);
+  assert.equal(result.restoredBoard,true);
+  assert.equal(result.traceResized,true);
+  for (const key of ["retainedAlpha","sliderOpen","sliderClosed","gradual","hintStillVisible"]) assert.equal(result[key],true,key);
 } finally {
   fs.rmSync(d, { recursive: true, force: true, maxRetries: 3 });
 }

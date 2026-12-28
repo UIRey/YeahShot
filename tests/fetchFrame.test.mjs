@@ -45,6 +45,12 @@ function setup(post = async () => true, supported = true) {
   });
   return {
     load(id, ctl = new AbortController()) {return exports.fetchFrame(id, 4, ctl.signal);},
+    borrow(id, ctl) {return exports.fetchFrame(id, 4, ctl.signal, true);},
+    mapped(id, lease) {
+      const buffer = Uint8Array.of(id,2,3,4).buffer;
+      listener({additionalData:{yeahshotFrame:String(id),lease}, getBuffer:()=>buffer});
+      return buffer;
+    },
     emit(id, bytes = [1,2,3,4], failCopy = false) {
       const buffer = new Uint8Array(bytes).buffer;
       let copies = 0;
@@ -112,3 +118,47 @@ test("unsupported browser, unavailable COM API and rejected command",async ()=>{
   }
 });
 
+
+test("borrowed parent survives the child and releases exactly once", async () => {
+  const h=setup(), parent=new AbortController(), child=new AbortController();
+  const a=h.borrow(11,parent), p=h.mapped(11);
+  assert.equal(await a,p);
+  const b=h.borrow(12,child), c=h.mapped(12);
+  assert.equal(await b,c);
+  child.abort(); child.abort();
+  assert.equal(c.byteLength,0);
+  assert.equal(new Uint8Array(p)[0],11);
+  h.verify(0,1);
+  parent.abort();
+  assert.equal(p.byteLength,0);
+  h.verify(0,2);
+});
+test("cancel between shared delivery and await releases the borrowed frame", async () => {
+  const h=setup(), ctl=new AbortController();
+  const pending=h.borrow(8,ctl), buf=h.mapped(8);
+  ctl.abort();
+  await assert.rejects(pending,{name:"AbortError"});
+  assert.equal(buf.byteLength,0);
+  h.verify(0,1);
+});
+
+test("reusable mappings are acknowledged only once, after detachment", async () => {
+  const tokens = [];
+  const h = setup(async (command, args) => {
+    if (command === "release_capture_mapping") tokens.push(args.token);
+    return true;
+  });
+  const c = new AbortController();
+  const frame = h.borrow(15, c);
+  const pixels = h.mapped(15, "120");
+  assert.equal(await frame, pixels);
+  assert.deepEqual(tokens, []);
+  h.mapped(16, "121");
+  assert.deepEqual(tokens, ["121"]);
+  assert.equal(pixels.byteLength, 4);
+  c.abort();
+  c.abort();
+  assert.equal(pixels.byteLength, 0);
+  assert.deepEqual(tokens, ["121","120"]);
+  h.verify(0,2);
+});

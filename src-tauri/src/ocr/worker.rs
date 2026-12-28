@@ -92,6 +92,27 @@ pub fn serve_if_worker() -> bool {
     true
 }
 
+// Keep only one short-lived, byte-for-byte matching selection. Never cache
+// private captures, failing engines or fallback responses.
+struct Recent {
+    size: (u32, u32),
+    tier: OcrTier,
+    pixels: Vec<u8>,
+    result: OcrOutput,
+    at: Instant,
+}
+
+static RECENT: Mutex<Option<Recent>> = Mutex::new(None);
+pub(super) fn clear_recent() { RECENT.lock().take(); }
+
+impl Recent {
+    fn matches(&self, image: super::RgbaView<'_>, tier: OcrTier) -> bool {
+        self.tier == tier && self.size == image.dimensions() && self.at.elapsed().as_secs() < 15
+            && self.pixels.chunks_exact(self.size.0 as usize * 4).enumerate()
+                .all(|(y, row)| row == image.row(y))
+    }
+}
+
 struct Worker {
     process: Arc<Mutex<Child>>,
     sender: ChildStdin,
@@ -143,7 +164,12 @@ impl Worker {
         self.sender.write_all(&h.to_le_bytes())?;
         self.sender
             .write_all(&super::sample_border_median_rgb(image))?;
-        self.sender.write_all(&image.packed())?;
+        // Avoid allocating a complete contiguous copy for a cropped desktop view.
+        {
+            let mut pipe = io::BufWriter::with_capacity(64 * 1024, &mut self.sender);
+            for y in 0..h as usize { pipe.write_all(image.row(y))?; }
+            pipe.flush()?;
+        }
         self.sender.flush()?;
         let count = number(&mut self.receiver)? as usize;
         if count > MAX_RESULT {
@@ -210,6 +236,9 @@ pub(super) fn prewarm_async(tier: OcrTier) {
 }
 
 pub(super) fn unload(idle_secs: u64) {
+    if let Some(mut cache) = RECENT.try_lock() {
+        if cache.as_ref().is_some_and(|hit| hit.at.elapsed().as_secs() >= idle_secs.min(15)) { cache.take(); }
+    }
     if let Some(mut guard) = SLOT.get().and_then(|s| s.try_lock()) {
         if guard
             .as_ref()
@@ -230,6 +259,7 @@ pub(super) fn unload(idle_secs: u64) {
 
 /// Immediately terminate the worker subprocess (used on tier switch, model delete, or manual RAM release).
 pub(super) fn reset() {
+    clear_recent();
     if let Some(slot) = SLOT.get() {
         let mut guard = slot.lock();
         if guard.is_some() {
@@ -269,6 +299,15 @@ pub(super) fn run(image: super::RgbaView<'_>, tier: OcrTier) -> Result<OcrOutput
         }
     }
     let worker = slot.as_mut().unwrap();
+    let eligible = w as u64 * h as u64 <= 512 * 1024
+        && !super::PRIVATE.load(std::sync::atomic::Ordering::Acquire);
+    if eligible {
+        let cache = RECENT.lock();
+        if let Some(hit) = cache.as_ref().filter(|v| v.matches(image, tier)) {
+            worker.last_used = Instant::now();
+            return Ok(hit.result.clone());
+        }
+    }
     // Bounded watchdog covers stalled inference or pipe writes.
     let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let timer = tokio::runtime::Handle::try_current().ok().map(|runtime| {
@@ -290,7 +329,16 @@ pub(super) fn run(image: super::RgbaView<'_>, tier: OcrTier) -> Result<OcrOutput
     }
     worker.last_used = Instant::now();
     match result {
-        Ok(Ok(out)) => Ok(out),
+        Ok(Ok(out)) => {
+            if eligible && !out.lines.is_empty() && super::is_cacheable_engine(&out.engine_name) {
+                let mut cache = RECENT.lock();
+                if !super::PRIVATE.load(std::sync::atomic::Ordering::Acquire) {
+                    *cache = Some(Recent {size: (w,h), tier, pixels: image.packed().into_owned(),
+                        result: out.clone(), at: Instant::now()});
+                }
+            }
+            Ok(out)
+        },
         Ok(Err(e)) => {
             slot.take();
             Err(e)
@@ -307,6 +355,22 @@ pub(super) fn run(image: super::RgbaView<'_>, tier: OcrTier) -> Result<OcrOutput
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeat_requires_exact_pixels_dimensions_tier_and_freshness() {
+        let input = [1u8; 16];
+        let mut recent = Recent { size: (2,2), tier: OcrTier::Fast, pixels: input.to_vec(),
+            result: OcrOutput {engine_name: "PP-OCR".into(), lines: vec![]}, at: Instant::now() };
+        let view = super::super::RgbaView::new(&input, 2, 2).unwrap();
+        assert!(recent.matches(view, OcrTier::Fast));
+        assert!(!recent.matches(view, OcrTier::Balanced));
+        assert!(!recent.matches(super::super::RgbaView::new(&input, 1,4).unwrap(), OcrTier::Fast));
+        recent.pixels[15] = 2;
+        assert!(!recent.matches(view, OcrTier::Fast));
+        recent.pixels[15] = 1;
+        recent.at -= Duration::from_secs(16);
+        assert!(!recent.matches(view, OcrTier::Fast));
+    }
+
     #[test]
     fn framing_rejects_malformed_or_incomplete_requests() {
         assert!(!fits(u32::MAX, u32::MAX));

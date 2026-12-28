@@ -86,7 +86,29 @@ struct HistoryIndex {
 
 enum HistoryJob {
     Screenshot(QueuedScreenshotTask),
+    Gif(Box<QueuedGif>),
     Clear(bool, std::sync::mpsc::Sender<bool>),
+}
+
+struct QueuedGif {
+    item: HistoryItem,
+    first: Option<Arc<Vec<u8>>>,
+    max_mb: u32,
+    retention_days: u32,
+}
+
+impl QueuedGif {
+    fn byte_cost(&self) -> usize {
+        self.first.as_ref().map_or(0, |pixels| pixels.len())
+    }
+    fn persist(mut self, core: &HistoryCore) {
+        if let Some(pixels) = self.first.take() {
+            self.item.thumb_file = core.save_thumbnail_jpeg(
+                &self.item.id, &pixels, self.item.width, self.item.height,
+            );
+        }
+        core.insert_and_prune(self.item, self.max_mb, self.retention_days);
+    }
 }
 
 struct QueuedScreenshotTask {
@@ -132,6 +154,7 @@ impl Default for AsyncHistoryQueue {
 }
 
 struct HistoryCore {
+    usage: Mutex<Option<u64>>,
     mu: Mutex<HistoryIndex>,
     thumbs_dir: PathBuf,
     originals_dir: PathBuf,
@@ -173,6 +196,7 @@ impl HistoryStore {
 
         Self {
             core: Arc::new(HistoryCore {
+                usage: Mutex::new(None),
                 mu: Mutex::new(index),
                 thumbs_dir,
                 originals_dir,
@@ -220,9 +244,12 @@ impl HistoryStore {
                             queue.work_cv.wait(&mut g);
                         }
                         if let Some(t) = g.tasks.pop_front() {
-                            if let HistoryJob::Screenshot(ref shot) = t {
-                                g.queued_bytes = g.queued_bytes.saturating_sub(shot.byte_cost);
-                            }
+                            let cost = match &t {
+                                HistoryJob::Screenshot(shot) => shot.byte_cost,
+                                HistoryJob::Gif(gif) => gif.byte_cost(),
+                                HistoryJob::Clear(..) => 0,
+                            };
+                            g.queued_bytes = g.queued_bytes.saturating_sub(cost);
                             g.worker_busy = true;
                             queue.space_cv.notify_all();
                             t
@@ -239,6 +266,7 @@ impl HistoryStore {
                         HistoryJob::Clear(keep, result) => {
                             let _ = result.send(core.clear_now(keep));
                         }
+                        HistoryJob::Gif(gif) => gif.persist(&core),
                         HistoryJob::Screenshot(task) => {
                             let QueuedScreenshotTask {
                                 id,
@@ -580,10 +608,10 @@ impl HistoryStore {
 
     /// Saves a recorded animated GIF into history and returns the on-disk `.gif` path
     /// (either `saved_path` if provided or `originals/{id}.gif` so `CF_HDROP` clipboard stays valid!)
-    pub fn add_gif(
+    pub(crate) fn enqueue_gif(
         &self,
         gif_bytes: &[u8],
-        first_frame_rgba: Option<&[u8]>,
+        first_frame_rgba: Option<Arc<Vec<u8>>>,
         width: u32,
         height: u32,
         duration_ms: u64,
@@ -591,19 +619,16 @@ impl HistoryStore {
         saved_path: String,
         max_mb: u32,
         retention_days: u32,
-    ) -> PathBuf {
-        let _ = self.flush_pending(Duration::from_millis(800));
+    ) -> Result<PathBuf, String> {
         let id = Self::next_id();
-        let thumb_file = match first_frame_rgba {
-            Some(rgba) => self.core.save_thumbnail_jpeg(&id, rgba, width, height),
-            None => String::new(),
-        };
-
-        let _ = fs::create_dir_all(&self.core.originals_dir);
-        let fallback_gif_path = self.core.originals_dir.join(format!("{id}.gif"));
+        // File-drop clipboard data must already exist at the time of copying.
+        // Saved GIFs are referenced in place, never written twice.
         let disk_path = if saved_path.is_empty() {
-            let _ = fs::write(&fallback_gif_path, gif_bytes);
-            fallback_gif_path
+            let path = self.core.originals_dir.join(format!("{id}.gif"));
+            fs::create_dir_all(&self.core.originals_dir)
+                .and_then(|_| fs::write(&path, gif_bytes))
+                .map_err(|e| format!("无法写入动图，请重试或另存为（{e}）"))?;
+            path
         } else {
             PathBuf::from(&saved_path)
         };
@@ -625,7 +650,7 @@ impl HistoryStore {
             width,
             height,
             saved_path,
-            thumb_file,
+            thumb_file: String::new(),
             color_hex: String::new(),
             color_rgb: String::new(),
             color_hsl: String::new(),
@@ -633,8 +658,24 @@ impl HistoryStore {
             contrast_white: String::new(),
             contrast_black: String::new(),
         };
-        self.core.insert_and_prune(item, max_mb, retention_days);
-        disk_path
+        let job = Box::new(QueuedGif { item, first: first_frame_rgba, max_mb, retention_days });
+        let cost = job.byte_cost();
+        let mut guard = self.queue.state.lock();
+        if !guard.shutdown && self.ensure_worker_started_locked(&mut guard) {
+            while !guard.tasks.is_empty()
+                && (guard.tasks.len() >= MAX_QUEUED_TASKS
+                    || guard.queued_bytes.saturating_add(cost) > MAX_QUEUED_BYTES)
+            {
+                self.queue.space_cv.wait(&mut guard);
+            }
+            guard.queued_bytes = guard.queued_bytes.saturating_add(cost);
+            guard.tasks.push_back(HistoryJob::Gif(job));
+            self.queue.work_cv.notify_one();
+        } else {
+            drop(guard);
+            job.persist(&self.core);
+        }
+        Ok(disk_path)
     }
 
     pub fn add_color(
@@ -690,6 +731,7 @@ impl HistoryStore {
             .count()
     }
 
+    #[cfg(test)]
     pub fn query(
         &self,
         kind: Option<HistoryKind>,
@@ -698,7 +740,14 @@ impl HistoryStore {
         limit: usize,
     ) -> (Vec<HistoryItem>, HistoryStats) {
 
+        self.query_page(kind, search, favorites_only, limit, None)
+    }
+
+    pub fn query_page(&self, kind: Option<HistoryKind>, search: &str, favorites_only: bool,
+                      limit: usize, after: Option<&str>) -> (Vec<HistoryItem>, HistoryStats) {
         let guard = self.core.mu.lock();
+        let start = after.and_then(|id| guard.items.iter().position(|i| i.id == id))
+            .map_or(0, |i| i + 1);
         let needle = search.trim().to_lowercase();
 
         let mut translate_count = 0;
@@ -726,11 +775,10 @@ impl HistoryStore {
             gif_count,
             color_count,
             favorite_count,
-            storage_bytes: self.core.calc_storage_bytes_locked(),
+            storage_bytes: *self.core.usage.lock().get_or_insert_with(|| self.core.calc_storage_bytes_locked()),
         };
 
-        let filtered: Vec<HistoryItem> = guard
-            .items
+        let filtered: Vec<HistoryItem> = guard.items[start..]
             .iter()
             .filter(|it| {
                 if let Some(k) = kind {
@@ -944,6 +992,7 @@ impl HistoryCore {
     // Retire files only after a successful index replacement. On failure the
     // last committed index remains authoritative, including its favorites.
     fn commit(&self, index: &mut HistoryIndex, removed: Vec<HistoryItem>) -> bool {
+        self.usage.lock().take();
         if let Err(err) = super::save_json(&self.index_path, index) {
             crate::diagnostics::append_log("ERROR", &format!("保存历史索引失败: {err}"));
             *index = super::load_json(&self.index_path);
@@ -1081,6 +1130,33 @@ mod tests {
     }
 
     #[test]
+    fn gif_history_queues_without_waiting_for_index_and_respects_clear() {
+        let root = std::env::temp_dir().join(format!("ys-gif-history-{}", std::process::id()));
+        let store = HistoryStore::open_at(root.clone());
+        let pixels = Arc::new(vec![255; 16]);
+        let index = store.core.mu.lock();
+        let path = store.enqueue_gif(b"GIF89a", Some(pixels.clone()), 2, 2, 300, 2,
+            String::new(), 200, 30).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"GIF89a");
+        assert!(!store.flush_pending(Duration::from_millis(10)));
+        drop(index);
+        assert!(store.clear(false));
+        assert!(!path.exists());
+        let saved = root.join("saved.gif");
+        fs::write(&saved, b"user file").unwrap();
+        store.enqueue_gif(b"GIF89a", Some(pixels), 2, 2, 300, 2,
+            saved.to_string_lossy().into_owned(), 200, 30).unwrap();
+        assert!(store.flush_pending(Duration::from_secs(5)));
+        let (items, _) = store.query(None, "", false, 10);
+        assert_eq!(items.len(), 1);
+        assert!(store.core.thumbs_dir.join(&items[0].thumb_file).is_file());
+        assert!(store.clear(false));
+        assert_eq!(fs::read(&saved).unwrap(), b"user file");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn clear_orders_pending_and_future_screenshots() {
         let root = std::env::temp_dir().join(format!("ys-clear-{}", std::process::id()));
         let store = HistoryStore::open_at(root.clone());
@@ -1124,6 +1200,9 @@ mod tests {
         assert!(store.flush_pending(Duration::from_secs(5)));
         let (items, stats) = store.query(Some(HistoryKind::Screenshot), "", false, 50);
         assert_eq!(stats.screenshot_count, 10);
+        let (next, _) = store.query_page(None, "", false, 3, Some(&items[4].id));
+        assert_eq!(next.len(), 3);
+        assert_eq!(next[0].id, items[5].id);
         assert_eq!(items.len(), 10);
 
         // Newest (i=9 -> width 19) must be at index 0, oldest (i=0 -> width 10) at index 9!

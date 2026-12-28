@@ -1,3 +1,4 @@
+import { captureTiming } from "@/lib/captureTiming";
 import { putFrameRegion } from "./putFrameRegion";
 import React, { useEffect, useRef, useState } from "react";
 import type { LogicalRect } from "@/lib/types";
@@ -1083,6 +1084,7 @@ export async function compositeExportBinaryAsync(
   radiusPx = 0,
   preferPng = false
 ): Promise<BinaryCompositeExport | null> {
+  const started = performance.now();
   const off = buildCompositeExportCanvas(
     rgba,
     frameW,
@@ -1099,6 +1101,8 @@ export async function compositeExportBinaryAsync(
     radiusPx
   );
   if (!off) return null;
+  captureTiming("compose", started);
+  const encoding = performance.now();
   const ew = off.width;
   const eh = off.height;
 
@@ -1106,6 +1110,7 @@ export async function compositeExportBinaryAsync(
     const ctx = off.getContext("2d");
     if (ctx) {
       const imgData = ctx.getImageData(0, 0, ew, eh);
+      captureTiming("rgba-read", encoding);
       return {
         bytes: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
         format: "rgba",
@@ -1124,6 +1129,7 @@ export async function compositeExportBinaryAsync(
   });
   if (blob) {
     const ab = await blob.arrayBuffer();
+    captureTiming("png-encode-read", encoding);
     return {
       bytes: new Uint8Array(ab),
       format: "png",
@@ -1135,6 +1141,7 @@ export async function compositeExportBinaryAsync(
   const ctx = off.getContext("2d");
   if (!ctx) return null;
   const imgData = ctx.getImageData(0, 0, ew, eh);
+  captureTiming("rgba-read", encoding);
   return {
     bytes: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
     format: "rgba",

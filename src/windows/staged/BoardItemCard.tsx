@@ -140,14 +140,13 @@ BoardMediaView.displayName = "BoardMediaView";
 
 interface TextCardProps {
   item: BoardItem;
-  zoom: number;
   editing: boolean;
   onCommitEdit: (nextText: string) => void;
   onCancelEdit: () => void;
 }
 
 const BoardTextCardView: React.FC<TextCardProps> = memo(
-  ({ item, zoom, editing, onCommitEdit, onCancelEdit }) => {
+  ({ item, editing, onCommitEdit, onCancelEdit }) => {
     const style = item.textStyle ?? "note";
     const text = item.textContent ?? "";
     const secondary = item.textSecondary ?? "";
@@ -166,10 +165,8 @@ const BoardTextCardView: React.FC<TextCardProps> = memo(
       }
     }, [editing, text]);
 
-    // Scale font proportionally with canvas zoom while clamping extremes so typography stays crisp
-    const fontScale = Math.max(0.65, Math.min(2.2, zoom));
-    const bodySize = Math.round(12.5 * fontScale * 10) / 10;
-    const metaSize = Math.round(10.5 * fontScale * 10) / 10;
+    const bodySize = 12.5;
+    const metaSize = 10.5;
 
     if (editing) {
       return (
@@ -219,10 +216,10 @@ const BoardTextCardView: React.FC<TextCardProps> = memo(
           <div className="min-h-[42%] w-full shrink-0" style={{ backgroundColor: hex }} />
           <div className="flex min-h-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-3 py-2">
             <div className="flex items-center gap-1.5">
-              <Palette size={Math.max(11, Math.round(12 * fontScale))} className="shrink-0 text-sky-300" />
+              <Palette size={12} className="shrink-0 text-sky-300" />
               <span
                 className="truncate font-mono font-semibold text-slate-100"
-                style={{ fontSize: `${Math.round(13 * fontScale)}px` }}
+                style={{ fontSize: `${13}px` }}
               >
                 {hex}
               </span>
@@ -257,7 +254,7 @@ const BoardTextCardView: React.FC<TextCardProps> = memo(
               className="flex min-w-0 items-center gap-1.5 font-medium text-sky-300"
               style={{ fontSize: `${metaSize}px` }}
             >
-              <Link2 size={Math.max(11, Math.round(12 * fontScale))} className="shrink-0" />
+              <Link2 size={12} className="shrink-0" />
               <span className="truncate">{host}</span>
             </span>
             <button
@@ -290,7 +287,7 @@ const BoardTextCardView: React.FC<TextCardProps> = memo(
             className="mb-1.5 flex shrink-0 items-center gap-1.5 font-medium text-sky-300"
             style={{ fontSize: `${metaSize}px` }}
           >
-            <Languages size={Math.max(11, Math.round(12 * fontScale))} className="shrink-0" />
+            <Languages size={12} className="shrink-0" />
             <span className="truncate">{item.sourceLabel || "翻译文字块"}</span>
           </div>
           <div className="min-h-0 flex-1 space-y-1.5 overflow-hidden">
@@ -321,9 +318,9 @@ const BoardTextCardView: React.FC<TextCardProps> = memo(
           style={{ fontSize: `${metaSize}px` }}
         >
           {isCode ? (
-            <Code2 size={Math.max(11, Math.round(12 * fontScale))} className="shrink-0 text-emerald-300" />
+            <Code2 size={12} className="shrink-0 text-emerald-300" />
           ) : (
-            <StickyNote size={Math.max(11, Math.round(12 * fontScale))} className="shrink-0 text-sky-300" />
+            <StickyNote size={12} className="shrink-0 text-sky-300" />
           )}
           <span className="truncate">{item.sourceLabel || (isCode ? "代码片段" : "文字块")}</span>
         </div>
@@ -431,13 +428,14 @@ export const BoardItemCard: React.FC<BoardItemCardProps> = memo(
       >
         {isText ? (
           inViewport ? (
+            <div style={{width:item.displayW, height:item.displayH, transformOrigin:"0 0", transform:`scale(${zoom})`}}>
             <BoardTextCardView
               item={item}
-              zoom={zoom}
               editing={isEditing}
               onCommitEdit={(txt) => onCommitTextEdit(item.id, txt)}
               onCancelEdit={onCancelTextEdit}
             />
+            </div>
           ) : (
             <div className="h-full w-full rounded-xl border border-white/10 bg-white/[0.04]" />
           )

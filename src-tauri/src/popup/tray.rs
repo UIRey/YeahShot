@@ -60,7 +60,7 @@ impl Layout {
                 area,
             })
         };
-        add("home", "打开主界面", "", "", rect(200., 16., 92., 32.));
+        add("canvas", "打开主界面", "", "", rect(200., 16., 92., 32.));
         for (i, (a, l, g, h)) in [
             (
                 "screenshot",
@@ -123,14 +123,13 @@ impl Layout {
             rect(12., 274., 280., 34.),
         );
         let mut y = 316.;
+        if commands::controls::tracing() {
+            add("board-restore","恢复画板交互","\u{e7c9}","",rect(12.,y,280.,32.));
+            y+=40.;
+        }
         if gif {
-            add(
-                "gif",
-                "停止 GIF 录制",
-                "\u{e71a}",
-                "",
-                rect(12., y, 280., 32.),
-            );
+            add("gif-controls", "找回并暂停", "\u{e7c4}", "", rect(12., y, 137., 32.));
+            add("gif", "停止 GIF 录制", "\u{e71a}", "", rect(155., y, 137., 32.));
             y += 40.;
         }
         if pins {
@@ -415,9 +414,9 @@ impl Canvas {
         private: bool,
     ) -> Result<()> {
         let (bg, fg, muted, sky, red) = if self.light {
-            (0xf5f8fc, 0x182536, 0x495d74, 0x00699e, 0xb92339)
+            (0xf9fafb, 0x191c1f, 0x55595f, 0x00699e, 0xb92339)
         } else {
-            (0x111c2b, 0xf6f9ff, 0xc5d3e3, 0x7ddcff, 0xff96a5)
+            (0x202123, 0xf3f4f6, 0xaaadb2, 0x7ddcff, 0xff96a5)
         };
         let full = rect(0., 0., WIDTH, layout.height);
         self.rt.BeginDraw();
@@ -426,7 +425,7 @@ impl Canvas {
             self.rt.DrawBitmap(
                 b,
                 Some(&full),
-                if self.light { 0.12 } else { 0.19 },
+                if self.light { 0.12 } else { 0.11 },
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
@@ -499,12 +498,6 @@ impl Canvas {
                     muted,
                     true,
                 );
-            } else if item.action == "board" {
-                self.text(item.icon, 4, rect(x + 12., y, 20., h), sky, true);
-                self.text(item.label, 0, rect(x + 38., y, 110., h), ink, false);
-                if !item.hint.is_empty() {
-                    self.text(&item.hint, 1, rect(x + 160., y, 108., h), muted, false);
-                }
             } else if item.action == "board" {
                 self.text(item.icon, 4, rect(x + 12., y, 20., h), sky, true);
                 self.text(item.label, 0, rect(x + 38., y, 110., h), ink, false);
@@ -867,7 +860,9 @@ mod tests {
                 (true, 1.25, true),
             ] {
                 let l = Layout::new(&Default::default(), extras, extras, false);
-                assert_eq!(l.items.len(), if extras { 18 } else { 15 });
+                assert_eq!(l.items.len(), if extras { 19 } else { 15 });
+                assert_eq!(l.items.iter().any(|i|i.action=="gif-controls"), extras);
+                assert_eq!(l.items.iter().any(|i|i.action=="gif"), extras);
                 assert_eq!(l.hit(0., 0.), None);
                 let private_y = l
                     .items

@@ -95,15 +95,44 @@ fn rect_contains(outer: (u32, u32, u32, u32), inner: (u32, u32, u32, u32)) -> bo
         && inner.1.saturating_add(inner.3) <= outer.1.saturating_add(outer.3)
 }
 
+#[derive(Debug, Clone)]
+struct Plan {
+    cursor_x: i32, cursor_y: i32, monitors: Vec<MonitorRegion>,
+    regions: Vec<DetectedWindow>, targets: Vec<TopWindowTarget>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Scan {
+    plan: parking_lot::Mutex<Option<Plan>>,
+    // Even generations are active. Old workers cannot publish after a pause/resume.
+    generation: std::sync::atomic::AtomicU64,
+}
+
+use std::sync::atomic::Ordering;
+
 pub(super) fn enrich(
-    app: &AppHandle,
-    frame: &CapturedFrame,
-    cursor_x: i32,
-    cursor_y: i32,
-    monitors: Vec<MonitorRegion>,
-    mut regions: Vec<DetectedWindow>,
-    mut targets: Vec<TopWindowTarget>,
+    app: &AppHandle, frame: &CapturedFrame, cursor_x: i32, cursor_y: i32,
+    monitors: Vec<MonitorRegion>, regions: Vec<DetectedWindow>, targets: Vec<TopWindowTarget>,
 ) {
+    let plan = Plan { cursor_x, cursor_y, monitors, regions, targets };
+    let mut slot = frame.scan.plan.lock();
+    *slot = Some(plan.clone());
+    let generation = frame.scan.generation.load(Ordering::Acquire);
+    if generation % 2 == 0 { run(app, frame, plan, generation); }
+}
+
+pub(super) fn pause(app: &AppHandle, frame: &CapturedFrame, paused: bool) {
+    let slot = frame.scan.plan.lock();
+    let prev = frame.scan.generation.load(Ordering::Acquire);
+    if (prev % 2 != 0) == paused { return; }
+    frame.scan.generation.store(prev + 1, Ordering::Release);
+    if !paused {
+        if let Some(plan) = slot.as_ref() { run(app, frame, plan.clone(), prev + 1); }
+    }
+}
+
+fn run(app: &AppHandle, frame: &CapturedFrame, plan: Plan, generation: u64) {
+    let Plan { cursor_x, cursor_y, monitors, mut regions, mut targets } = plan;
     let session_id = frame.id;
     let (ox, oy, fw, fh) = (frame.origin_x, frame.origin_y, frame.width, frame.height);
     let app = app.clone();
@@ -114,7 +143,7 @@ pub(super) fn enrich(
                 .active_frame
                 .read()
                 .as_ref()
-                .is_some_and(|f| f.id == session_id)
+                .is_some_and(|f| f.id == session_id && f.scan.generation.load(Ordering::Acquire) == generation)
         };
         if !active() {
             return;
@@ -272,7 +301,13 @@ pub(super) fn enrich(
             }
         }
         if active() {
-            perf::mark_full_regions_done(session_id);
+            if let Some(frame) = state.active_frame.read().as_ref().filter(|f| f.id == session_id) {
+                let mut slot = frame.scan.plan.lock();
+                if frame.scan.generation.load(Ordering::Acquire) == generation {
+                    slot.take();
+                    perf::mark_full_regions_done(session_id);
+                }
+            }
         }
     });
 }

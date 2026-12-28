@@ -32,6 +32,53 @@ const MODES: { id: CollageMode; label: string; Icon: React.FC<{ size?: number }>
   { id: "free", label: "自由", Icon: Sparkles },
 ];
 
+// Render off-screen cards too, independently of viewport zoom and culling.
+function renderTextCard(item: BoardItem) {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d")!;
+  const light = document.documentElement.dataset.theme === "light";
+  const width = Math.max(120, Math.min(1600, Math.round(item.width)));
+  const text = item.textContent ?? "";
+  const color = item.textStyle === "color";
+  const code = item.textStyle === "code";
+  const font = code ? "13px Consolas, monospace" : "13px 'Microsoft YaHei', sans-serif";
+  ctx.font = font;
+  const rows: { value: string; muted: boolean }[] = [];
+  function wrap(value: string, muted: boolean) {
+    for (const paragraph of value.replace(/\t/g, "    ").split(/\r?\n/)) {
+      let line = "";
+      for (const ch of paragraph) {
+        if (line && ctx.measureText(line + ch).width > width - 24) {
+          rows.push({value: line, muted});
+          line = "";
+        }
+        line += ch;
+      }
+      rows.push({value: line, muted});
+    }
+  }
+  if (item.textSecondary && !color) wrap(item.textSecondary, true);
+  wrap(text, false);
+  if (color && item.textSecondary) wrap(item.textSecondary, true);
+  const bar = color ? Math.round(item.height * .42) : 0;
+  const height = Math.max(Math.round(item.height), 24 + rows.length * 21 + bar);
+  if (height > 16384) throw Error("文字卡过长，请分成几张后再拼图");
+  canvas.width = width;
+  canvas.height = height;
+  ctx.fillStyle = light ? "#fafbfc" : "#202225";
+  ctx.fillRect(0, 0, width, height);
+  if (color) {
+    ctx.fillStyle = text.trim();
+    ctx.fillRect(0, 0, width, bar);
+  }
+  ctx.font = font;
+  rows.forEach(({value, muted}, i) => {
+    ctx.fillStyle = muted ? (light ? "#535e6a" : "#b6bec9") : (light ? "#191c1f" : "#f4f5f7");
+    ctx.fillText(value, 12, bar + 27 + i * 21);
+  });
+  return canvas;
+}
+
 export const CollageModal: React.FC<Props> = ({
   items,
   initialMode,
@@ -52,9 +99,21 @@ export const CollageModal: React.FC<Props> = ({
   const loadedImgsRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const [loadedTick, setLoadedTick] = useState(0);
 
+  const cards = useMemo(() => {
+    const rendered = new Map<string, HTMLCanvasElement>();
+    try {
+      for (const it of items) if (it.kind === "text") rendered.set(it.id, renderTextCard(it));
+      return {rendered, error: ""};
+    } catch (err) {
+      return {rendered, error: String(err)};
+    }
+  }, [items]);
   const orderedItems = useMemo(
-    () => [...items].sort((a, b) => a.zIndex - b.zIndex),
-    [items],
+    () => items.map(it => {
+      const card = cards.rendered.get(it.id);
+      return card ? {...it, width: card.width, height: card.height} : it;
+    }).sort((a, b) => a.zIndex - b.zIndex),
+    [items, cards],
   );
 
   // Load lightweight preview HTMLImageElements once for 0ms real-time canvas preview
@@ -62,7 +121,7 @@ export const CollageModal: React.FC<Props> = ({
     let alive = true;
     const map = loadedImgsRef.current;
     for (const it of orderedItems) {
-      if (map.has(it.id)) continue;
+      if (it.kind === "text" || map.has(it.id)) continue;
       const img = new Image();
       img.crossOrigin = "anonymous";
       img.onload = () => {
@@ -187,7 +246,7 @@ export const CollageModal: React.FC<Props> = ({
       ctx.beginPath();
       ctx.roundRect(rx, ry, rw, rh, rad);
       ctx.clip();
-      const img = imgs.get(s.item.id);
+      const img = cards.rendered.get(s.item.id) ?? imgs.get(s.item.id);
       if (img) {
         ctx.drawImage(img, rx, ry, rw, rh);
       } else {
@@ -212,9 +271,13 @@ export const CollageModal: React.FC<Props> = ({
     }
     setBusy(action);
     try {
+      if (cards.error) throw Error(cards.error);
+      const textCards = Object.fromEntries(Array.from(cards.rendered, ([id, card]) =>
+        [id, card.toDataURL("image/png").split(",")[1]]));
       const msg = await invoke<string>("compose_board_collage", {
         req: {
           mode,
+          textCards,
           itemIds: orderedItems.map((i) => i.id),
           freeItems: orderedItems.map((i) => ({
             id: i.id,
@@ -255,7 +318,7 @@ export const CollageModal: React.FC<Props> = ({
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold text-white">拼图与导出</span>
             <span className="rounded-md bg-sky-500/20 px-1.5 py-0.5 font-mono text-[11px] text-sky-200">
-              {orderedItems.length} 张 · 原图无损合成
+              {orderedItems.length} 项素材
             </span>
           </div>
           <button
@@ -326,7 +389,7 @@ export const CollageModal: React.FC<Props> = ({
 
             {mode !== "free" && (
               <label className="flex items-center justify-between gap-3">
-                <span className="text-slate-300">图片间距</span>
+                <span className="text-slate-300">间距</span>
                 <div className="flex items-center gap-2">
                   <input
                     type="range"
@@ -359,7 +422,7 @@ export const CollageModal: React.FC<Props> = ({
             </label>
 
             <label className="flex items-center justify-between gap-3">
-              <span className="text-slate-300">图片圆角</span>
+              <span className="text-slate-300">圆角</span>
               <div className="flex items-center gap-2">
                 <input
                   type="range"

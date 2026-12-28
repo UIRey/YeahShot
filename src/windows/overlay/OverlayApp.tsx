@@ -1,3 +1,4 @@
+import { captureTiming } from "@/lib/captureTiming";
 import {ColorPickerPopover,MosaicIcon,TaperedArrowIcon,LoupeCalloutIcon} from "@/components/capture/ColorPickerPopover";
 import { localCard } from "./localCard";
 import { fetchFrame } from "./fetchFrame";
@@ -23,7 +24,7 @@ import {
   Languages,
   Layers,
   Loader2,
-  Map,
+  Map as MapIcon,
   Move,
   PackagePlus,
   Pencil,
@@ -375,6 +376,21 @@ export const OverlayApp: React.FC = () => {
   // cannot: it also rejects a stale response to get_pending_capture.
   const newestIdRef = useRef(0);
   const frameLoad = useRef<AbortController | null>(null);
+  const leases = useRef(new Map<Uint8ClampedArray<ArrayBuffer>, AbortController>());
+  // Retire only after React committed the new pixels. Parent layers still need
+  // their mapping for restore, loupe, color sampling and annotation export.
+  useEffect(() => {
+    for (const [pixels, controller] of leases.current) {
+      if (pixels === rgbaRef.current || layerStackRef.current.some(layer => layer.rgba === pixels)) continue;
+      leases.current.delete(pixels);
+      controller.abort();
+    }
+  });
+  useEffect(() => () => {
+    frameLoad.current?.abort();
+    for (const controller of leases.current.values()) controller.abort();
+    leases.current.clear();
+  }, []);
   const pendingReveal = useRef(0);
 
   const [session, setSession] = useState<CaptureReadyPayload | null>(null);
@@ -441,6 +457,11 @@ export const OverlayApp: React.FC = () => {
 
   // V1.5+ Annotation + Loupe PiP + Step Numbering + Emoji Stickers + Out-of-Selection Smart Frosted Backdrop state
   const [annotationTool, setAnnotationTool] = useState<AnnotationTool>("none");
+  const pauseScan = !!selection && annotationTool !== "loupe";
+  useEffect(() => {
+    if (!session || session.mode === "color_picker") return;
+    void invoke("set_region_scan_paused", {sessionId: session.id, paused: pauseScan}).catch(() => {});
+  }, [session?.id, pauseScan]);
   const [annotationColor, setAnnotationColor] = useState<string>("#EF4444");
   const [annotationStroke, setAnnotationStroke] = useState<number>(4);
   const [textSize,setTextSize]=useState(4)
@@ -1109,10 +1130,12 @@ export const OverlayApp: React.FC = () => {
       setMonitorAnchorCss({ x: cssX, y: cssY });
 
       try {
-        const buf = await fetchFrame(payload.id, payload.width * payload.height * 4, load.signal);
+        const length = payload.width * payload.height * 4;
+        const borrow = length >= 4 * 1024 * 1024;
+        const buf = await fetchFrame(payload.id, length, load.signal, borrow);
         // Guard against superseded capture session
-        if (load.signal.aborted || lastSessionIdRef.current !== payload.id) return;
-        const rgba = new Uint8ClampedArray(buf);
+        if (load.signal.aborted || lastSessionIdRef.current !== payload.id) { load.abort(); return; }
+        let rgba = new Uint8ClampedArray(buf);
         if (rgba.length !== payload.width * payload.height * 4) {
           throw new Error("Unexpected RGBA frame byte length");
         }
@@ -1123,7 +1146,16 @@ export const OverlayApp: React.FC = () => {
         const ctx = canvas.getContext("2d");
         if (!ctx) throw new Error("Capture context unavailable");
         ctx.imageSmoothingEnabled = false;
-        ctx.putImageData(new ImageData(rgba, payload.width, payload.height), 0, 0);
+        try {
+          ctx.putImageData(new ImageData(rgba, payload.width, payload.height), 0, 0);
+          if (borrow) leases.current.set(rgba, load);
+        } catch (error) {
+          if (!borrow) throw error;
+          // Some hosts only accept a JS-owned buffer as ImageData input.
+          rgba = rgba.slice();
+          ctx.putImageData(new ImageData(rgba, payload.width, payload.height), 0, 0);
+          load.abort();
+        }
         rgbaRef.current = rgba;
         // L2 also acknowledges its commit so a new capture cannot replace
         // the parent during its fetch. L3 cannot have children.
@@ -1139,6 +1171,7 @@ export const OverlayApp: React.FC = () => {
         }
       } catch (err) {
         if (load.signal.aborted || lastSessionIdRef.current !== payload.id) return;
+        load.abort();
         console.error("Failed to fetch capture frame:", err);
         frameLoad.current = null;
         await closeOverlay(true);
@@ -1645,6 +1678,7 @@ export const OverlayApp: React.FC = () => {
     const isNested = layerStackRef.current.length > 0;
     const curDepth = nestDepth;
 
+    const dispatch = performance.now();
     let stagedDataUrl: string | null = null;
     if (built.binary && session) {
       stagedDataUrl = await invoke<string | null>("copy_annotated_bytes", built.binary.bytes, {
@@ -1671,6 +1705,7 @@ export const OverlayApp: React.FC = () => {
       });
     }
 
+    captureTiming("copy-roundtrip", dispatch);
     if (session?.id !== lastSessionIdRef.current) return;
     if (isNested) {
       const stagedItem: StagedClipItem | undefined = stagedDataUrl
@@ -1716,6 +1751,7 @@ export const OverlayApp: React.FC = () => {
         if (!customPath || sessionId !== lastSessionIdRef.current) return;
       }
       const isNested = layerStackRef.current.length > 0;
+      const dispatch = performance.now();
       if (built.binary) {
         const headers: Record<string, string> = {
           "x-session-id": String(sessionId),
@@ -1733,6 +1769,7 @@ export const OverlayApp: React.FC = () => {
       } else {
         await invoke("save_selection_image", { sessionId, customPath, ...built.exportPhys });
       }
+      captureTiming("save-roundtrip", dispatch);
       if (sessionId !== lastSessionIdRef.current) return;
       if (isNested) {
         restorePreviousLayer({
@@ -3625,7 +3662,7 @@ export const OverlayApp: React.FC = () => {
               >
 {longOpen?<>
  <button className="flex items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15" onClick={()=>{resetPeek();setMenu(null);void handleStartStitch("scroll1d")}}><ScrollText size={16}/>滚动截图</button>
- <button className="flex items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15" onClick={()=>{resetPeek();setMenu(null);void handleStartStitch("pan2d")}}><Map size={16}/>全景截图</button>
+ <button className="flex items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15" onClick={()=>{resetPeek();setMenu(null);void handleStartStitch("pan2d")}}><MapIcon size={16}/>全景截图</button>
  </>:<>
  {activeGroup>=0&&slots[activeGroup].length>1&&slots[activeGroup].map(key=>{
    const [Icon,label]=toolDefs[key]

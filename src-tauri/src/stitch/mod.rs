@@ -26,6 +26,8 @@ pub enum StitchCompositor {
     LegacyPerPixel,
     /// Experimental v2.3.0 block-level MRF single-frame + local ±2px micro-align + gain comp + DP low-gradient seam
     ExperimentalBlockSeam,
+    /// Full resolution consensus with coherent detail runs.
+    HighDetail,
 }
 
 impl StitchCompositor {
@@ -920,6 +922,7 @@ fn refine_full_res_robust(
     dy0: i32,
     search_r: i32,
     restrict_x_zero: bool,
+    hd: bool,
 ) -> Option<(i32, i32, MatchMetrics)> {
     let stride = w * 4;
     let x_margin = (w as f32 * 0.06).max(6.0) as i32;
@@ -931,7 +934,7 @@ fn refine_full_res_robust(
         return None;
     }
 
-    let eval = |dx: i32, dy: i32| -> Option<MatchMetrics> {
+    let eval = |dx: i32, dy: i32, fine:bool| -> Option<MatchMetrics> {
         let px_lo = x_lo.max(dx + x_lo);
         let px_hi = x_hi.min(dx + x_hi);
         let py_lo = y_lo.max(dy + y_lo);
@@ -943,6 +946,7 @@ fn refine_full_res_robust(
         let step_x = (((px_hi - px_lo) / 36).max(3)) as i32;
         let step_y = (((py_hi - py_lo) / 30).max(3)) as i32;
 
+        let (step_x,step_y)=if fine { (step_x.min(8),step_y.min(8)) } else { (step_x,step_y) };
         let mut sum_a = 0f64;
         let mut sum_b = 0f64;
         let mut sum_aa = 0f64;
@@ -1051,7 +1055,7 @@ fn refine_full_res_robust(
         for ovx in x_range.clone().step_by(2) {
             let dx = if restrict_x_zero { 0 } else { dx0 + ovx };
             let dy = dy0 + ovy;
-            if let Some(m) = eval(dx, dy) {
+            if let Some(m) = eval(dx, dy,false) {
                 if best.map_or(true, |(_, _, bm)| m.score > bm.score) {
                     best = Some((dx, dy, m));
                 }
@@ -1060,12 +1064,13 @@ fn refine_full_res_robust(
     }
 
     let (cx0, cy0, _) = best?;
+    if hd {best=None;}
     let x1_range = if restrict_x_zero { 0..=0 } else { -2..=2 };
     for ovy in -2..=2 {
         for ovx in x1_range.clone() {
             let dx = if restrict_x_zero { 0 } else { cx0 + ovx };
             let dy = cy0 + ovy;
-            if let Some(m) = eval(dx, dy) {
+            if let Some(m) = eval(dx, dy,hd) {
                 if best.map_or(true, |(_, _, bm)| m.score > bm.score) {
                     best = Some((dx, dy, m));
                 }
@@ -1746,8 +1751,8 @@ impl StitchSession {
         if y_hi <= y_lo + 16 {
             return Some((cand_gx, cand_gy));
         }
-        let step_x = ((x_hi - x_lo) / 30).max(4);
-        let step_y = ((y_hi - y_lo) / 26).max(4);
+        let step_x = ((x_hi - x_lo) / if self.hd {90} else {30}).max(4);
+        let step_y = ((y_hi - y_lo) / if self.hd {78} else {26}).max(4);
 
         let mut best_gx = cand_gx;
         let mut best_gy = cand_gy;
@@ -1860,7 +1865,37 @@ impl StitchSession {
         // Same valid cells; compare the new sample to the last accepted one.
         let global_mad = diff_sum as f32 / (inter_diff_cnt.max(1) as f32);
 
+        // At rest replace an in-transit frame only at the same validated pose.
+        // Preserve undo depth, never add duplicates on repeated idle ticks.
+        if self.mode==StitchMode::Pan2d && meta.live_stability_gate && !meta.is_dragging
+            && !meta.force_refresh_sharpness && inter_sample_mad<1.2 && global_mad<1.8
+            && self.stable_ticks>=2 && self.stable_ticks<6 && meta.exclude_rect.is_none() {
+            let sharp=|grad:&[u8]|grad.iter().map(|&p|p as u64).sum::<u64>();
+            let last=self.frames.last().expect("initial frame");
+            let improved=sharp(&cur_grad_ds)*100>sharp(&self.last_grad_ds)*104;
+            if (!last.is_stable || improved) && last.exclude_rect.is_none() {
+                let mask=self.current_static_mask();
+                let pose=self.refine_and_verify_global_canvas(self.last_gx,self.last_gy,&cur_rgba,&mask,None);
+                if pose==Some((self.last_gx,self.last_gy)) {
+                    let last=self.frames.last_mut().unwrap();
+                    last.rgba=cur_rgba;
+                    last.is_stable=true;
+                    self.last_gray_ds=cur_ds;
+                    self.last_grad_ds=cur_grad_ds;
+                    self.stable_ticks=6;
+                    self.preview_version+=1;
+                    self.blend_stored_frame(self.frames.len()-1,&mask);
+                    self.refresh_preview_jpeg();
+                    return Ok(true);
+                }
+            }
+        }
         if global_mad < 1.8 && !meta.force_refresh_sharpness {
+            if self.mode == StitchMode::Pan2d && !meta.is_dragging {
+                self.consecutive_match_failures = 0;
+                self.saw_motion_since_commit = false;
+                self.last_hint = if self.frames.len()>1 { "已拼接，可继续移动" } else { "拖动画面开始拼接" }.into();
+            }
             self.stable_ticks = self.stable_ticks.saturating_add(1).min(10);
             self.motion_ticks_since_commit = 0;
             return Ok(false);
@@ -1882,14 +1917,14 @@ impl StitchSession {
                 });
                 let motion_transit_safety =
                     self.motion_ticks_since_commit >= 3 && global_mad >= 5.5;
-                if self.hd || (!large_drag_safety && !motion_transit_safety) {
+                if !large_drag_safety && !motion_transit_safety {
                     return Ok(false);
                 }
                 false
             } else {
                 // Scene stopped moving & mouse released: wait 1 settle tick (~120-240ms) for map tiles to sharpen
                 self.stable_ticks = self.stable_ticks.saturating_add(1).min(10);
-                if self.saw_motion_since_commit && self.stable_ticks < (if self.hd {4} else {2}) {
+                if self.saw_motion_since_commit && self.stable_ticks < 2 {
                     return Ok(false);
                 }
                 true
@@ -2011,7 +2046,7 @@ impl StitchSession {
             }
         };
 
-        let Some((dx, dy, _confidence)) = match_res else {
+        let Some((dx, dy, confidence)) = match_res else {
             self.consecutive_match_failures = self.consecutive_match_failures.saturating_add(1);
             if self.mode == StitchMode::Pan2d
                 && global_mad > 6.0
@@ -2035,6 +2070,19 @@ impl StitchSession {
             && !meta.force_refresh_sharpness
         {
             return Ok(false);
+        }
+
+        // Avoid chaining weak or contradictory matches into subsequent frames.
+        if self.mode == StitchMode::Pan2d && meta.live_stability_gate {
+            let delta = (base_gx + dx - self.last_gx, base_gy + dy - self.last_gy);
+            let conflict = meta.mouse_prior.is_some_and(|(x,y)| {
+                (delta.0-x).abs() > 32.max(x.abs()/2) || (delta.1-y).abs() > 32.max(y.abs()/2)
+            });
+            if confidence < 0.65 || (conflict && confidence < 0.85) {
+                self.consecutive_match_failures = self.consecutive_match_failures.saturating_add(1);
+                self.last_hint = "请移回已拍区域，保留部分重叠".into();
+                return Ok(false);
+            }
         }
 
         // 1D Keyframe Interval (Item 5): in live loop, wait until scroll reaches >= 18% of content height
@@ -2215,6 +2263,7 @@ impl StitchSession {
                 (dy_c * 4) as i32,
                 6,
                 true,
+                self.hd,
             ) {
                 let tex_ok = m.tex_n < 14 || m.tex_inlier >= 0.44;
                 if best_dy >= 12 && m.inlier >= 0.62 && tex_ok && m.t_mad <= 14.5 && m.ncc >= 0.52 {
@@ -2250,6 +2299,23 @@ impl StitchSession {
                 let cx_ds = (pdx as f32 / 4.0).round() as isize;
                 let cy_ds = (pdy as f32 / 4.0).round() as isize;
                 if cx_ds.abs() <= max_dx + 6 && cy_ds.abs() <= max_dy + 6 {
+                    // An odd-pixel move can lose its correlation peak at quarter resolution.
+                    // Check the pointer hypothesis against both halves at native resolution first.
+                    let prev = &self.frames.last()?.rgba;
+                    let (w, h) = (self.region_w as usize, self.region_h as usize);
+                    if let Some((x, y, m)) = refine_full_res_robust(
+                        prev, cur_rgba, static_mask, dw, dh, w, h, y_min_valid,
+                        y_max_valid, exclude_rect, pdx, pdy, 0, false, self.hd,
+                    ) {
+                        if m.inlier >= 0.90 && m.tex_n >= 8 && m.tex_inlier >= 0.80
+                            && m.t_mad <= 5.0 && m.ncc >= 0.85
+                            && verify_dual_half_full_res(
+                                prev, cur_rgba, static_mask, dw, dh, w, h, exclude_rect, x, y,
+                            )
+                        {
+                            return Some((x, y, m.inlier));
+                        }
+                    }
                     // The 13x13 neighborhood uses every sampling phase, so
                     // reuse the phase-independent SSE2 scorer on x86-64.
                     #[cfg(target_arch = "x86_64")]
@@ -2301,6 +2367,7 @@ impl StitchSession {
                             (sdy * 4) as i32,
                             6,
                             false,
+                            self.hd,
                         ) {
                             let tex_ok = m.tex_n >= 8 && (m.tex_n < 16 || m.tex_inlier >= 0.52);
                             if m.inlier >= 0.65
@@ -2335,7 +2402,7 @@ impl StitchSession {
             if let Some((fx, fy, m)) = refine_full_res_robust(
                 &self.frames.last()?.rgba, cur_rgba, static_mask, dw, dh,
                 self.region_w as usize, self.region_h as usize,
-                y_min_valid, y_max_valid, exclude_rect, dx, dy, 6, false,
+                y_min_valid, y_max_valid, exclude_rect, dx, dy, 6, false, self.hd,
             ) {
                 if m.tex_n >= 32 && m.tex_inlier >= 0.85 &&
                     m.inlier >= 0.9 && m.t_mad <= 4.0 && m.ncc >= 0.9 &&
@@ -2448,6 +2515,7 @@ impl StitchSession {
                 (sub_dy * 4) as i32,
                 6,
                 false,
+                self.hd,
             ) {
                 let tex_ok = m.tex_n >= 8 && (m.tex_n < 16 || m.tex_inlier >= 0.42);
                 if m.inlier >= 0.55 && tex_ok && m.t_mad <= 14.0 && m.ncc >= 0.52 {
@@ -2580,6 +2648,7 @@ impl StitchSession {
                     cdy,
                     6,
                     false,
+                    self.hd,
                 ) {
                     let tex_ok = m.tex_n >= 12 && (m.tex_n < 16 || m.tex_inlier >= 0.48);
                     if m.inlier >= 0.65
@@ -2641,6 +2710,12 @@ impl StitchSession {
         &self,
         compositor: StitchCompositor,
     ) -> (u32, u32, Vec<u8>, Vec<u8>, Vec<u16>) {
+        self.compose_panorama::<TRACK_OWNERS>(compositor, None)
+    }
+
+    fn compose_panorama<const TRACK_OWNERS: bool>(
+        &self, compositor: StitchCompositor, bounds: Option<CropRect>,
+    ) -> (u32, u32, Vec<u8>, Vec<u8>, Vec<u16>) {
         let rw = self.region_w as usize;
         let rh = self.region_h as usize;
         let dw = self.ds_w;
@@ -2651,10 +2726,7 @@ impl StitchSession {
         // Step 2: Precompute 16x16 sharpness grids for all frames
         let cells_x = (rw + SHARP_CELL - 1) / SHARP_CELL;
         let cells_y = (rh + SHARP_CELL - 1) / SHARP_CELL;
-        let frame_sharps: Vec<Vec<u16>> = self
-            .frames
-            .iter()
-            .map(|f| {
+        let score_frame=|f:&AcceptedFrame| {
                 let mut g = vec![0u16; cells_x * cells_y];
                 for cy in 0..cells_y {
                     for cx in 0..cells_x {
@@ -2670,8 +2742,15 @@ impl StitchSession {
                     }
                 }
                 g
+            };
+        let workers=std::thread::available_parallelism().map_or(1,usize::from).min(4);
+        let frame_sharps:Vec<Vec<u16>>=if workers>1 && self.frames.len()>=4 && rw*rh>=180_000 {
+            std::thread::scope(|scope| {
+                let jobs:Vec<_>=self.frames.chunks(self.frames.len().div_ceil(workers))
+                    .map(|chunk|scope.spawn(move ||chunk.iter().map(score_frame).collect::<Vec<_>>())).collect();
+                jobs.into_iter().flat_map(|job|job.join().expect("frame scoring")).collect()
             })
-            .collect();
+        } else {self.frames.iter().map(score_frame).collect()};
 
         // Step 3: Bounding box & output buffers
         let min_x = self.frames.iter().map(|f| f.gx).min().unwrap_or(0);
@@ -2707,7 +2786,7 @@ impl StitchSession {
                 cw,
                 ch,
             ),
-            StitchCompositor::LegacyPerPixel => {
+            StitchCompositor::LegacyPerPixel | StitchCompositor::HighDetail => {
                 let mut out_rgba = vec![0u8; cw * ch * 4];
                 let mut invalid_px = vec![1u8; cw * ch];
                 // Pixel provenance is consumed only by seam-quality diagnostics.
@@ -2720,11 +2799,13 @@ impl StitchSession {
                 }
 
                 let src_stride = rw * 4;
+                let render_rows=|y_start:usize, out_rgba:&mut [u8], invalid_px:&mut [u8],owner_frame:&mut [u16]| {
+                let y_end=y_start+invalid_px.len()/cw;
                 let mut tile_frames: Vec<usize> = Vec::with_capacity(self.frames.len());
 
                 // Step 4: 64x64 tiled zero-allocation consensus voting
-                for ty in (0..ch).step_by(EXPORT_TILE) {
-                    let ty_end = (ty + EXPORT_TILE).min(ch);
+                for ty in (y_start..y_end).step_by(EXPORT_TILE) {
+                    let ty_end = (ty + EXPORT_TILE).min(y_end);
                     for tx in (0..cw).step_by(EXPORT_TILE) {
                         let tx_end = (tx + EXPORT_TILE).min(cw);
 
@@ -2743,7 +2824,7 @@ impl StitchSession {
                         }
 
                         for cy in ty..ty_end {
-                            let d_row = cy * dst_stride;
+                            let d_row = (cy-y_start) * dst_stride;
                             for cx in tx..tx_end {
                                 let mut obs = [PixelObs::default(); 48];
                                 let mut obs_fi = [u16::MAX; 48];
@@ -2772,8 +2853,8 @@ impl StitchSession {
                                     let sharp = frame_sharps[fi]
                                         [(sy / SHARP_CELL) * cells_x + (sx / SHARP_CELL)]
                                         as u32;
-                                    let detail = local_detail_1px(&f.rgba, rw, rh, sx, sy);
-                                    let sharp_mult = if self.hd {1 + sharp.min(32) / 4} else if sharp <= 3 { 1 } else { 2 };
+
+                                    let sharp_mult = if compositor == StitchCompositor::HighDetail {1 + sharp.min(32) / 4} else if sharp <= 3 { 1 } else { 2 };
                                     let stab_mult = if f.is_stable { 3 } else { 1 };
                                     let weight = prio.max(1) * sharp_mult * stab_mult;
 
@@ -2783,7 +2864,7 @@ impl StitchSession {
                                             r: f.rgba[s_idx],
                                             g: f.rgba[s_idx + 1],
                                             b: f.rgba[s_idx + 2],
-                                            detail,
+                                            detail:0,
                                             weight,
                                         };
                                         obs_fi[count] = fi as u16;
@@ -2795,13 +2876,17 @@ impl StitchSession {
                                     continue;
                                 }
 
-                                let win_idx = if count == 1 {
+                                let win_idx = if count == 1 || (!TRACK_OWNERS && count>2 && obs[1..count].iter().all(|p| (p.r,p.g,p.b)==(obs[0].r,obs[0].g,obs[0].b))) {
                                     0
                                 } else if count == 2 {
                                     let l1 = (obs[0].r as i32 - obs[1].r as i32).abs()
                                         + (obs[0].g as i32 - obs[1].g as i32).abs()
                                         + (obs[0].b as i32 - obs[1].b as i32).abs();
                                     if l1 > 20 {
+                                        for k in 0..2 {
+                                            let f=&self.frames[obs_fi[k] as usize];
+                                            obs[k].detail=local_detail_1px(&f.rgba,rw,rh,cx-(f.gx-min_x) as usize,cy-(f.gy-min_y) as usize);
+                                        }
                                         if obs[0].detail <= 2 && obs[1].detail >= 6 {
                                             1
                                         } else if obs[1].detail <= 2 && obs[0].detail >= 6 {
@@ -2853,17 +2938,57 @@ impl StitchSession {
                                 out_rgba[d_idx + 1] = winner.g;
                                 out_rgba[d_idx + 2] = winner.b;
                                 out_rgba[d_idx + 3] = 255;
-                                invalid_px[cy * cw + cx] = 0;
+                                invalid_px[(cy-y_start) * cw + cx] = 0;
                                 if TRACK_OWNERS {
-                                    owner_frame[cy * cw + cx] = obs_fi[win_idx];
+                                    owner_frame[(cy-y_start) * cw + cx] = obs_fi[win_idx];
                                 }
                             }
                         }
                     }
                 }
+                };
+                if workers>1 && cw*ch>=1_000_000 && !TRACK_OWNERS {
+                    let rows=ch.div_ceil(workers).div_ceil(EXPORT_TILE)*EXPORT_TILE;
+                    std::thread::scope(|scope|{
+                        for (i,(pixels,valid)) in out_rgba.chunks_mut(rows*dst_stride)
+                            .zip(invalid_px.chunks_mut(rows*cw)).enumerate(){
+                            let render=&render_rows;
+                            scope.spawn(move ||render(i*rows,pixels,valid,&mut []));
+                        }
+                    });
+                } else {
+                    render_rows(0,&mut out_rgba,&mut invalid_px,&mut owner_frame);
+                }
                 (out_rgba, invalid_px, owner_frame)
             }
         };
+
+        if compositor == StitchCompositor::HighDetail {
+            seam_blend::preserve_detail_runs(
+                &self.frames, rw, rh, dw, dh, &final_static_mask, min_x, min_y, cw, ch,
+                &mut out_rgba, &invalid_px, &mut owner_frame,
+            );
+        }
+
+        // Interactive exports keep the exact rectangle shown in the HUD.
+        // The final static mask may exclude pixels already confirmed in the preview.
+        if let Some(r) = bounds {
+            debug_assert_eq!((min_x, min_y, cw, ch), (self.min_x, self.min_y, self.canvas_w as usize, self.canvas_h as usize));
+            for y in r.y..r.y+r.h {
+                for i in y*cw+r.x..y*cw+r.x+r.w {
+                    if invalid_px[i] != 0 && self.filled_mask[i] == 1 {
+                        out_rgba[i*4..i*4+4].copy_from_slice(&self.canvas_rgba[i*4..i*4+4]);
+                        invalid_px[i] = 0;
+                    }
+                }
+            }
+            if r.w != cw || r.h != ch {
+                crop_inpaint::crop_rows(&mut out_rgba, cw, r, 4);
+                crop_inpaint::crop_rows(&mut invalid_px, cw, r, 1);
+                if TRACK_OWNERS { crop_inpaint::crop_rows(&mut owner_frame, cw, r, 1); }
+            }
+            return (r.w as u32, r.h as u32, out_rgba, invalid_px, owner_frame);
+        }
 
         // Step 5: Tight crop to clean-covered bounding box so outer static-only strips are cleanly trimmed
         let mut clean_min_x = cw;
@@ -3580,6 +3705,13 @@ impl StitchSession {
                 self.canvas_w as usize,
                 self.canvas_h as usize,
             );
+            if let Some(ca) = &mut self.live_crop_analysis {
+                let w = self.canvas_w as usize;
+                if !crop_inpaint::preserves_panorama(&self.filled_mask, 1, w, ca.rect) {
+                    ca.rect = crop_inpaint::CropRect { x: 0, y: 0, w, h: self.canvas_h as usize };
+                    ca.retained_area_pct = 100.0;
+                }
+            }
         } else {
             self.live_crop_analysis = None;
         }
@@ -3597,6 +3729,19 @@ impl StitchSession {
 
     pub fn preview_jpeg_bytes(&self) -> &[u8] {
         &self.preview_jpeg
+    }
+
+    pub fn export_preview(&self, auto_crop: bool, transparent: bool, compositor: StitchCompositor)
+        -> (u32, u32, Vec<u8>, ExportMetrics)
+    {
+        if self.mode != StitchMode::Pan2d || self.frames.len() < 2 {
+            return self.export_rgba_with_compositor(auto_crop, transparent, compositor);
+        }
+        let full = CropRect { x: 0, y: 0, w: self.canvas_w as usize, h: self.canvas_h as usize };
+        let r = self.live_crop_analysis.as_ref().filter(|_| auto_crop).map_or(full, |a| a.rect);
+        let (_, _, rgba, invalid, _) = self.compose_panorama::<false>(compositor, Some(r));
+        // Repair holes inside the chosen bounds without a second automatic crop.
+        crop_inpaint::finish_owned(rgba, invalid, r.w, r.h, false, transparent)
     }
 
     /// Exports the final composited panorama with chosen compositor (`LegacyPerPixel` default vs
@@ -3805,11 +3950,80 @@ mod tests {
             assert_eq!((session.last_gx, session.last_gy), expected);
         }
         let (_, _, pixels, _) = session.export_rgba(true, false);
-        assert_eq!(fingerprint(&pixels), 0x4b876f1d396645ae);
+        // Keep the original fixture checks. The December recording’s
+        // fast and block-seam baselines were reproduced with v2.12.1.
+        let december = fingerprint(&rec.frames[0].rgba) == 0xc254228e1b68117e;
+        let (processed, fast, seam) = if december {
+            (0xc0e5f6744b3e9ab7, 0x4c7a85b456fd2b9c, 0x75e89e22fafb9acb)
+        } else {
+            (0x4b876f1d396645ae, 0x8acd5d199e94692f, 0xe478075e073f1e5e)
+        };
+        assert_eq!(fingerprint(&pixels), processed);
         let replay = StitchSession::from_loaded_recording(rec).unwrap();
-        for (experimental, expected) in [(false, 0x8acd5d199e94692f), (true, 0xe478075e073f1e5e)] {
+        if december {
+            let (w, h, hd, _) = replay.export_rgba_with_compositor(true, false, StitchCompositor::HighDetail);
+            assert_eq!((w, h), (1758, 1226));
+            assert_eq!(fingerprint(&hd), 0x716a0d03174c22ce);
+        }
+        for (experimental, expected) in [(false, fast), (true, seam)] {
             let (_, _, pixels, _) = replay.export_rgba_with_compositor(true, false, StitchCompositor::from_flag(experimental));
             assert_eq!(fingerprint(&pixels), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "interactive desktop, sustained memory and resource trial"]
+    fn sustained_capture_trial() {
+        use crate::board::{BoardLod, BoardStore};
+        use crate::gif_rec::{encode_buffered, GifRecConfig, GifRecPhase, GifRecSession};
+        use std::time::{Duration, Instant};
+        let board = BoardStore::open_at(std::env::temp_dir().join(format!("ys-test-{}", std::process::id())));
+        let started = Instant::now();
+        let seconds = std::env::var("YS_TRIAL_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1800u64);
+        let map = make_synthetic_map(3640, 2160);
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(1920, 1080, crop_synthetic(&map, 3640, 0, 0, 1920, 1080))
+            .unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+        for n in 1.. {
+            // Desktop pixels are discarded immediately. Only synthetic pixels
+            // enter the GIF, panorama and private in-memory board.
+            for _ in 0..if n == 1 { 100 } else { 1 } {
+                assert_eq!(crate::capture::capture_region_rgba(0, 0, 256, 144).unwrap().len(), 256*144*4);
+            }
+            {
+                let mut gif = GifRecSession::new(0, 0, 320, 180, GifRecConfig::default());
+                gif.phase = GifRecPhase::Recording;
+                for x in 0..12 {
+                    gif.push_raw_frame(crop_synthetic(&map, 3640, x*10, 0, 320, 180), 67, None);
+                }
+                let data = encode_buffered(320, 180, &mut gif.take_frames(), 10, None).unwrap();
+                assert!(data.starts_with(b"GIF"));
+                gif.reset_for_rerecord();
+                let mut frames = vec![];
+                for y in [0, 960] {
+                    for x in [0, 920, 1840] {
+                        frames.push(AcceptedFrame {gx:x as i32,gy:y as i32,
+                            rgba:crop_synthetic(&map,3640,x,y,1800,1200), exclude_rect:None,is_stable:true});
+                    }
+                }
+                let session = StitchSession::from_loaded_recording(replay::LoadedRecording {
+                    mode:StitchMode::Pan2d, region_w:1800, region_h:1200, frames
+                }).unwrap();
+                let (w,h,_,_) = session.export_rgba_with_compositor(false, true, StitchCompositor::HighDetail);
+                assert_eq!((w,h),(3640,2160));
+                for _ in 0..24 {
+                    board.push_image(1920,1080,png.get_ref().clone(),1,false,None,true);
+                }
+                let id = &board.state_dto(true).items[0].id;
+                for lod in [BoardLod::Low,BoardLod::Mid,BoardLod::Full] {
+                    assert!(board.read_media_bytes(id,lod,true).is_some());
+                }
+                board.clear_all(true);
+                assert_eq!(board.count(true),0);
+            }
+            println!("idle {n} {}", started.elapsed().as_secs());
+            if started.elapsed().as_secs() >= seconds { break; }
+            std::thread::sleep(Duration::from_secs(8));
         }
     }
 
@@ -3929,7 +4143,7 @@ mod tests {
     }
 
     #[test]
-    fn hd_waits_for_settling_even_after_a_large_drag() {
+    fn hd_preserves_transit_then_refreshes_in_place() {
         let full = make_synthetic_map(900, 800);
         let first = crop_synthetic(&full, 900, 120, 120, 360, 280);
         let next = crop_synthetic(&full, 900, 260, 120, 360, 280);
@@ -3941,12 +4155,44 @@ mod tests {
             is_dragging: true,
             ..Default::default()
         };
-        assert!(!sess.process_frame(next.clone(), meta.clone()).unwrap());
+        assert!(sess.process_frame(next.clone(), meta.clone()).unwrap());
+        assert!(!sess.frames.last().unwrap().is_stable);
         meta.is_dragging = false;
-        for _ in 0..3 {
-            assert!(!sess.process_frame(next.clone(), meta.clone()).unwrap());
+        meta.mouse_prior = None;
+        for _ in 0..5 {sess.process_frame(next.clone(),meta.clone()).unwrap();}
+        assert_eq!(sess.frames.len(),2);
+        assert_eq!((sess.last_gx,sess.last_gy),(140,0));
+        assert!(sess.frames.last().unwrap().is_stable);
+    }
+
+    #[test]
+    fn pan_tracks_turns_rejects_blank_and_recovers() {
+        let map = make_synthetic_map(1200,900);
+        let frame = |x:u32,y:u32| crop_synthetic(&map,1200,x+50,y+50,360,280);
+        for hd in [false,true] {
+            let mut session=StitchSession::new(StitchMode::Pan2d,0,0,360,280,frame(0,0));
+            session.hd=hd;
+            for (x,y) in [(140,0),(280,0),(420,0),(420,105),(420,210),(280,210),(140,210),(140,105)] {
+                let meta=StitchFrameMeta{live_stability_gate:true,is_dragging:true,
+                    mouse_prior:Some((x-session.last_gx,y-session.last_gy)),..Default::default()};
+                assert!(session.process_frame(frame(x as u32,y as u32),meta).unwrap(),"{hd} {x} {y}");
+                assert_eq!((session.last_gx,session.last_gy),(x,y));
+            }
+            let s = session.status();
+            let mode = if hd { StitchCompositor::HighDetail } else { StitchCompositor::LegacyPerPixel };
+            for crop in [true, false] {
+                let (w,h,pixels,_) = session.export_preview(crop, false, mode);
+                let expected = if crop { (s.crop_width,s.crop_height) } else { (s.canvas_width,s.canvas_height) };
+                assert_eq!((w,h), expected);
+                assert_eq!(pixels.len(), (w*h*4) as usize);
+            }
+            let before=session.preview_version;
+            let meta=StitchFrameMeta{live_stability_gate:true,..Default::default()};
+            for _ in 0..5 {assert!(!session.process_frame(vec![255;360*280*4],meta.clone()).unwrap());}
+            assert_eq!(session.preview_version,before);
+            for _ in 0..4 {session.process_frame(frame(200,105),meta.clone()).unwrap();}
+            assert_eq!((session.last_gx,session.last_gy),(200,105));
         }
-        assert!(sess.process_frame(next, meta).unwrap());
     }
 
     #[test]
@@ -3957,6 +4203,24 @@ mod tests {
         let (pixels, w, h) = sess.detail(1., 1.);
         assert_eq!((w, h), (960, 720));
         assert!(pixels == expected);
+    }
+
+    #[test]
+    fn hd_pan_tracks_stationary_content_and_parallel_rows_agree() {
+        let map=make_synthetic_map(1660,1060);
+        let area=|x|crop_synthetic(&map,1660,x,0,1100,980);
+        let mut session=StitchSession::new(StitchMode::Pan2d,0,0,1100,980,area(0));
+        session.hd=true;
+        for x in [110,220,330] {
+            assert!(session.process_frame(area(x),StitchFrameMeta::default()).unwrap());
+        }
+        let a=session.build_export_canvas_pan2d_with_mask::<false>(StitchCompositor::LegacyPerPixel);
+        let b=session.build_export_canvas_pan2d_with_mask::<true>(StitchCompositor::LegacyPerPixel);
+        assert_eq!((a.0,a.1),(1430,980));
+        assert!(a.2==b.2 && a.3==b.3);
+        let sharp=session.build_export_canvas_pan2d_with_mask::<false>(StitchCompositor::HighDetail);
+        assert_eq!((sharp.0,sharp.1),(a.0,a.1));
+        assert!(sharp.3.iter().all(|&v|v==0));
     }
 
     #[test]
@@ -4119,9 +4383,15 @@ mod tests {
             live_stability_gate: true,
             ..Default::default()
         };
-        assert!(sess.process_frame(f_big, m_big).unwrap());
+        assert!(sess.process_frame(f_big.clone(), m_big).unwrap());
         assert_eq!(sess.frames.len(), 3);
         assert!(!sess.frames[2].is_stable);
+        let settled=StitchFrameMeta{live_stability_gate:true,..Default::default()};
+        for _ in 0..6 {sess.process_frame(f_big.clone(),settled.clone()).unwrap();}
+        assert_eq!(sess.frames.len(),3);
+        assert!(sess.frames[2].is_stable);
+        assert!(sess.undo_last_frame());
+        assert_eq!(sess.frames.len(),2);
     }
 
     /// Verifies that a zoom/scale change is cleanly rejected instead of causing a catastrophic false jump.
@@ -4349,7 +4619,7 @@ mod tests {
 
         let t_exp = std::time::Instant::now();
         let (ew, eh, e_rgba, e_inv, e_own) =
-            sess.build_export_canvas_pan2d_with_mask::<true>(StitchCompositor::ExperimentalBlockSeam);
+            sess.build_export_canvas_pan2d_with_mask::<true>(StitchCompositor::HighDetail);
         let exp_ms = t_exp.elapsed().as_millis();
 
         // Measure seam-crossing-text boxes & UI leakage for both compositors
@@ -4433,18 +4703,15 @@ mod tests {
         let (exp_ui, exp_hover) = count_leaks(&e_rgba);
 
         println!(
-            "V2.3.0 A/B BENCHMARK:\n  LegacyPerPixel       : {}x{} PSNR={:.2}dB | seam_crossed_labels={}/{} | ui_leak={} hover_leak={} | {}ms\n  ExperimentalBlockSeam: {}x{} PSNR={:.2}dB | seam_crossed_labels={}/{} | ui_leak={} hover_leak={} | {}ms",
+            "Panorama detail benchmark:\n  LegacyPerPixel       : {}x{} PSNR={:.2}dB | seam_crossed_labels={}/{} | ui_leak={} hover_leak={} | {}ms\n  HighDetail           : {}x{} PSNR={:.2}dB | seam_crossed_labels={}/{} | ui_leak={} hover_leak={} | {}ms",
             lw, lh, leg_psnr, leg_crossed, label_boxes.len(), leg_ui, leg_hover, leg_ms,
             ew, eh, exp_psnr, exp_crossed, label_boxes.len(), exp_ui, exp_hover, exp_ms
         );
 
-        assert_eq!(exp_ui, 0, "Experimental compositor leaked static UI!");
-        assert_eq!(exp_hover, 0, "Experimental compositor leaked hover popup!");
-        assert!(
-            exp_crossed <= leg_crossed,
-            "Experimental block-seam ({exp_crossed}) should cross <= labels than legacy per-pixel ({leg_crossed})"
-        );
-        assert!(exp_psnr >= 20.0, "Experimental PSNR too low: {exp_psnr:.2}dB");
+        assert_eq!(exp_ui, 0, "Static UI leaked");
+        assert_eq!(exp_hover, 0, "Hover popup leaked");
+        assert!(exp_crossed * 2 < leg_crossed, "Too many split labels: {exp_crossed}");
+        assert!(exp_psnr >= leg_psnr, "HD degraded the reference: {exp_psnr:.2}dB");
     }
 
     #[test]

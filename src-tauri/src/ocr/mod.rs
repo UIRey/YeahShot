@@ -40,10 +40,18 @@ pub struct OcrOutput {
 pub(super) struct CachedPpOcr {
     tier: OcrTier,
     engine: OAROCR,
+    accelerated: bool,
     last_used: Instant,
 }
 
 static PPOCR_CACHE: OnceLock<Mutex<Option<CachedPpOcr>>> = OnceLock::new();
+static PRIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_private_mode(private: bool) {
+    PRIVATE.store(private, Ordering::Release);
+    worker::clear_recent();
+}
+
 static ACTIVE_TIER: AtomicU8 = AtomicU8::new(0); // 0 = Fast
 
 fn ppocr_slot() -> &'static Mutex<Option<CachedPpOcr>> {
@@ -243,7 +251,19 @@ fn build_padded_rgb(
     Ok(image)
 }
 
-fn build_engine_for_tier(tier: OcrTier) -> Result<OAROCR, String> {
+fn build_engine_for_tier(tier: OcrTier) -> Result<CachedPpOcr, String> {
+    let gpu = cfg!(all(windows, feature = "directml"))
+        && std::env::var("YEAHSHOT_DIRECTML").as_deref() == Ok("1");
+    if gpu {
+        match build_session(tier, true) {
+            Ok(engine) => return Ok(CachedPpOcr { tier, engine, accelerated:true, last_used: Instant::now() }),
+            Err(e) => eprintln!("DirectML initialization failed, retrying on CPU: {e}"),
+        }
+    }
+    Ok(CachedPpOcr { tier, engine:build_session(tier, false)?, accelerated:false, last_used: Instant::now() })
+}
+
+fn build_session(tier: OcrTier, gpu: bool) -> Result<OAROCR, String> {
     let paths = models::resolve_tier_paths(tier)?;
     let mut builder = OAROCRBuilder::new(paths.det, paths.rec, paths.dict);
 
@@ -279,8 +299,12 @@ fn build_engine_for_tier(tier: OcrTier) -> Result<OAROCR, String> {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| (1..=32).contains(n));
     let no_spin = std::env::var("YEAHSHOT_OCR_NOSPIN").as_deref() == Ok("1");
-    if threads.is_some() || no_spin {
-        let mut cfg = oar_ocr::core::config::OrtSessionConfig::new();
+    if gpu || threads.is_some() || no_spin {
+        use oar_ocr::core::config::OrtSessionConfig;
+        let mut cfg = if gpu { OrtSessionConfig::auto().resolve_auto() } else { OrtSessionConfig::new() };
+        if gpu && !cfg.has_accelerator_provider() {
+            return Err("DirectML unavailable".into());
+        }
         if let Some(count) = threads {
             cfg = cfg.with_intra_threads(count);
         }
@@ -311,20 +335,12 @@ pub(super) fn warm_tier_with_fallback(
     *guard = None;
     match build_engine_for_tier(tier) {
         Ok(engine) => {
-            *guard = Some(CachedPpOcr {
-                tier,
-                engine,
-                last_used: Instant::now(),
-            });
+            *guard = Some(engine);
             Ok(())
         }
         Err(_) if tier != OcrTier::Fast => {
             let engine = build_engine_for_tier(OcrTier::Fast)?;
-            *guard = Some(CachedPpOcr {
-                tier: OcrTier::Fast,
-                engine,
-                last_used: Instant::now(),
-            });
+            *guard = Some(engine);
             Ok(())
         }
         Err(e) => Err(e),
@@ -342,11 +358,7 @@ fn infer_single_tier(
     if guard.as_ref().is_none_or(|c| c.tier != tier) {
         *guard = None;
         let engine = build_engine_for_tier(tier)?;
-        *guard = Some(CachedPpOcr {
-            tier,
-            engine,
-            last_used: Instant::now(),
-        });
+        *guard = Some(engine);
     }
 
     let cached = guard.as_mut().unwrap();
@@ -368,6 +380,13 @@ fn infer_single_tier(
     };
 
     let results = cached.engine.predict(vec![input_img]);
+    if results.is_err() && cached.accelerated {
+        *guard = None;
+        let engine = build_session(tier, false)?;
+        *guard = Some(CachedPpOcr { tier, engine, accelerated:false, last_used: Instant::now() });
+        return infer_single_tier(tier, width, height, padded_rgb, guard, fallback_note);
+    }
+
     cached.last_used = Instant::now();
     let results = results.map_err(|e| format!("{} 推理失败：{e}", tier.title()))?;
 
@@ -671,12 +690,27 @@ mod tests {
             .ok()
             .map(|s| OcrTier::from_str_lossy(&s))
             .unwrap_or(OcrTier::Fast);
+        let start = Instant::now();
         let out = recognize_inproc(
             RgbaView::new(img.as_raw(), img.width(), img.height()).unwrap(),
             tier,
         )
         .expect("PP-OCR inference should succeed");
-        println!("ENGINE: {}", out.engine_name);
+        #[cfg(all(windows, feature = "directml"))]
+        if std::env::var("YEAHSHOT_DIRECTML").as_deref() == Ok("1") {
+            assert!(ppocr_slot().lock().as_ref().unwrap().accelerated, "DirectML fell back to CPU");
+        }
+        println!("ENGINE: {}, cold {:?}", out.engine_name,start.elapsed());
+        let mut elapsed = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let again = recognize_inproc(RgbaView::new(img.as_raw(),img.width(),img.height()).unwrap(),tier).unwrap();
+            elapsed.push(start.elapsed());
+            assert_eq!(again.lines.iter().map(|l| &l.text).collect::<Vec<_>>(),
+                       out.lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+        }
+        elapsed.sort();
+        println!("Warm median {:?}",elapsed[2]);
         for l in &out.lines {
             println!(
                 "LINE: ({:.1},{:.1} {:.1}x{:.1}) => {}",

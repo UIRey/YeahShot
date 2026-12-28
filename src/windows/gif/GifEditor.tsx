@@ -443,6 +443,7 @@ export function GifEditor({
               <RotateCcw />
               重录
             </button>
+            <button title="在画板查看" aria-label="在画板查看" disabled={!valid} onClick={()=>finish("board")}><Layers/>画板</button>
             <div className="gifSave">
               <button disabled={!valid} onClick={() => finish("save")}>
                 <Download />
@@ -466,12 +467,7 @@ export function GifEditor({
               复制
             </button>
           </div>
-          <div className="gifBoardRow">
-            <button disabled={!valid} onClick={() => finish("board")}>
-              <Layers />
-              加入画板
-            </button>
-          </div>
+
         </>
       )}
     </div>

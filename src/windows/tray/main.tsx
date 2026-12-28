@@ -18,6 +18,7 @@ import "@/styles/index.css";
 type Snapshot = {
   private: boolean;
   gif: boolean;
+  tracing?: boolean;
   pins: boolean;
   hidden: boolean;
   boardCount?: number;
@@ -99,7 +100,7 @@ function TrayMenuApp() {
         <div className="flex-1"><strong className="text-[15px] font-semibold leading-5">YeahShot</strong>
           <div className="text-slate-300 text-[11px] whitespace-nowrap">{s.private?"无痕模式 · 不留记录":"就绪"}</div>
         </div>
-        <button className="h-8 w-[90px] bg-sky-500/25 border border-sky-300/35 text-sky-100 font-medium" onClick={()=>run("home")}>打开主界面</button>
+        <button className="h-8 w-[90px] bg-sky-500/25 border border-sky-300/35 text-sky-100 font-medium" onClick={()=>run("canvas")}>打开主界面</button>
       </header>
       <div className="grid grid-cols-3 gap-1.5">
         {actions.map(([k, v, Icon, key]) => (
@@ -130,10 +131,12 @@ function TrayMenuApp() {
         )}
         <small className="ml-auto text-slate-300">{s.keys.boardToggle || "Alt+B"}</small>
       </button>
+      {s.tracing && <button onClick={()=>run("board-restore")}>恢复画板交互</button>}
       {s.gif && (
-        <button className="h-8 bg-red-400/10 text-red-300" onClick={() => run("gif")}>
-          ● 停止 GIF 录制
-        </button>
+        <div className="flex justify-around h-8 rounded-[10px] bg-white/5">
+          <button onClick={() => run("gif-controls")}>找回并暂停</button>
+          <button className="text-red-300" onClick={() => run("gif")}>停止 GIF 录制</button>
+        </div>
       )}
       {s.pins && (
         <div className="flex justify-around h-8 rounded-[10px] bg-white/5">

@@ -1,3 +1,4 @@
+import { useVirtualRows } from "@/lib/useVirtualRows";
 import {
   Copy,
   Pin,
@@ -13,7 +14,7 @@ import {
   Link2,
   Palette,
 } from "lucide-react";
-import { useEffect, useState, useRef, useLayoutEffect } from "react";
+import { useMemo, useEffect, useState, useRef, useLayoutEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -169,14 +170,15 @@ export function ClipboardPanel({
     };
   }, [entries, q]);
   const needle = q.toLowerCase();
-  const rows = entries.filter(
+  const rows = useMemo(() => entries.filter(
     (e) =>
       (filter === "All" ||
         (filter === "Star" ? e.pinned : e.kind === filter)) &&
       (!needle ||
         e.text.toLowerCase().includes(needle) ||
         (matches?.query === q && matches.ids.has(e.id))),
-  );
+  ), [entries, filter, matches, q, needle]);
+  const list = useVirtualRows(grid, rows, sidebar, e => e.kind === "Image" ? 172 : 91, filter + ":" + q);
   useLayoutEffect(() => {
     if (!quick && grid.current) grid.current.scrollTop = 0;
   }, [q, filter]);
@@ -376,12 +378,13 @@ export function ClipboardPanel({
               : "clip-grid"
         }
       >
+        {list.padding && <div aria-hidden style={{height:list.padding.paddingTop}} />}
         {!rows.length && (
           <p className="col-span-full text-center p-6 text-slate-400">
             {q ? "没有匹配的内容" : "暂无记录"}
           </p>
         )}
-        {rows.map((e, i) =>
+        {list.visible.map((e, i) =>
           quick ? (
             <div
               key={e.id}
@@ -423,6 +426,7 @@ export function ClipboardPanel({
             </div>
           ) : sidebar ? (
             <article
+              data-asset-row={e.id}
               key={e.id}
               onPointerDown={(ev) =>
                 beginAssetPointerDown(
@@ -650,6 +654,7 @@ export function ClipboardPanel({
             </div>
           ),
         )}
+        {list.padding && <div aria-hidden style={{height:list.padding.paddingBottom}} />}
       </div>
     </section>
   );

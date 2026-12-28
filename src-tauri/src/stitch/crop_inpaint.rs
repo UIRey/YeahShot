@@ -395,6 +395,17 @@ pub fn analyze_crop_and_holes(
     analyze_mask(rgba, invalid_px, 0, pw, ph)
 }
 
+// Live and export masks encode valid pixels differently.
+pub(super) fn preserves_panorama(mask: &[u8], valid: u8, width: usize, r: CropRect) -> bool {
+    if r.w == width && r.h * width == mask.len() { return true; }
+    let total = mask.iter().filter(|&&v| v == valid).count();
+    let kept: usize = (r.y..r.y+r.h).map(|y| {
+        let start = y * width + r.x;
+        mask[start..start+r.w].iter().filter(|&&v| v == valid).count()
+    }).sum();
+    kept * 100 >= total * 40
+}
+
 /// The live canvas uses 1 for known pixels; provisional (2) is still invalid.
 pub(super) fn analyze_live(rgba: &[u8], filled: &[u8], pw: usize, ph: usize) -> Option<CropAnalysis> {
     analyze_mask(rgba, filled, 1, pw, ph)
@@ -1049,24 +1060,7 @@ pub(super) fn finish_owned(
             let rw = r.w;
             let rh = r.h;
 
-            // Anti-collapse guard (V2.9.1): compare valid stitched pixels kept by `r` against ALL
-            // valid stitched pixels in the panorama. When an L-shaped / diagonal roam or large UI
-            // would cause strict rectangular auto-crop to discard > 45% of the user's stitched
-            // panorama (collapsing it down to ~1 frame!), preserve the full stitched panorama instead!
-            let total_valid_px = sub_inv.iter().filter(|&&v| v == 0).count();
-            let mut rect_valid_px = 0usize;
-            for y in r.y..(r.y + rh) {
-                let row = y * pw;
-                for x in r.x..(r.x + rw) {
-                    if sub_inv[row + x] == 0 {
-                        rect_valid_px += 1;
-                    }
-                }
-            }
-            let crop_preserves_panorama =
-                total_valid_px == 0 || (rect_valid_px * 100 >= total_valid_px * 40);
-
-            if crop_preserves_panorama {
+            if preserves_panorama(&sub_inv, 0, pw, r) {
                 crop_rows(&mut out, pw, r, 4);
                 crop_rows(&mut sub_inv, pw, r, 1);
                 // The returned image can live beyond the session. Do not retain

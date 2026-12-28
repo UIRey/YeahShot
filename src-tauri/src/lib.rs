@@ -35,6 +35,8 @@ pub fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
     if let WindowEvent::Destroyed = event {
         glass::release(window.label());
         #[cfg(windows)]
+        if window.label() == "overlay" { shared_frame::clear_slot(); }
+        #[cfg(windows)]
         let handle = window.hwnd().ok().map(|h| h.0 as isize);
         #[cfg(not(windows))]
         let handle: Option<isize> = None;
@@ -60,6 +62,7 @@ pub fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
             if window.label() == "settings" && window.hide().is_ok() {
+                commands::controls::restore(window.app_handle());
                 commands::disarm_settings(window.app_handle());
                 let _ = window.emit("settings-hidden", ());
                 commands::idle::hidden(window.app_handle(), commands::idle::Surface::Settings);
@@ -204,7 +207,7 @@ pub fn run() {
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, mime)
                             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                            .header("Cache-Control", "public, max-age=31536000, immutable")
+                            .header("Cache-Control", if incognito { "no-store" } else { "private, max-age=31536000, immutable" })
                             .body(bytes)
                             .unwrap()
                     } else if let Some(clip) =
@@ -444,7 +447,9 @@ pub fn run() {
             commands::idle::take_idle_draft,
             commands::get_pending_capture,
             commands::reveal_overlay,
+            commands::set_region_scan_paused,
             shared_frame::post_capture_frame,
+            shared_frame::release_capture_mapping,
             commands::start_capture,
             commands::capture_hotkey,
             commands::trigger_nested_capture_cmd,
@@ -554,11 +559,15 @@ pub fn run() {
             commands::cancel_stitch,
             commands::save_stitch_recording,
             commands::finish_stitch,
+            commands::controls::board_reference,
+            commands::controls::clip_reference,
+            commands::controls::take_board_focus,
             commands::start_gif_session,
             commands::get_gif_status,
             commands::update_gif_config,
             commands::begin_gif_recording,
             commands::toggle_gif_pause,
+            commands::gif_continue_in_tray,
             commands::stop_gif_recording,
             commands::rerecord_gif_session,
             commands::finish_gif_session,commands::dismiss_gif,
