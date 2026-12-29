@@ -50,6 +50,7 @@ function App(){
       const img=pixels.current=new Pixels(v.getUint32(0,true),v.getUint32(4,true),new Uint8ClampedArray(raw,9))
       canvas.current!.width=img.w;canvas.current!.height=img.h
       automatic.current=!!(v.getUint8(8)&1)
+      pin(Boolean(v.getUint8(8)&8))
       ready(v.getUint8(8))
       fit();paint()
       if(automatic.current)setParams({...defaults,border:true})

@@ -635,10 +635,24 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   window.requestAnimationFrame = cb => setTimeout(() => cb(performance.now()), 16);
   window.cancelAnimationFrame = clearTimeout;
   const originalLeft = textNode.style.left;
-  const imported = {...manyItems[0], id:"view-after-export", x:12000, y:14000, displayH:1400};
+  const imported = {...manyItems[0], kind:"image", id:"view-after-export", x:12000, y:14000, displayH:1400};
   emit("board-state-updated",{...makeBoardDto(),items:[textCard,imported]});
   await tick(180);
   const viewItem=document.querySelector('[data-board-item="view-after-export"]');
+  const cutoutButtons = () => [...document.querySelectorAll('[data-board-popover] button')]
+    .filter(b=>b.textContent.trim()==="抠图");
+  const toolbarCutout=cutoutButtons()[0];
+  if (!toolbarCutout) throw Error("Missing board cutout");
+  toolbarCutout.click();
+  await tick(50);
+  viewItem.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:510,clientY:400}));
+  await tick(50);
+  const contextCutout=cutoutButtons().find(b=>b!==toolbarCutout);
+  if (!contextCutout) throw Error("Missing menu cutout");
+  contextCutout.click();
+  await tick(50);
+  const cutouts=calls.filter(c=>c.cmd==="matting_board_item");
+  const boardCutout=cutouts.length===2 && cutouts.every(c=>c.args.id===imported.id) && cutoutButtons().length===1;
   const autoFocused=Math.abs(parseFloat(viewItem.style.top)-36)<2 && !!viewItem.querySelector("img");
   window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));
   await tick(120);
@@ -718,7 +732,7 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   const clipped = rows().length < 50 && !!document.querySelector('[data-asset-row="c-499"]');
 
   parent.document.title = JSON.stringify({
-    retainedAlpha, sliderOpen, sliderClosed, gradual, hintStillVisible, paged, clipped, autoFocused, restoredView, restoredBoard, traceResized,
+    retainedAlpha, sliderOpen, sliderClosed, gradual, hintStillVisible, paged, clipped, boardCutout, autoFocused, restoredView, restoredBoard, traceResized,
     lightToolbar, trayCanvas, titleControls,
     defaultBoardHome,
     historySidebarOpen,
@@ -845,6 +859,7 @@ if(require.main !== module) { module.exports={entryCode,d}; } else try {
   assert.equal(result.textEscCancelled, true);
   assert.equal(result.paged, true);
   assert.equal(result.clipped, true);
+  assert.equal(result.boardCutout,true);
   assert.equal(result.autoFocused,true);
   assert.equal(result.restoredView,true);
   assert.equal(result.restoredBoard,true);

@@ -36,10 +36,13 @@ const fetch=async()=>{
 }
 if(location.hash==="#light")document.documentElement.dataset.theme="light";
 createRoot(document.querySelector('#root')).render(<PinApp/>)
-setTimeout(()=>document.querySelector("canvas")?.dispatchEvent(new MouseEvent("mouseover",{bubbles:true})),500)
-setTimeout(async()=>{
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+setTimeout(()=>void (async()=>{
+ for(let i=0;i<80&&!document.querySelector("canvas");i++)await wait(25)
  const c=document.querySelector("canvas")
- if(!c)return
+ if(!c)throw Error("missing canvas")
+ c.dispatchEvent(new MouseEvent("mouseover",{bubbles:true}))
+ await wait(300)
  const box=c.getBoundingClientRect(),style=getComputedStyle(c.parentElement)
  const ctx=c.getContext('2d')
  const initialRadius=style.borderRadius
@@ -77,7 +80,7 @@ setTimeout(async()=>{
  }
  if(box.width===560 && box.height===300 && box.left===24 && box.top===74 &&
  initialRadius==='28px' && getComputedStyle(document.querySelector('.ys-mat')).filter!=='none' && document.querySelector('.ys-tack').getBoundingClientRect().bottom<=box.top && alpha(0,0)===0 && alpha(280,150)===255) document.title="passed"
-},1100)
+})().catch(err=>document.title=String(err)),500)
 `;
 try {
   require("esbuild").buildSync({
@@ -112,7 +115,7 @@ try {
       "--user-data-dir=" + path.join(dir, "profile"),
       "--window-size=624,515",
       "--hide-scrollbars",
-      "--virtual-time-budget=3500",
+      "--virtual-time-budget=7500",
       preview
         ? "--screenshot=" + path.resolve("release/YeahShot-pin-preview.png")
         : "--dump-dom",

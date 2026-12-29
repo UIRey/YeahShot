@@ -491,6 +491,7 @@ pub fn run() {
             board::save_board_items,
             board::pin_board_item,
             board::ocr_board_item,
+            commands::matting::matting_board_item,
             board::compose_board_collage,
             commands::cancel_translation,
             commands::copy_selection_image,

@@ -71,6 +71,61 @@ pub async fn start_matting(
     let image = RgbaImage::from_raw(w, h, rgba).ok_or("无法读取截图")?;
     let label = format!("matting-{session_id}");
     let private = state.settings.read().incognito_mode;
+    open_editor(app, image, origin, label, private, Some(session_id), false)
+}
+
+/// A board image has no capture session. Decode the original on a blocking
+/// thread and never close or release an unrelated frozen screenshot.
+#[tauri::command]
+pub async fn matting_board_item(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+) -> Result<(), String> {
+    if !matches!(window.label(), "settings" | "staged-tray") {
+        return Err("请从画板打开图片".into());
+    }
+    let private = app.state::<AppState>().settings.read().incognito_mode;
+    let top = window.is_always_on_top().unwrap_or(false);
+    let origin = capture::get_cursor_physical_pos();
+    let handle = app.clone();
+    let image = tauri::async_runtime::spawn_blocking(move || -> Result<RgbaImage, String> {
+        let state = handle.state::<AppState>();
+        let board = state.board_for(private);
+        let item = board.get_item(&id, private).ok_or("找不到这张图片")?;
+        if item.kind != "image" {
+            return Err("请选择一张静态图片".into());
+        }
+        if u64::from(item.width) * u64::from(item.height) > 32_000_000 {
+            return Err("图片过大，请先裁剪".into());
+        }
+        let (w, h, rgba) = board.decode_rgba(&id, private)?;
+        RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "无法读取图片".into())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if private != app.state::<AppState>().settings.read().incognito_mode {
+        return Err("画板已切换，请重新选择图片".into());
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let label = format!(
+        "matting-board-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    open_editor(app, image, origin, label, private, None, top)
+}
+
+fn open_editor(
+    app: AppHandle,
+    image: RgbaImage,
+    origin: (i32, i32),
+    label: String,
+    private: bool,
+    session_id: Option<u64>,
+    top: bool,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let (w, h) = image.dimensions();
     let mon = capture::list_monitors()
         .unwrap_or_default()
         .into_iter()
@@ -102,6 +157,7 @@ pub async fn start_matting(
     }
     let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("matting.html".into()))
         .title("YeahShot · 抠图")
+        .always_on_top(top)
         .decorations(false)
         .transparent(true)
         .visible(false)
@@ -116,7 +172,7 @@ pub async fn start_matting(
     disable_dwm_window_chrome(&win);
     let _ = win.set_position(PhysicalPosition::new(px, py));
     let _ = win.set_size(PhysicalSize::new(pw, ph));
-    if export_frame(&state, session_id).is_err() {
+    if session_id.is_some_and(|sid| export_frame(&state, sid).is_err()) {
         let _ = win.destroy();
         return Err("选区已变更".into());
     }
@@ -124,7 +180,9 @@ pub async fn start_matting(
         let _ = win.destroy();
         e.to_string()
     })?;
-    finish_export(&app, &state, session_id);
+    if let Some(sid) = session_id {
+        finish_export(&app, &state, sid);
+    }
     let _ = win.set_focus();
     Ok(())
 }
@@ -142,6 +200,7 @@ pub async fn matting_source(window: tauri::WebviewWindow) -> Result<Response, St
     }
     buf.push(
         solid as u8
+            | ((window.is_always_on_top().unwrap_or(false) as u8) << 3)
             | ((installed as u8) << 1)
             | ((cfg!(feature = "inspyrenet-preview") as u8) << 2),
     );
@@ -287,11 +346,10 @@ pub async fn matting_output(
                 if s.private && !private {
                     return Err("请先开启无痕模式".into());
                 }
-                state
+                let result = state
                     .board_for(private)
                     .push_image(width, height, png, 1, false, None, private);
-                crate::board::emit_board_updated(&app, &state);
-                crate::board::open_board_window(&app, true);
+                super::controls::view_item(&app, &state, result.id);
             }
             "save" => {
                 let path = path

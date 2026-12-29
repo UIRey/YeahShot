@@ -1,8 +1,8 @@
 # Windows x64 离线抠图发行包
 
-v2.13.0 的安装版和便携版使用 InSPyReNet。源码默认构建保留按需下载的 BiRefNet Lite。两个模型的输入尺寸和输出处理不同，构建与打包要使用同一配置。
+v2.13.1 的安装版和便携版使用 InSPyReNet。源码默认构建保留按需下载的 BiRefNet Lite。两个模型的输入尺寸和输出处理不同，构建与打包要使用同一配置。
 
-在仓库根目录执行以下 PowerShell 命令。先从 v2.13.0 便携版的 resources/models 目录取得 inspyrenet-768.onnx，将其放入 src-tauri/target/matting-dist。模型来源与转换信息见 [MATTING-NOTICES.txt](../src-tauri/resources/MATTING-NOTICES.txt)。
+在仓库根目录执行以下 PowerShell 命令。先从 v2.13.1 便携版的 resources/models 目录取得 inspyrenet-768.onnx，将其放入 src-tauri/target/matting-dist。模型来源与转换信息见 [MATTING-NOTICES.txt](../src-tauri/resources/MATTING-NOTICES.txt)。
 
 ```powershell
 $stage = 'src-tauri/target/matting-dist'

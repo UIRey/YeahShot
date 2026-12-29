@@ -38,6 +38,7 @@ import {
   Plus,
   Rows2,
   ScanText,
+  Scissors,
   Sparkles,
   Square,
   StickyNote,
@@ -758,6 +759,21 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     },
     [flash],
   );
+
+  const openingCutout = useRef(false);
+  const handleCutout = useCallback(async (id: string) => {
+    setContextMenu(null);
+    setOpenMenu(null);
+    if (openingCutout.current) return;
+    openingCutout.current = true;
+    try {
+      await invoke("matting_board_item", { id });
+    } catch (err) {
+      flash(String(err));
+    } finally {
+      openingCutout.current = false;
+    }
+  }, [flash]);
 
   const handleOcrSingle = useCallback(
     async (id: string, translate: boolean) => {
@@ -1501,7 +1517,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     if (!rect) return;
     const vp = vpRef.current;
     const x = Math.min(rect.width - 188, Math.max(8, e.clientX - rect.left));
-    const y = Math.min(rect.height - 260, Math.max(8, e.clientY - rect.top));
+    const y = Math.max(8, Math.min(rect.height - 324, e.clientY - rect.top));
     const worldX = (e.clientX - rect.left - vp.panX) / Math.max(0.01, vp.zoom);
     const worldY = (e.clientY - rect.top - vp.panY) / Math.max(0.01, vp.zoom);
     setContextMenu({ x, y, worldX, worldY, itemId: item.id });
@@ -1944,7 +1960,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
               onPointerDown={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.preventDefault()}
               style={{ left: contextMenu.x, top: contextMenu.y }}
-              className="absolute z-50 w-44 rounded-xl border border-white/20 bg-slate-950/95 p-1.5 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
+              className="absolute z-50 max-h-[calc(100%-16px)] w-44 overflow-y-auto rounded-xl border border-white/20 bg-slate-950/95 p-1.5 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
             >
               {!targetItem ? (
                 <>
@@ -2084,6 +2100,13 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                         <Languages size={13} className="text-sky-300" />
                         <span>翻译图片</span>
                       </button>
+                      {targetItem.kind === "image" && (
+                        <button type="button" onClick={() => void handleCutout(targetItem.id)}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10">
+                          <Scissors size={13} className="text-sky-300" />
+                          <span>抠图</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -2168,7 +2191,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
           <div
             data-board-popover="true"
             onPointerDown={(e) => e.stopPropagation()}
-            className="absolute bottom-11 left-1/2 z-30 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-2xl border border-white/20 bg-slate-950/88 px-2 py-1.5 text-xs shadow-2xl backdrop-blur-xl [&>button]:shrink-0"
+            className="absolute bottom-11 left-1/2 z-30 flex flex-wrap justify-center max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-2xl border border-white/20 bg-slate-950/88 px-2 py-1.5 text-xs shadow-2xl backdrop-blur-xl [&>button]:shrink-0"
           >
             {/* CASE 1: No Selection */}
             {selectedItems.length === 0 && (
@@ -2397,6 +2420,13 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                   <Languages size={14} className="text-sky-300" />
                   <span>翻译</span>
                 </button>
+                {singleSelected.kind === "image" && (
+                  <button type="button" onClick={() => void handleCutout(singleSelected.id)}
+                    className="flex h-8 items-center gap-1.5 rounded-xl px-2.5 text-slate-100 transition hover:bg-sky-500/20">
+                    <Scissors size={14} className="text-sky-300" />
+                    <span>抠图</span>
+                  </button>
+                )}
 
                 <span className="mx-0.5 h-4 w-px bg-white/15" />
 
