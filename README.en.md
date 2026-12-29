@@ -11,7 +11,7 @@ Capture, translate in place, take 2D panorama & scrolling screenshots, sub-captu
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/UIRey/YeahShot/releases)
 [![Built with Tauri 2](https://img.shields.io/badge/Tauri-2.x%20%2B%20Rust-24C8D8?logo=tauri)](https://tauri.app/)
-[![Version](https://img.shields.io/badge/Version-v2.12.3-brightgreen)](https://github.com/UIRey/YeahShot/releases)
+[![Version](https://img.shields.io/badge/Version-v2.13.0-brightgreen)](https://github.com/UIRey/YeahShot/releases)
 
 [简体中文](README.md) | **English**
 
@@ -42,6 +42,7 @@ No need to juggle separate apps for screenshots, translation, long stitching, co
 | **Big-Bang Word Droplets** | Split text into clickable word chips with two-way bilingual highlighting, quick copy, search, and AI explain |
 | **Unbounded Annotations** | Draw arrows and callouts outside the crop box; the margin blurs and expands automatically without covering your subject |
 | **Smart Visual Snap** | Goes beyond system windows — detects chat boxes, web cards, icons, code blocks, and regions inside VMs |
+| **Remove backgrounds** | Select a region, remove the background by color or automatically, touch up the mask and save a transparent PNG. Both v2.13.0 Windows packages include [InSPyReNet](https://github.com/plemeri/InSPyReNet) for offline use. |
 | **Nested Sub-Capture** | Freeze a dynamic screen once, then take multiple follow-up captures inside it without closing the overlay |
 | **In-Place Translation** | Select any text on screen to see the translation right over the original spot; hold `Space` to peek at the original |
 | **All-in-One Everyday Toolkit** | Desktop pins (toggle original/translated, click-through), color magnifier, GIF recording, clipboard history, and history library |

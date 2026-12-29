@@ -13,7 +13,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/UIRey/YeahShot/releases)
 [![Built with Tauri 2](https://img.shields.io/badge/Tauri-2.x%20%2B%20Rust-24C8D8?logo=tauri)](https://tauri.app/)
-[![Version](https://img.shields.io/badge/Version-v2.12.3-brightgreen)](https://github.com/UIRey/YeahShot/releases)
+[![Version](https://img.shields.io/badge/Version-v2.13.0-brightgreen)](https://github.com/UIRey/YeahShot/releases)
 
 **简体中文** | [English](README.en.md)
 
@@ -40,6 +40,7 @@
 | 核心功能 | 直观体验与使用场景 |
 | :--- | :--- |
 | **二维全景截图 + 实时预览** | 大地图、宽表格、设计画布都能上下左右自由拖着拼，边拼边看实时预览小地图 |
+| **截图抠图** | 框选后点击抠图，可按颜色去背景或智能识别主体，支持手动修补和透明 PNG。v2.13.0 安装版与便携版内置 [InSPyReNet](https://github.com/plemeri/InSPyReNet)，可离线处理。 |
 | **滚动截图** | 长网页、聊天记录、文档列表边滚动边自动拼接成一张完整长图 |
 | **水滴大爆炸 + 双语联动** | 文字一键拆成独立词块，点选或滑选即可双语互相高亮、复制、搜索或查看语境解释 |
 | **无界标注** | 选区太小也不怕，箭头和文字直接拉到框外，自动补柔和留白并扩大导出范围，不挡原图 |

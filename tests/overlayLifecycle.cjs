@@ -23,6 +23,15 @@ let src = fs.readFileSync(process.argv[2] || path.join(dir,"OverlayApp.tsx"),"ut
     const pops=[], paints=[], analyses=[];
     let deliverFrame,finishPop,saveId,attempts=0;
     async function invoke(cmd,args) {
+      if(cmd==="inpaint_eraser_stroke"){
+        const canvas=document.createElement("canvas")
+        canvas.width=140;canvas.height=100
+        const ctx=canvas.getContext("2d")
+        const x=args.points[0][0]
+        ctx.fillStyle=x<70?"#ff0000":"#00ff00"
+        ctx.fillRect(x-5,45,10,10)
+        return {x:0,y:0,width:140,height:100,pngDataUrl:canvas.toDataURL()}
+      }
       if(cmd==="start_text_task"){
         analyses.push(args.sessionId);
         return new Promise((resolve,reject)=>requests.push({resolve,reject,args}));
@@ -45,7 +54,7 @@ let src = fs.readFileSync(process.argv[2] || path.join(dir,"OverlayApp.tsx"),"ut
  .replace('import { listen } from "@tauri-apps/api/event";','const callbacks={};const listen=async(name,fn)=>{callbacks[name]=fn;return ()=>{};};')
  .replace('  const isFramePainted =',`
     view={annotationTool,annotationColor,watermarkOpen,watermarkConfig,sampling,selection,setSelection,setAnnotationTool,handleQuickSave,toast,session,shapes,redoStack,stagedClips,
-      setStagedClips,setShapes,setRedoStack,showToast,
+      setStagedClips,setShapes,setRedoStack,showToast,handleCommitEraser,handleUndo,handleRedo,buildCompositePngIfNeeded,
       closeOverlay,runTranslation,runOcrOnly,rgbaRef,layerStackRef};
     const isFramePainted =`);
 src+=`
@@ -198,9 +207,11 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
   const hover=async el=>{el.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));await tick(225)}
   const escapeMenu=async()=>{window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));await tick()}
   const mosaicButton=labelled('马赛克')
+  if(labelled("嵌套截图"))throw Error("nested action visible")
   const anchor=mosaicButton.getBoundingClientRect().top
   await hover(mosaicButton)
   if(!labelled("消除笔")||mosaicButton.getAttribute("aria-pressed")!=="false"||anchor!==mosaicButton.getBoundingClientRect().top) throw Error("hover: "+[!!labelled("消除笔"),mosaicButton.getAttribute("aria-pressed"),anchor,mosaicButton.getBoundingClientRect().top,tools().innerText])
+  if(labelled("消除笔").textContent.trim()!=="消除笔")throw Error("missing tool title")
   mosaicButton.querySelector("[data-dropdown]").click();await tick()
   await escapeMenu()
   if(labelled("消除笔"))throw Error("preview did not close")
@@ -336,6 +347,32 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
   draw("mousedown",50,50,true);draw("mousemove",100,90,true);draw("mouseup",100,90,true);await tick();
   const circle=view.shapes.at(-1);
   if(!circle?.spotlight||circle.tool!=="ellipse"||Math.abs(circle.x2-circle.x1)!==Math.abs(circle.y2-circle.y1))throw Error("circle spotlight");
+  await open(30,1,innerWidth,innerHeight)
+  // Exercise the synchronous PNG fallback in Chrome virtual time.
+  HTMLCanvasElement.prototype.toBlob=undefined
+  HTMLImageElement.prototype.decode=function(){return this.complete?Promise.resolve():new Promise((ok,fail)=>{this.onload=ok;this.onerror=fail})}
+  const strokes=[50,90].map(x=>({tool:"eraser",color:"#000000",strokeWidth:2,size:5,id:x,x1:x,x2:x,y1:50,y2:50,points:[{x,y:50}]}))
+  flushSync(()=>{view.setSelection({x:0,y:0,width:150,height:120});view.setShapes(strokes);view.setRedoStack([])})
+  if(await view.buildCompositePngIfNeeded()) throw Error("unfinished eraser exported")
+  await tick(100)
+  const pending=strokes.map(view.handleCommitEraser)
+  flushSync(()=>view.handleUndo())
+  await Promise.all(pending);await tick(200)
+  const checkPatch=async both=>{
+    const output=await view.buildCompositePngIfNeeded()
+    if(!output?.pngBase64)throw Error("missing patch "+JSON.stringify([both,view.selection,view.shapes.map(s=>[s.id,!!s.inpaintPatch]),view.redoStack.length,view.toast,!!output]))
+    const img=new Image()
+    img.src=output.pngBase64
+    await img.decode()
+    const c=document.createElement('canvas'),ctx=c.getContext('2d')
+    ctx.drawImage(img,0,0)
+    if(ctx.getImageData(50,50,1,1).data[0]!==255||
+       (ctx.getImageData(90,50,1,1).data[1]===255)!==both)throw Error("eraser output "+both)
+  }
+  if(document.title.startsWith("Uncaught"))throw Error(document.title)
+  await checkPatch(false)
+  flushSync(()=>view.handleRedo());await tick()
+  await checkPatch(true)
   root.unmount();document.title=JSON.stringify(results);
 })().catch(err=>document.title='error '+err.message);
 `;
@@ -349,7 +386,7 @@ const chrome = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Applic
 const run = spawnSync(chrome, [
   '--headless', '--disable-background-networking', '--no-first-run', '--disable-extensions',
   '--user-data-dir='+path.join(d,'chrome'), '--window-size=1000,700',
-  '--virtual-time-budget=9200', '--dump-dom', pathToFileURL(path.join(d,'probe.html')).href
+  '--virtual-time-budget=16000', '--dump-dom', pathToFileURL(path.join(d,'probe.html')).href
 ], {windowsHide:true, encoding:'utf8', maxBuffer:16*1024*1024, timeout:30000});
 try {
   if(run.error) throw run.error;

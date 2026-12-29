@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { currentMonitor } from "@tauri-apps/api/window";
-import { PhysicalSize } from "@tauri-apps/api/dpi";
+import { PhysicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
 import {
   Check,
   Copy,
@@ -55,6 +55,8 @@ export const PinApp: React.FC = () => {
   const imgContainerRef = useRef<HTMLDivElement | null>(null);
   const [pin, setPin] = useState<PinMetaDto | null>(null);
   const [zoom, setZoom] = useState<number>(1);
+  const [zoomY,setZoomY]=useState(1);
+  const sizing=useRef<((event:React.PointerEvent)=>void)|null>(null);
   const [opacity, setOpacity] = useState<number>(1);
   const [showOriginal, setShowOriginal] = useState<boolean>(false);
   const [hovered, setHovered] = useState<boolean>(false);
@@ -154,6 +156,7 @@ export const PinApp: React.FC = () => {
     if (!pin || pin.kind === "color") return;
     const clamped = clamp(Number(nextZoom.toFixed(2)), 0.25, 4.0);
     setZoom(clamped);
+    setZoomY(clamped);
     const scaledW = Math.round(pin.width * clamped);
     const scaledH = Math.round(pin.height * clamped);
     const scale = window.devicePixelRatio || 1;
@@ -327,7 +330,51 @@ export const PinApp: React.FC = () => {
   const dpr = window.devicePixelRatio || 1;
   const dockCssH = margins(dpr).top / dpr;
   const naturalCssW = Math.round(pin.width * zoom) / dpr;
-  const naturalCssH = Math.round(pin.height * zoom) / dpr;
+  const naturalCssH = Math.round(pin.height * zoomY) / dpr;
+  const startResize=(e:React.PointerEvent<HTMLDivElement>,edge:string)=>{
+    if(e.button!==0)return
+    e.preventDefault()
+    e.stopPropagation()
+    e.currentTarget.setPointerCapture(e.pointerId)
+    const win=getCurrentWebviewWindow()
+    const origin=win.outerPosition()
+    const startX=e.screenX,startY=e.screenY
+    const w=Math.round(imgCssSize.w*dpr), h=Math.round(imgCssSize.h*dpr)
+    let pending=false,targetW=w,targetH=h
+    // Coalesce pointer updates while an earlier native resize is in flight.
+    const flush=async()=>{
+      if(pending)return
+      pending=true
+      try{
+        const pos=await origin
+        let nw,nh
+        do {
+          nw=targetW; nh=targetH
+          const size=new PhysicalSize(Math.max(Math.ceil(MIN_WIN_W_PX*dpr),nw+48),
+            Math.max(40,nh)+margins(dpr).top+margins(dpr).bottom)
+          await win.setSize(size)
+          if(edge.includes('w')||edge.includes('n')){
+            await win.setPosition(new PhysicalPosition(pos.x+(edge.includes('w')?w-nw:0),
+              pos.y+(edge.includes('n')?h-nh:0)))
+          }
+          setZoom(nw/pin.width)
+          setZoomY(nh/pin.height)
+        }while(nw!==targetW||nh!==targetH)
+      }finally{pending=false}
+    }
+    sizing.current=ev=>{
+      const dx=(ev.screenX-startX)*dpr*(edge.includes('w')?-1:edge.includes('e')?1:0)
+      const dy=(ev.screenY-startY)*dpr*(edge.includes('n')?-1:edge.includes('s')?1:0)
+      let sx=(w+dx)/pin.width,sy=(h+dy)/pin.height
+      if(!ev.altKey){
+        const useWidth=edge==='e'||edge==='w'||(edge.length===2&&Math.abs(dx/pin.width)>=Math.abs(dy/pin.height))
+        sx=sy=clamp(useWidth?sx:sy,1/Math.max(pin.width,pin.height),32767/Math.max(pin.width,pin.height))
+      }
+      targetW=clamp(Math.round(sx*pin.width),1,32767)
+      targetH=clamp(Math.round(sy*pin.height),1,32767)
+      void flush().catch(()=>flashTip("调整大小失败"))
+    }
+  }
   const scaleX = imgCssSize.w / Math.max(1, pin.width);
   const scaleY = imgCssSize.h / Math.max(1, pin.height);
 
@@ -340,14 +387,14 @@ export const PinApp: React.FC = () => {
     >
       {/* External Transparent Top Dock: floating toolbar lives OUTSIDE above the image! */}
       <div
-        className="relative z-10 w-full shrink-0 bg-transparent"
+        className="relative z-10 w-full shrink-0 bg-transparent pointer-events-none"
         style={{ height: dockCssH }}
         onMouseDown={onDragStart}
       >
         <div
           ref={barRef} style={{left:dock.x,top:dock.y}}
           className={`ys-pin-dock absolute flex items-center gap-1 whitespace-nowrap rounded-full border border-white/25 bg-neutral-900/90 px-2.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md transition-opacity duration-150 ${
-            hovered ? "opacity-100" : "pointer-events-none opacity-0"
+            hovered ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0"
           }`}
           onMouseDown={(e) => e.stopPropagation()}
         >
@@ -441,10 +488,10 @@ export const PinApp: React.FC = () => {
       {/* Pinned Image Surface — 100% unobstructed! */}
       <div
         ref={imgContainerRef}
-        className={"relative shrink-0 ys-pin-image"+(pin.tack?" ys-framed":"")+(pin.quickPin?" ys-pin-quick":"")}
+        className={"relative shrink-0 ys-pin-image"+(pin.tack||pin.id.startsWith("pin-sticker-")?" ys-framed":"")+(pin.quickPin?" ys-pin-quick":"")}
         style={{
           marginLeft:24/dpr,
-          borderRadius:(pin.cornerRadius??0)*zoom/dpr,
+          borderRadius:(pin.cornerRadius??0)*Math.min(zoom,zoomY)/dpr,
           "--paper-scale":1/dpr,
           width: Math.min(window.innerWidth-48/dpr, Math.max(1, naturalCssW)),
           height: Math.min(window.innerHeight - dockCssH-margins(dpr).bottom/dpr, Math.max(1, naturalCssH)),
@@ -455,7 +502,15 @@ export const PinApp: React.FC = () => {
           if (pin.kind === "translate") setShowOriginal((p) => !p);
         }}
       >
-        {pin.tack && <GlassFrame frost={pin.frost} color={pin.tack} width={imgCssSize.w*dpr} height={imgCssSize.h*dpr} radius={(pin.cornerRadius??0)*zoom} />}
+        {pin.tack && <GlassFrame frost={pin.frost} color={pin.tack} width={imgCssSize.w*dpr} height={imgCssSize.h*dpr} radius={(pin.cornerRadius??0)*Math.min(zoom,zoomY)} />}
+        <div className="ys-pin-rim" style={{top:pin.tack?"calc(-24 * var(--u))":"-4px"}}>
+          {["n","s","e","w","ne","nw","se","sw"].map(edge=>
+            <div key={edge} data-edge={edge} style={{cursor:edge+"-resize"}}
+              onPointerDown={ev=>startResize(ev,edge)}
+              onPointerMove={ev=>{if(ev.currentTarget.hasPointerCapture(ev.pointerId))sizing.current?.(ev)}}
+              onLostPointerCapture={()=>{sizing.current=null}}
+              onMouseDown={ev=>ev.stopPropagation()}/>)}
+        </div>
         <canvas ref={canvasRef} className="block h-full w-full" />
 
         {pin.kind === "translate" && pin.blocks.length > 0 && (

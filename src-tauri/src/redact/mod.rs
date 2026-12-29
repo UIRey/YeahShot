@@ -506,6 +506,11 @@ pub fn inpaint_brush_patch(
         }
     }
 
+    // The context ring is input only. An opaque rectangle would resurrect
+    // earlier strokes anywhere their context rectangles overlap.
+    for (pixel, covered) in rgba.chunks_exact_mut(4).zip(mask) {
+        if covered == 0 { pixel.fill(0); }
+    }
     filled
 }
 
@@ -570,6 +575,11 @@ mod tests {
 
         let filled = inpaint_brush_patch(&mut rgba, w, h, &[(32.0, 32.0)], 7.0);
         assert!(filled > 100);
+        assert_eq!(rgba[3], 0);
+        let mut next = vec![255; w*h*4];
+        inpaint_brush_patch(&mut next, w,h,&[(44.,32.)],7.);
+        assert_eq!(next[(32*w+32)*4+3],0);
+        assert_eq!(next[(32*w+44)*4+3],255);
         // Center pixel should now smoothly match the #F0F5FA background!
         let c = (32 * w + 32) * 4;
         assert!((rgba[c] as i16 - 240).abs() <= 4);

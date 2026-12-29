@@ -31,6 +31,7 @@ import {
   Pin,
   Redo2,
   ScanText,
+  Scissors as CutoutIcon,
   Scissors,
   ScrollText,
   ShieldCheck,
@@ -1414,6 +1415,10 @@ export const OverlayApp: React.FC = () => {
     if (!selection || !session) return null;
     const exportRect = exportInfo?.rect ?? selection;
     const exportPhys = selectionToPhysical(exportRect);
+    if(shapes.some(s=>s.tool==="eraser"&&!s.inpaintPatch)){
+      showToast({text:"正在消除，请稍后再试",hex:"#0369a1",textColor:"#fff"})
+      return null
+    }
     const needsComposite = radiusPx>0 || shapes.length > 0 || outsideMaskActive || watermarkConfig.enabled;
     if (!needsComposite || !rgbaRef.current) {
       return { binary: null, pngBase64: null, exportPhys };
@@ -1499,6 +1504,10 @@ export const OverlayApp: React.FC = () => {
     if (!selection || !session) return null;
     const exportRect = exportInfo?.rect ?? selection;
     const exportPhys = selectionToPhysical(exportRect);
+    if(shapes.some(s=>s.tool==="eraser"&&!s.inpaintPatch)){
+      showToast({text:"正在消除，请稍后再试",hex:"#0369a1",textColor:"#fff"})
+      return null
+    }
     const needsComposite = radiusPx>0 || shapes.length > 0 || outsideMaskActive || watermarkConfig.enabled;
     if (!needsComposite || !rgbaRef.current) {
       return { pngBase64: null, exportPhys };
@@ -1572,27 +1581,19 @@ export const OverlayApp: React.FC = () => {
           radius: physRadius,
         });
         if (lastSessionIdRef.current !== sid) return;
-        preloadInpaintPatch(res.pngDataUrl);
-        setShapes((prev) =>
-          prev.map((item) =>
-            item.id === shape.id
-              ? {
-                  ...item,
-                  inpaintPatch: {
-                    x: res.x,
-                    y: res.y,
-                    width: res.width,
-                    height: res.height,
-                    dataUrl: res.pngDataUrl,
-                  },
-                }
-              : item
-          )
-        );
+        await preloadInpaintPatch(res.pngDataUrl).decode();
+        if (lastSessionIdRef.current !== sid) return;
+        const update = (prev:AnnotationShape[]) => prev.map(item =>
+          item.id===shape.id ? {...item,inpaintPatch:{
+            x:res.x,y:res.y,width:res.width,height:res.height,dataUrl:res.pngDataUrl
+          }} : item)
+        setShapes(update)
+        setRedoStack(update)
       } catch (err) {
         if (lastSessionIdRef.current !== sid) return;
         setShapes((prev) => prev.filter((item) => item.id !== shape.id));
-        showToast({ text: `无痕消除失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
+        setRedoStack(prev=>prev.filter(item=>item.id!==shape.id))
+        showToast({ text: `消除失败：${String(err)}`, hex: "#EF4444", textColor: "#FFFFFF" });
       }
     },
     [session, viewportW, viewportH, eraserRadius, showToast]
@@ -3666,8 +3667,8 @@ export const OverlayApp: React.FC = () => {
  </>:<>
  {activeGroup>=0&&slots[activeGroup].length>1&&slots[activeGroup].map(key=>{
    const [Icon,label]=toolDefs[key]
-   return <button key={key} aria-label={label} aria-pressed={key==="watermark"?watermarkConfig.enabled:currentTool===key} title={label} className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[10px] hover:bg-white/15 aria-pressed:bg-sky-500"
-   onClick={()=>pickTool(activeGroup,key,false)} onContextMenu={key==="watermark"?toggleMark:undefined}><Icon className="size-[17px]"/>{key==="watermark"&&watermarkConfig.enabled&&<i className="absolute right-0 top-0 h-2 w-2 animate-pulse rounded-full bg-emerald-400"/>}</button>
+   return <button key={key} aria-label={label} aria-pressed={key==="watermark"?watermarkConfig.enabled:currentTool===key} title={label} className="relative flex shrink-0 items-center gap-2 rounded-xl px-3 py-1.5 hover:bg-white/15 aria-pressed:bg-sky-500"
+   onClick={()=>pickTool(activeGroup,key,false)} onContextMenu={key==="watermark"?toggleMark:undefined}><Icon className="size-4"/>{label}{key==="watermark"&&watermarkConfig.enabled&&<i className="absolute right-0 top-0 h-2 w-2 animate-pulse rounded-full bg-emerald-400"/>}</button>
  })}
  {(shapes.length>0||redoStack.length>0)&&<>{activeGroup>=0&&slots[activeGroup].length>1&&<span className="h-4 w-px bg-white/20"/>}
                  {/* Move / Adjust existing annotations (moved from main bar into secondary bar) */}
@@ -3681,13 +3682,13 @@ export const OverlayApp: React.FC = () => {
                     showBtnTip("拖移微调已有标注（右键标注可单删）", e)
                   }
                   onMouseLeave={hideBtnTip}
-                  className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  className={`flex shrink-0 items-center gap-2 rounded-xl px-3 py-1.5 transition ${
                     annotationTool === "select"
                       ? nestTheme.activeBtn
                       : "text-slate-100 hover:bg-white/15"
                   }`}
                 >
-                  <Move className="h-4 w-4" strokeWidth={2} />
+                  <Move className="h-4 w-4" strokeWidth={2} />移动
                 </button>
                  <div className={`h-4 w-px ${nestTheme.divider}`} />
 
@@ -3699,9 +3700,9 @@ export const OverlayApp: React.FC = () => {
                   disabled={shapes.length === 0}
                   onMouseEnter={(e) => showBtnTip("撤销标注 (Ctrl+Z)", e)}
                   onMouseLeave={hideBtnTip}
-                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-100 transition hover:bg-white/15 disabled:opacity-35"
+                  className="flex shrink-0 items-center gap-2 rounded-xl px-3 py-1.5 text-slate-100 transition hover:bg-white/15 disabled:opacity-35"
                 >
-                  <Undo2 className="h-4 w-4" strokeWidth={2} />
+                  <Undo2 className="h-4 w-4" strokeWidth={2} />撤销
                 </button>
                 <button
                   type="button"
@@ -3710,9 +3711,9 @@ export const OverlayApp: React.FC = () => {
                   disabled={redoStack.length === 0}
                   onMouseEnter={(e) => showBtnTip("重做标注 (Ctrl+Y)", e)}
                   onMouseLeave={hideBtnTip}
-                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-100 transition hover:bg-white/15 disabled:opacity-35"
+                  className="flex shrink-0 items-center gap-2 rounded-xl px-3 py-1.5 text-slate-100 transition hover:bg-white/15 disabled:opacity-35"
                 >
-                  <Redo2 className="h-4 w-4" strokeWidth={2} />
+                  <Redo2 className="h-4 w-4" strokeWidth={2} />重做
                 </button>
  </>}
  </>}
@@ -4031,7 +4032,7 @@ const propertyBar=hasProperties?(
 
                 <div className={`mx-1.5 h-6 w-px ${nestTheme.divider}`} />
 
-                {/* Group 2: AI & Extended Capture — Exact Order: Translate, OCR, Scroll, Panorama, Nested */}
+                {/* Group 2: AI & Extended Capture — Exact Order: Translate, OCR, Scroll, Panorama */}
                 <button
                   type="button"
                   aria-label="翻译选区"
@@ -4054,6 +4055,22 @@ const propertyBar=hasProperties?(
                   <ScanText className="h-[19px] w-[19px]" strokeWidth={1.9} />
                 </button>
 
+<button type="button" aria-label="抠图" onMouseEnter={e=>{showBtnTip("抠图",e);void invoke("prepare_matting").catch(()=>{})}} onMouseLeave={hideBtnTip}
+ className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl hover:bg-white/15"
+ onClick={async()=>{
+    if(!session||handoffId.current)return;
+    const id=session.id;
+    handoffId.current=id;
+    hideBtnTip();
+    try{
+      await invoke("start_matting",{sessionId:id,rect:selectionToPhysical(selection,session)});
+      if(lastSessionIdRef.current!==id)return;
+      clearInPlaceTranslation();
+      if(layerStackRef.current.length)restorePreviousLayer();else clearOverlayCanvas();
+    }catch(e){showToast({text:String(e),hex:"#dc2626",textColor:"#fff"})}
+    finally{if(handoffId.current===id)handoffId.current=0}
+ }}><CutoutIcon size={19}/></button>
+
 <button aria-label="长图" aria-expanded={longOpen} disabled={nestDepth>1} data-anchor={longOpen||undefined}
  className="relative flex h-9 w-11 shrink-0 items-center justify-center rounded-xl hover:bg-white/15 aria-expanded:bg-sky-500 disabled:opacity-35"
  onClick={()=>{keepLong();resetPeek();setWatermarkOpen(false);setAnnotationTool("none");setMenu(menu==="long"?null:"long")}} onMouseEnter={e=>{keepLong();cancelHover();if(longOpen)return;setPeek(null);showBtnTip(nestDepth>1?"请返回首层使用":"滚动 / 全景",e);if(!e.buttons&&nestDepth===1)previewGroup(-1)}} onMouseLeave={()=>{cancelHover();hideBtnTip();leaveLong()}}><ScrollText size={19}/><ChevronDown style={{transform:capsuleBelow?"":"rotate(180deg)"}} aria-hidden size={13} strokeWidth={2.4} className="ml-0.5"/></button>
@@ -4064,24 +4081,7 @@ const propertyBar=hasProperties?(
  onMouseLeave={hideBtnTip} className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl hover:bg-white/15 disabled:opacity-35">
  <Film size={19}/>{recording&&<i className="absolute right-0.5 top-0.5 h-2 w-2 animate-pulse rounded-full bg-rose-400"/>}</button>
 
-                <button
-                  type="button"
-                  aria-label="嵌套截图"
-                  disabled={nestDepth >= 3}
-                  onClick={handleTriggerNested}
-                  onMouseEnter={(e) =>
-                    showBtnTip(
-                      nestDepth >= 3
-                        ? "已达嵌套上限"
-                        : `嵌套截图 (${session?.nestedHotkey ? session.nestedHotkey + " · " : ""}进入第 ${nestDepth + 1} 层)`,
-                      e
-                    )
-                  }
-                  onMouseLeave={hideBtnTip}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-100 transition hover:bg-violet-500/28 hover:text-violet-200 disabled:cursor-not-allowed disabled:opacity-35"
-                >
-                  <Layers className="h-[19px] w-[19px]" strokeWidth={1.9} />
-                </button>
+
 
                 <div className={`mx-1.5 h-6 w-px ${nestTheme.divider}`} />
 
@@ -4151,7 +4151,7 @@ const propertyBar=hasProperties?(
                   onMouseLeave={hideBtnTip}
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-rose-400 transition hover:bg-rose-500/22 hover:text-rose-300"
                 >
-                  <X className="h-[21px] w-[21px]" strokeWidth={2.2} />
+                  <X className="h-[21px] w-[21px]" strokeWidth={2.65} />
                 </button>
 
                 <button
@@ -4169,7 +4169,7 @@ const propertyBar=hasProperties?(
                   onMouseLeave={hideBtnTip}
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-emerald-400 transition hover:bg-emerald-500/22 hover:text-emerald-300"
                 >
-                  <Check className="h-[22px] w-[22px]" strokeWidth={2.4} />
+                  <Check className="h-[22px] w-[22px]" strokeWidth={2.8} />
                 </button>
               </div>
             </LiquidGlassSurface>

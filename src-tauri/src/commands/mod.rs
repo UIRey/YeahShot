@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod quick_frame;
 pub mod idle;
+pub mod matting;
 pub(crate) mod regions;
 
 #[tauri::command]
@@ -1211,7 +1212,7 @@ pub(crate) fn open_webview_pin(
         .always_on_top(true)
         .skip_taskbar(true)
         .shadow(false)
-        .resizable(true)
+        .resizable(false)
         .visible(false)
         .inner_size(win_w.max(60) as f64, win_h.max(60) as f64)
         .build()

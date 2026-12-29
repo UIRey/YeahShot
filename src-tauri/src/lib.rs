@@ -34,6 +34,7 @@ pub fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
     }
     if let WindowEvent::Destroyed = event {
         glass::release(window.label());
+        commands::matting::release(window.label());
         #[cfg(windows)]
         if window.label() == "overlay" { shared_frame::clear_slot(); }
         #[cfg(windows)]
@@ -440,6 +441,8 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             tray_builder.build(app)?;
+            #[cfg(feature = "inspyrenet-preview")]
+            std::thread::spawn(commands::matting::worker::preload);
 
             Ok(())
         })
@@ -577,6 +580,8 @@ pub fn run() {
             commands::detect_sensitive_regions,
             commands::inpaint_eraser_stroke,
             commands::text_task::start_text_task,
+            commands::matting::prepare_matting, commands::matting::install_matting, commands::matting::start_matting, commands::matting::matting_source,
+            commands::matting::matting_preview, commands::matting::matting_output,
             commands::text_task::pending_text,
             commands::text_task::ack_text,
             commands::text_task::text_image,

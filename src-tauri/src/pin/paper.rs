@@ -1,4 +1,4 @@
-//! Four owned, click-through alpha strips. Costs scale with the perimeter and no
+//! Four owned alpha strips with interactive rims. Costs scale with the perimeter and no
 //! decoration surface ever covers a captured pixel, even while resizing.
 use super::PinData;
 use std::rc::Rc;
@@ -362,7 +362,7 @@ pub(super) unsafe fn create(owner: HWND, data: Option<&PinData>) -> HWND {
     let mut edges = [HWND::default(); 4];
     for i in 0..4 {
         let Ok(edge) = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             CLASS,
             w!(""),
             WS_POPUP,
@@ -408,6 +408,36 @@ pub(super) unsafe fn create(owner: HWND, data: Option<&PinData>) -> HWND {
     show(h, true);
     h
 }
+pub(super) unsafe fn pass_through(h:HWND, on:bool) {
+    if let Some(r)=style(h) {
+        for edge in r.edges {
+            let old=GetWindowLongW(edge,GWL_EXSTYLE) as u32;
+            let next=if on {old|WS_EX_TRANSPARENT.0} else {old & !WS_EX_TRANSPARENT.0};
+            SetWindowLongW(edge,GWL_EXSTYLE,next as i32);
+        }
+    }
+}
+
+fn rim_hit(r:RECT,x:i32,y:i32)->u32 {
+    if x<r.left-6 || x>=r.right+6 || y<r.top-24 || y>=r.bottom+6 {return HTTRANSPARENT as u32}
+    let corner=10.min((r.right-r.left)/4);
+    let left=x<r.left+corner;
+    let right=x>=r.right-corner;
+    if y<r.top-18 || (y<r.top+8 && (x<r.left || x>=r.right)) {
+        if left {HTTOPLEFT} else if right {HTTOPRIGHT} else {HTTOP}
+    } else if y<r.top { HTCAPTION }
+    else if y>=r.bottom-8 {
+        if left {HTBOTTOMLEFT} else if right {HTBOTTOMRIGHT} else {HTBOTTOM}
+    } else if x<r.left {HTLEFT} else {HTRIGHT}
+}
+#[test]
+fn rim_hit_regions() {
+    let r=RECT{left:0,top:0,right:200,bottom:100};
+    for (x,y,hit) in [(80,-10,HTCAPTION),(80,-24,HTTOP),(-6,45,HTLEFT),
+        (205,101,HTBOTTOMRIGHT),(12,105,HTBOTTOM),(206,60,HTTRANSPARENT as u32)] {
+        assert_eq!(rim_hit(r,x,y),hit);
+    }
+}
 unsafe extern "system" fn handler(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER => {
@@ -417,7 +447,21 @@ unsafe extern "system" fn handler(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_NCDESTROY => {
             RIMS.with(|m| m.borrow_mut().remove(&(h.0 as usize)));
         }
-        WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+        WM_NCHITTEST => {
+            let mut r=RECT::default();
+            if let Ok(owner)=GetWindow(h,GW_OWNER) {
+                if GetWindowRect(owner,&mut r).is_ok() {
+                    return LRESULT(rim_hit(r,lp.0 as i16 as i32,(lp.0>>16) as i16 as i32) as i32 as isize);
+                }
+            }
+            return LRESULT(HTTRANSPARENT as isize);
+        }
+        WM_NCLBUTTONDOWN | WM_NCMOUSEMOVE | WM_MOUSEWHEEL => {
+            if let Ok(owner)=GetWindow(h,GW_OWNER) {
+                if msg==WM_NCLBUTTONDOWN {let _=SetForegroundWindow(owner);}
+                return SendMessageW(owner,msg,wp,lp);
+            }
+        }
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)

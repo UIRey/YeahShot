@@ -101,6 +101,7 @@ pub(crate) unsafe fn blit_rgba(
 
 struct Picture {
     paper:Cell<HWND>,
+    sizing:Cell<RECT>,
     data: Arc<PinData>,
     image: HWND,
     dock: HWND,
@@ -246,6 +247,7 @@ impl Picture {
                 0,
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
+            super::paper::pass_through(self.paper.get(), on);
             if on {
                 let _ = ShowWindow(self.dock, SW_HIDE);
                 self.tracked.set((HWND::default(), false));
@@ -531,6 +533,31 @@ unsafe extern "system" fn tools(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
+// Anchor the opposite edge. Corner drags follow the axis with the larger
+// relative change, including when the pointer moves towards the anchor.
+fn constrain(r: &mut RECT, edge: u32, w: u32, h: u32, initial: RECT) {
+    let width = (r.right-r.left).max(1) as f64;
+    let height = (r.bottom-r.top).max(1) as f64;
+    let dx = (width - (initial.right-initial.left) as f64).abs()/w as f64;
+    let dy = (height - (initial.bottom-initial.top) as f64).abs()/h as f64;
+    let horizontal = matches!(edge,1|2) || (!matches!(edge,3|6) && dx>=dy);
+    let scale = if horizontal {width/w as f64} else {height/h as f64};
+    let (nw,nh) = scaled(w,h,scale.min(32767./w.max(h) as f64));
+    if matches!(edge,1|4|7) {r.left=r.right-nw} else {r.right=r.left+nw}
+    if matches!(edge,3..=5) {r.top=r.bottom-nh} else {r.bottom=r.top+nh}
+}
+
+#[test]
+fn ratio_and_corner_anchor() {
+    let start=RECT{left:-400,top:0,right:-200,bottom:100};
+    for edge in 1..=8 {
+        let mut r=RECT{left:-500,top:-10,..start};
+        constrain(&mut r,edge,200,100,start);
+        assert_eq!(r.right-r.left,2*(r.bottom-r.top));
+        if edge==4 {assert_eq!((r.right,r.bottom),(-200,100));}
+    }
+}
+
 unsafe fn border(hwnd: HWND, lp: LPARAM) -> u32 {
     let mut r = RECT::default();
     if GetWindowRect(hwnd, &mut r).is_err() {
@@ -563,6 +590,10 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         PICTURES.with(|m| m.borrow_mut().remove(&(hwnd.0 as usize)));
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    // The entire client area is artwork. Do not let Windows paint a sizing
+    // frame on reactivation of this WS_THICKFRAME popup.
+    if msg == WM_NCACTIVATE { return LRESULT(1); }
+    if msg == WM_NCPAINT { return LRESULT(0); }
     if msg == WM_NCCALCSIZE {
         return LRESULT(0);
     }
@@ -596,6 +627,14 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             let _ = EndPaint(hwnd, &ps);
+        }
+        WM_ENTERSIZEMOVE => {
+            let mut r=RECT::default();
+            if GetWindowRect(hwnd,&mut r).is_ok(){pin.sizing.set(r);}
+        }
+        WM_SIZING if lp.0!=0 && GetAsyncKeyState(VK_MENU.0 as i32)>=0 => {
+            constrain(&mut *(lp.0 as *mut RECT),wp.0 as u32,pin.data.width,pin.data.height,pin.sizing.get());
+            return LRESULT(1);
         }
         WM_NCHITTEST => return LRESULT(border(hwnd, lp) as isize),
         WM_LBUTTONDOWN => {
@@ -746,6 +785,7 @@ pub(crate) fn create(
             };
             let pin = Rc::new(Picture {
                 paper:Cell::new(HWND::default()),
+                sizing:Cell::new(RECT::default()),
                 data,
                 image,
                 dock,
@@ -883,6 +923,38 @@ mod tests {
             SelectObject(dc, old);
             DeleteObject(bm).ok()?;
             DeleteDC(dc).ok()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_activation_and_outer_hit_testing() -> Result<()> {
+        let hwnd = create(Arc::new(fixture(320,180)),Some((-30100,-30200)),false, |_| false)?;
+        unsafe {
+            let pin = lookup(hwnd).unwrap();
+            let rim = super::super::paper::create(hwnd, Some(&pin.data));
+            pin.paper.set(rim);
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r)?;
+            for active in [0,1,0,1] {
+                assert_eq!(SendMessageW(hwnd, WM_NCACTIVATE, WPARAM(active), LPARAM(0)).0, 1);
+                assert_eq!(SendMessageW(hwnd, WM_NCPAINT, WPARAM(1), LPARAM(0)).0, 0);
+                let mut client = RECT::default();
+                GetClientRect(hwnd, &mut client)?;
+                assert_eq!((client.right, client.bottom), (320, 180));
+            }
+            for (offset, expected) in [(-12, HTCAPTION), (-23, HTTOP)] {
+                let point = (r.left + 100) as u16 as usize
+                    | (((r.top + offset) as u16 as usize) << 16);
+                assert_eq!(SendMessageW(rim, WM_NCHITTEST, WPARAM(0), LPARAM(point as isize)).0,
+                    expected as isize);
+            }
+            for transparent in [true, false] {
+                pin.ghost(transparent);
+                let style = GetWindowLongW(rim, GWL_EXSTYLE) as u32;
+                assert_eq!(style & WS_EX_TRANSPARENT.0 != 0, transparent);
+            }
+            DestroyWindow(hwnd)?;
         }
         Ok(())
     }

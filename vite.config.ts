@@ -70,6 +70,7 @@ export default defineConfig({
         gif_frame: resolve(process.cwd(), "gif_frame.html"),
         gif_hud: resolve(process.cwd(), "gif_hud.html"),
         staged: resolve(process.cwd(), "staged.html"),
+        matting: resolve(process.cwd(),"matting.html"),
         text_float: resolve(process.cwd(), "text_float.html"),
       },
     },

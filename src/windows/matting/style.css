@@ -1,0 +1,29 @@
+.cut{display:flex;flex-direction:column;height:100vh;overflow:hidden;border-radius:16px;border:1px solid #8886;background:linear-gradient(150deg,#ffffff0d,transparent 40%),#232427fa;color:#eee;font-size:13px;--accent:#39baff;--line:#8884}
+[data-theme=light] .cut{background:#f8f9fbfc;color:#26282a;--accent:#0078ba}
+.cut header,.cut section,.cut footer,.cut button,.cut label{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.cut header,.cut section,.cut footer{padding:6px 12px;min-height:42px}
+.cut header>svg,.cut section>svg{color:var(--accent)}
+.cut span{flex:1;align-self:stretch}
+.cut button{border-radius:9px;justify-content:center;padding:0 9px;height:31px;font-weight:500;transition:background .14s}
+.cut button:hover:not(:disabled){background:#8883}
+.cut button:disabled{opacity:.38}
+.cut button[aria-pressed=true]{background:#159ee626;color:var(--accent)}
+.cut button.primary{background:linear-gradient(#159ada,#007bbf);color:white;border:1px solid #87dbff70;box-shadow:inset 0 1px #ffffff35;padding:0 14px}
+.cut button.primary:hover:not(:disabled){background:#079be1}
+.cut svg{width:16px;height:16px}
+.cut .stage{flex:1;min-height:0;display:grid;place-items:center;position:relative;overflow:hidden;background:#0002;border-block:1px solid var(--line);touch-action:none}
+.cut canvas{position:absolute;max-width:none;max-height:none;box-shadow:0 2px 12px #0002}
+.cut .checks{background:repeating-conic-gradient(#acafb3 0 25%,#d8dbde 0 50%) 0/16px 16px}
+.cut output{pointer-events:none;position:absolute;bottom:10px;max-width:90%;padding:5px 12px;border-radius:10px;background:#18191ce8;color:white;overflow-wrap:anywhere}
+.cut .colors{padding-block:3px;gap:10px}
+.cut .colors button[aria-pressed],.cut input[type=color]{width:18px;height:18px;border-radius:100%;padding:0;border:1px solid #8886;overflow:hidden;cursor:pointer}
+.cut .colors button[aria-pressed=true]{outline:2px solid var(--accent);outline-offset:2px}
+.cut input::-webkit-color-swatch-wrapper{padding:0}
+.cut input::-webkit-color-swatch{border:0}
+.cut footer{border-top:1px solid var(--line);padding-block:10px}
+.cut input{accent-color:var(--accent);cursor:pointer}
+.cut input[type=range]{flex:1;min-width:38px;height:4px;margin-inline:6px}
+.cut label{margin-inline:8px}
+.cut small{opacity:.7;font-variant-numeric:tabular-nums}
+@media(max-width:540px){.cut button,.cut button.primary{padding:0 6px}.cut footer,.cut section{gap:4px;padding-inline:7px}.cut label{margin-inline:4px}}
+.cut .brush-ring{position:absolute;visibility:hidden;transform:translate(-50%,-50%);border:1px solid white;box-shadow:0 0 0 1px #151515b0;pointer-events:none;border-radius:50%}

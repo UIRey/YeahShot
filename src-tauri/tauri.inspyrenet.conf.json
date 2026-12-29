@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/models/": "resources/models/",
+      "resources/ECDICT-LICENSE.txt": "resources/ECDICT-LICENSE.txt",
+      "resources/MATTING-NOTICES.txt": "resources/MATTING-NOTICES.txt",
+      "target/matting-dist/inspyrenet-768.onnx": "resources/models/inspyrenet-768.onnx",
+      "target/matting-dist/DirectML.dll": "DirectML.dll"
+    },
+    "windows": { "nsis": { "compression": "zlib" } }
+  }
+}

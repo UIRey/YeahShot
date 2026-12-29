@@ -1,4 +1,4 @@
-﻿// Run after "npm run tauri -- bundle -b nsis". Only dummy files in a private fixture.
+// Run after "npm run tauri -- bundle -b nsis". Only dummy files in a private fixture.
 // No app shutdown, registry writes, shortcuts, runtime bootstrapper or real uninstaller.
 const fs = require("node:fs"),
   path = require("node:path"),
@@ -17,6 +17,7 @@ const read = (p) =>
 const write = (p, s) => fs.writeFileSync(path.join(tmp, p), s);
 const testExe = path.join(tmp, "probe.exe");
 let source = read(path.join(root, "installer.nsi"));
+const bundleVersion = source.match(/^!define VERSION "([^"]+)"/m)[1];
 const ux = read("src-tauri/installer/experience.nsh");
 source = source
   .replace(/!include .*experience\.nsh"/, () => ux)
@@ -115,10 +116,14 @@ try {
     ["2.12.0", "/S", "立即更新"],
     ["2.12.1", "/S", "立即更新"],
     ["2.12.2", "/S", "立即更新"],
-    [require("../package.json").version, "/S", "修复安装"],
+    ...(bundleVersion.startsWith("2.13.0") ? [["2.12.3","/S","立即更新"]] : []),
+    ...(bundleVersion==="2.13.0-2" ? [["2.13.0-1","/S","立即更新"]] : []),
+    ...(bundleVersion==="2.13.0-3" ? [["2.13.0-2","/S","立即更新"]] : []),
+    ...(bundleVersion==="2.13.0-4" ? [["2.13.0-3","/S","立即更新"]] : []),
+    [bundleVersion, "/S", "修复安装"],
     ["2.11.1", "/P", "立即更新"],
-    [require("../package.json").version, "/UPDATE /S", "修复安装"],
-    ["2.13.0", "/S", "blocked"],
+    [bundleVersion, "/UPDATE /S", "修复安装"],
+    ["99.0.0", "/S", "blocked"],
     ["2.11.1", "/UPDATE /S", "立即更新"],
     ["2.11.1", "/S", "blocked"],
   ]) {

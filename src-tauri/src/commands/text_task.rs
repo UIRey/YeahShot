@@ -17,7 +17,7 @@ fn clamp_logical_size(w: u32, h: u32) -> (u32, u32) {
     (w.clamp(360, 1100), h.clamp(320, 920))
 }
 
-fn resolve_physical_rect(
+pub(super) fn resolve_physical_rect(
     req_w: u32,
     req_h: u32,
     anchor_x: Option<i32>,

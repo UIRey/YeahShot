@@ -1,4 +1,4 @@
-﻿// Synthetic RGBA round-trip through the actual export and WebView pin.
+// Synthetic RGBA round-trip through the actual export and WebView pin.
 const fs = require("node:fs"),
   path = require("node:path"),
   assert = require("node:assert/strict");
@@ -15,7 +15,11 @@ const invoke=async()=>meta
 let yOffset=100, onMoved=()=>{}
 const currentMonitor=async()=>({workArea:{position:{x:0,y:0},size:{width:1920,height:1080}}})
 const subscribe=async()=>()=>{}
-const getCurrentWebviewWindow=()=>({onMoved:async cb=>{onMoved=cb;return ()=>{}},onResized:subscribe,outerPosition:async()=>({x:100,y:yOffset})})
+window.onunhandledrejection=e=>document.title="failure "+e.reason
+let pinSize,dragCount=0
+class PhysicalSize { constructor(width,height){this.width=width;this.height=height} }
+class PhysicalPosition { constructor(x,y){this.x=x;this.y=y} }
+const getCurrentWebviewWindow=()=>({setSize:async s=>{pinSize=s},setPosition:async()=>{},startDragging:async()=>{dragCount++},onMoved:async cb=>{onMoved=cb;return ()=>{}},onResized:subscribe,outerPosition:async()=>({x:100,y:yOffset})})
 const fetch=async()=>{
  const w=meta.width,h=meta.height
  const c=document.createElement('canvas')
@@ -38,6 +42,7 @@ setTimeout(async()=>{
  if(!c)return
  const box=c.getBoundingClientRect(),style=getComputedStyle(c.parentElement)
  const ctx=c.getContext('2d')
+ const initialRadius=style.borderRadius
  const alpha=(x,y)=>ctx.getImageData(x,y,1,1).data[3]
  document.title=JSON.stringify([innerWidth,innerHeight,box.toJSON(),style.borderRadius,alpha(0,0),alpha(280,150)])
  const buttons=['关闭贴图','开启鼠标穿透'].map(title=>document.querySelector('[title^="'+title+'"]'))
@@ -54,8 +59,24 @@ setTimeout(async()=>{
  }
  const edge=document.querySelector(".ys-mat clipPath rect")
  if(+edge.getAttribute("rx")!==33.5||!document.querySelector(".ys-mat image"))throw Error("missing rounded glass")
+ if(location.hash!=="#preview"){
+   document.elementFromPoint(box.left+140,box.top-10).dispatchEvent(new MouseEvent("mousedown",{bubbles:true,button:0}))
+   if(dragCount!==1)throw Error("header drag")
+   const target=document.elementFromPoint(box.right+3,box.top+100)
+   if(target.dataset.edge!=="e")throw Error("outer edge unreachable")
+   target.setPointerCapture=()=>{}
+   target.hasPointerCapture=()=>true
+   const move=(name,x,altKey=false)=>target.dispatchEvent(new PointerEvent(name,{bubbles:true,button:0,screenX:x,screenY:100,altKey}))
+   move("pointerdown",200)
+   move("pointermove",144)
+   await new Promise(r=>setTimeout(r,100))
+   if(pinSize.width!==552||pinSize.height!==390)throw Error("ratio "+JSON.stringify(pinSize))
+   move("pointermove",144,true)
+   await new Promise(r=>setTimeout(r,100))
+   if(pinSize.width!==552||pinSize.height!==420)throw Error("alt resize")
+ }
  if(box.width===560 && box.height===300 && box.left===24 && box.top===74 &&
- style.borderRadius==='28px' && getComputedStyle(document.querySelector('.ys-mat')).filter!=='none' && document.querySelector('.ys-tack').getBoundingClientRect().bottom<=box.top && alpha(0,0)===0 && alpha(280,150)===255) document.title="passed"
+ initialRadius==='28px' && getComputedStyle(document.querySelector('.ys-mat')).filter!=='none' && document.querySelector('.ys-tack').getBoundingClientRect().bottom<=box.top && alpha(0,0)===0 && alpha(280,150)===255) document.title="passed"
 },1100)
 `;
 try {
