@@ -359,9 +359,13 @@ impl Canvas {
         }
         let logo = bitmap(
             &rt,
-            image::load_from_memory(include_bytes!("../../icons/128x128.png"))
-                .expect("bundled icon")
-                .into_rgba8(),
+            image::load_from_memory(if light {
+                include_bytes!("../../icons/128x128-light.png")
+            } else {
+                include_bytes!("../../icons/128x128.png")
+            })
+            .expect("bundled icon")
+            .into_rgba8(),
         )?;
         let glass = bg.and_then(|b| bitmap(&rt, image::imageops::blur(&b, 5. * scale)).ok());
         Ok(Self {

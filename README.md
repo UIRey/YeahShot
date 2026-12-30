@@ -13,7 +13,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/UIRey/YeahShot/releases)
 [![Built with Tauri 2](https://img.shields.io/badge/Tauri-2.x%20%2B%20Rust-24C8D8?logo=tauri)](https://tauri.app/)
-[![Version](https://img.shields.io/badge/Version-v2.13.3-brightgreen)](https://github.com/UIRey/YeahShot/releases)
+[![Version](https://img.shields.io/badge/Version-v2.13.4-brightgreen)](https://github.com/UIRey/YeahShot/releases)
 
 **简体中文** | [English](README.en.md)
 
@@ -40,7 +40,7 @@
 | 核心功能 | 直观体验与使用场景 |
 | :--- | :--- |
 | **二维全景截图 + 实时预览** | 大地图、宽表格、设计画布都能上下左右自由拖着拼，边拼边看实时预览小地图 |
-| **截图抠图** | 截图框选或在画板选中一张图片后点击抠图，可按颜色去背景或智能识别主体，支持手动修补和透明 PNG。智能抠图首次使用时下载或导入 [InSPyReNet](https://github.com/plemeri/InSPyReNet)，之后可离线处理。 |
+| **截图抠图** | 截图框选或在画板选中一张图片后点击抠图，可按颜色去背景或智能识别主体，支持手动修补和透明 PNG。轻量版首次使用智能抠图时下载或导入 [InSPyReNet](https://github.com/plemeri/InSPyReNet)，之后可离线处理。 |
 | **滚动截图** | 长网页、聊天记录、文档列表边滚动边自动拼接成一张完整长图 |
 | **水滴大爆炸 + 双语联动** | 文字一键拆成独立词块，点选或滑选即可双语互相高亮、复制、搜索或查看语境解释 |
 | **无界标注** | 选区太小也不怕，箭头和文字直接拉到框外，自动补柔和留白并扩大导出范围，不挡原图 |
@@ -113,6 +113,10 @@
 ---
 
 ## 📦 下载与安装
+
+- **轻量安装版** `YeahShot_2.13.4_x64-setup.exe`，包含基础文字识别，其他模型按需下载。
+- **离线安装版** `YeahShot_2.13.4_x64-offline-setup.exe`，包含 InSPyReNet、三档文字识别模型及 WebView2 离线安装程序。在线翻译服务仍需联网。
+- **便携版** `YeahShot_2.13.4_x64-portable.zip`，完整解压后运行，模型与轻量安装版相同。
 
 | 渠道 | 说明 | 链接 |
 | :--- | :--- | :--- |

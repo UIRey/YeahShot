@@ -64,7 +64,10 @@ const click=label=>{const btn=[...document.querySelectorAll("button")].find(b=>b
  // The unified workspace replaced the old workbench launcher.
  for(const mode of ["浅色","深色","自动"]){
    click(mode);await wait()
-   check(window.lastLight===(document.documentElement.dataset.theme==='light'),'caption theme')
+   const isLight=document.documentElement.dataset.theme==='light'
+   check(window.lastLight===isLight,'caption theme')
+   check(getComputedStyle(document.querySelector('.ys-logo-light')).display===(isLight?'block':'none'),'light logo visibility')
+   check(getComputedStyle(document.querySelector('.ys-logo-dark')).display===(isLight?'none':'block'),'dark logo visibility')
    check(localStorage.getItem('yeahshot.appearance')===({"浅色":"light","深色":"dark","自动":"auto"})[mode],'theme saved')
    check(document.documentElement.dataset.theme===(mode==="浅色"||mode==="自动"&&matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"),mode)
  }
@@ -115,10 +118,17 @@ try {
   const src = fs
     .readFileSync("src/windows/settings/SettingsApp.tsx", "utf8")
     .replace(
-      /new URL\([^)]*128x128.png[^)]*\).href/,
+      /new URL\([^)]*128x128\.png[^)]*\)\.href/,
       JSON.stringify(
         "data:image/png;base64," +
           fs.readFileSync("src-tauri/icons/128x128.png").toString("base64"),
+      ),
+    )
+    .replace(
+      /new URL\([^)]*128x128-light\.png[^)]*\)\.href/,
+      JSON.stringify(
+        "data:image/png;base64," +
+          fs.readFileSync("src-tauri/icons/128x128-light.png").toString("base64"),
       ),
     );
   const demo = "data:image/svg+xml;base64,"+Buffer.from('<svg width="500" height="175" viewBox="0 0 500 175" xmlns="http://www.w3.org/2000/svg"><rect width="500" height="175" fill="#143f54"/><circle cx="380" cy="60" r="33" fill="#ffc38a"/><path d="M0 132L145 42L377 175H0" fill="#328582"/><path d="M90 175L298 75L500 165V175Z" fill="#6fd7bc"/><path d="M245 175L500 112V175Z" fill="#237768"/></svg>').toString('base64')

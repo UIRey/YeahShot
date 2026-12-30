@@ -163,49 +163,11 @@ pub async fn install(
         build_client(Some((&eff_proxy, &no_proxy))).ok()
     };
 
-    // Domestic CDN (ModelScope) tries direct first (immune to stale proxies) with
-    // in-place resume retries; if a proxy is configured, retry ModelScope via proxy
-    // as well for corporate networks before falling back to overseas mirrors.
-    let mut sources = vec![SourceSpec {
-        url: MODELSCOPE_URL,
-        packed: false,
-        use_proxy: false,
-        retries: 3,
-    }];
-    if proxy_client.is_some() {
-        sources.push(SourceSpec {
-            url: MODELSCOPE_URL,
-            packed: false,
-            use_proxy: true,
-            retries: 1,
-        });
-    }
-    sources.extend([
-        SourceSpec {
-            url: HUGGINGFACE_URL,
-            packed: false,
-            use_proxy: proxy_client.is_some(),
-            retries: 2,
-        },
-        SourceSpec {
-            url: GITHUB_ONNX_URL,
-            packed: false,
-            use_proxy: proxy_client.is_some(),
-            retries: 2,
-        },
-        SourceSpec {
-            url: URL,
-            packed: true,
-            use_proxy: proxy_client.is_some(),
-            retries: 1,
-        },
-    ]);
-
     download(
         &direct_client,
         proxy_client.as_ref(),
         &dest,
-        sources,
+        sources_for(proxy_client.is_some()),
         &cancel,
         |progress| {
             super::super::source(win, session)?;
@@ -216,6 +178,44 @@ pub async fn install(
         },
     )
     .await
+}
+
+fn sources_for(has_proxy: bool) -> Vec<SourceSpec<'static>> {
+    let mut sources = vec![SourceSpec {
+        url: MODELSCOPE_URL,
+        packed: false,
+        use_proxy: false,
+        retries: 3,
+    }];
+    if has_proxy {
+        sources.push(SourceSpec {
+            url: MODELSCOPE_URL,
+            packed: false,
+            use_proxy: true,
+            retries: 1,
+        });
+    }
+    // A configured but unavailable proxy must not disable direct overseas mirrors.
+    for use_proxy in [true, false] {
+        if use_proxy && !has_proxy {
+            continue;
+        }
+        for url in [HUGGINGFACE_URL, GITHUB_ONNX_URL] {
+            sources.push(SourceSpec {
+                url,
+                packed: false,
+                use_proxy,
+                retries: 2,
+            });
+        }
+    }
+    sources.push(SourceSpec {
+        url: URL,
+        packed: true,
+        use_proxy: has_proxy,
+        retries: 1,
+    });
+    sources
 }
 
 async fn download<'a>(
@@ -288,7 +288,8 @@ async fn download<'a>(
                         .send() => r,
                 };
                 let Ok(mut r) = send_res else {
-                    continue;
+                    // Connection failures without any bytes should not block the next route.
+                    break;
                 };
                 let status = r.status();
                 if status.is_client_error()
@@ -296,6 +297,13 @@ async fn download<'a>(
                     && status != reqwest::StatusCode::TOO_MANY_REQUESTS
                 {
                     // Hard 4xx (e.g. 403/404): switch mirror immediately instead of retrying.
+                    break;
+                }
+                if r.headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"))
+                {
                     break;
                 }
                 if !spec.packed
@@ -335,8 +343,7 @@ async fn download<'a>(
                     if chunk.len() as u64 > len - offset {
                         break;
                     }
-                    file.write_all(&chunk)
-                        .map_err(|_| "请检查磁盘剩余空间")?;
+                    file.write_all(&chunk).map_err(|_| "请检查磁盘剩余空间")?;
                     offset += chunk.len() as u64;
                     let percent = ((offset * 98) / len).min(98) as u8;
                     if last_percent != Some(percent)
@@ -352,7 +359,7 @@ async fn download<'a>(
                         }))?;
                     }
                 }
-                let _ = file.flush();
+                file.flush().map_err(|_| "无法写入模型，请检查磁盘空间")?;
             }
 
             if offset == len {
@@ -367,20 +374,35 @@ async fn download<'a>(
                 let packed = spec.packed;
                 let result = tauri::async_runtime::spawn_blocking(move || {
                     if packed {
-                        return commit(&src, true, &dst);
+                        return commit(&src, true, &dst).map(|_| true);
                     }
                     if !MODEL.valid(&src) {
-                        return Err("模型校验失败，请重新下载".into());
+                        fs::remove_file(&src).map_err(|_| "无法清理损坏的下载文件")?;
+                        return Ok(false);
                     }
-                    fs::rename(&src, &dst).map_err(|_| "无法保存模型文件".to_string())
+                    fs::rename(&src, &dst)
+                        .map_err(|_| "无法保存模型，请检查目录权限".to_string())?;
+                    Ok(true)
                 })
                 .await
                 .map_err(|_| "安装中断")?;
-                let _ = fs::remove_file(&part);
-                if result.is_ok() || spec.packed {
+                if spec.packed && result.is_err() {
+                    let _ = fs::remove_file(&part);
+                }
+                if result? {
                     let _ = fs::remove_file(dest.with_extension("onnx.part"));
                     let _ = fs::remove_file(dest.with_extension("deflate.part"));
-                    return result;
+                    return Ok(());
+                }
+                // A stale partial file must not cost us the only reachable mirror.
+                update(Some(MattingProgress {
+                    percent: 0,
+                    downloaded: 0,
+                    total: len,
+                    verifying: false,
+                }))?;
+                if start_offset > 0 {
+                    continue;
                 }
                 break;
             }
@@ -400,6 +422,65 @@ mod tests {
     use super::*;
     use std::io::BufRead;
     use std::net::TcpListener;
+
+    #[test]
+    fn stale_proxy_leaves_direct_overseas_routes() {
+        for proxy in [false, true] {
+            let routes = sources_for(proxy);
+            for url in [MODELSCOPE_URL, HUGGINGFACE_URL, GITHUB_ONNX_URL] {
+                assert!(routes.iter().any(|s| s.url == url && !s.use_proxy));
+                assert_eq!(routes.iter().any(|s| s.url == url && s.use_proxy), proxy);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "downloads a full model to a new test directory"]
+    fn live_model_download() {
+        let dir = std::path::PathBuf::from(std::env::var_os("YS_MODEL_TEST_DIR").unwrap());
+        fs::create_dir(&dir).unwrap();
+        let dest = dir.join(MODEL.file);
+        let url = match std::env::var("YS_MODEL_TEST_SOURCE").as_deref() {
+            Ok("hf") => HUGGINGFACE_URL,
+            Ok("gh") => GITHUB_ONNX_URL,
+            Ok("ms") => MODELSCOPE_URL,
+            _ => panic!("choose ms, hf or gh"),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let proxy = std::env::var("YS_MODEL_TEST_PROXY").unwrap_or_default();
+                let client = build_client(Some((&proxy, ""))).unwrap();
+                let spec = SourceSpec {
+                    url,
+                    packed: false,
+                    use_proxy: false,
+                    retries: 2,
+                };
+                let mut last = 0;
+                download(
+                    &client,
+                    None,
+                    &dest,
+                    [spec],
+                    &CancellationToken::new(),
+                    |p| {
+                        if let Some(p) = p {
+                            if p.percent >= last + 10 || p.verifying {
+                                last = p.percent;
+                                eprintln!("{} {}", p.percent, p.downloaded);
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(MODEL.valid(&dest));
+            });
+    }
 
     #[test]
     fn interrupted_download_resumes_on_next_mirror() {
@@ -436,19 +517,15 @@ mod tests {
             .block_on(async {
                 let client = build_client(None).unwrap();
                 let cancel = CancellationToken::new();
-                let sources = [
-                    SourceSpec {
-                        url: url.as_str(),
-                        packed: false,
-                        use_proxy: false,
-                        retries: 2,
-                    },
-                ];
-                assert!(
-                    download(&client, None, &dest, sources, &cancel, |_| Ok(()))
-                        .await
-                        .is_err()
-                );
+                let sources = [SourceSpec {
+                    url: url.as_str(),
+                    packed: false,
+                    use_proxy: false,
+                    retries: 2,
+                }];
+                assert!(download(&client, None, &dest, sources, &cancel, |_| Ok(()))
+                    .await
+                    .is_err());
             });
         worker.join().unwrap();
         assert_eq!(fs::read(&part).unwrap(), b"abcdefghi");

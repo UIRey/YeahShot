@@ -4,18 +4,24 @@ const fs = require("fs"),
   assert = require("node:assert/strict");
 const d = fs.mkdtempSync(path.join(require("os").tmpdir(), "ys-settings-"));
 const logo = fs.readFileSync("src-tauri/icons/128x128.png").toString("base64");
+const logoLight = fs.readFileSync("src-tauri/icons/128x128-light.png").toString("base64");
 const src = fs
   .readFileSync("src/windows/settings/SettingsApp.tsx", "utf8")
   .replace(/import .*?from ["']@tauri-apps.*$/gm, "")
   .replace(
-    /new URL\(".*?128x128.png".*?\).href/,
+    /new URL\(".*?128x128\.png".*?\)\.href/,
     JSON.stringify("data:image/png;base64," + logo),
+  )
+  .replace(
+    /new URL\(".*?128x128-light\.png".*?\)\.href/,
+    JSON.stringify("data:image/png;base64," + logoLight),
   )
   .replace(/import .*?WorkbenchPanel.*$/m, "const WorkbenchPanel=()=>null");
 const harness = `
 import {createRoot} from 'react-dom/client'
 let tab='model',events={},writes=[],fail=false
 const listen=async(key,handler)=>{events[key]=handler;return ()=>{}}
+const getCurrentWindow=()=>({isMaximized:async()=>false,onResized:async()=>()=>{}})
 const wait=ms=>new Promise(r=>setTimeout(r,ms))
 let saved={providerId:'builtin_free',vlmProviderId:'',hotkeys:{},targetLang:'auto',modelProfiles:[],proxyUrl:'',promptTemplateId:'general',ocrTier:'fast'}
 async function invoke(cmd,a){

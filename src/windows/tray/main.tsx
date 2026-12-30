@@ -98,7 +98,8 @@ function TrayMenuApp() {
   return (
     <main ref={body} className="ys-hud-shell tray-card flex flex-col gap-2 p-2.5 text-xs text-slate-100 [&_button]:rounded-[10px] [&_button:hover]:bg-white/10 [&_button]:outline-none [&_button:focus-visible]:ring-2 [&_button:focus-visible]:ring-sky-400/70">
       <header className="flex items-center gap-[9px] mt-0.5 mb-0.5">
-        <img src={new URL("../../../src-tauri/icons/128x128.png",import.meta.url).href} alt="" className="size-[34px]"/>
+        <img src={new URL("../../../src-tauri/icons/128x128.png",import.meta.url).href} alt="" className="ys-logo-dark size-[34px]"/>
+        <img src={new URL("../../../src-tauri/icons/128x128-light.png",import.meta.url).href} alt="" className="ys-logo-light size-[34px]"/>
         <div className="flex-1"><strong className="text-[15px] font-semibold leading-5">YeahShot</strong>
           <div className="text-slate-300 text-[11px] whitespace-nowrap">{s.private?"无痕模式 · 不留记录":"就绪"}</div>
         </div>

@@ -211,9 +211,14 @@ export function MattingEditor({ session, onClose, onPin, onDone, counter }: Edit
             paint();
           } catch (e) {
             if (!cancelled) {
-              say(String(e));
+              const needsModel = !!params.smart && String(e) === "MODEL_INVALID";
+              if (needsModel) {
+                ready(value => value & ~2);
+                cached.current.clear();
+              }
+              say(needsModel ? "模型缺失或损坏，请重新下载或导入" : String(e));
               setParams(applied.current);
-              ask(false);
+              ask(needsModel);
               paint(!applied.current);
             }
           } finally {
@@ -670,6 +675,7 @@ export function MattingEditor({ session, onClose, onPin, onDone, counter }: Edit
             className={bg ? "" : "checks"}
             style={{ backgroundColor: bg }}
           />
+          {busy && params?.smart && <div aria-hidden className="cutSweep"/>}
           {splitCompare && (
             <canvas
               ref={origCanvas}

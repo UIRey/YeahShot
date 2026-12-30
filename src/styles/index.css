@@ -440,6 +440,8 @@ html[data-theme=light] .ys-workspace.prism-shell-bg {
 html[data-theme=light] .ys-workspace [role=banner] { background-color: #fafbfc; background-image:var(--ys-light-bar) }
 html[data-theme=light] .ys-workspace [role=banner] button:hover:not([aria-label="关闭"]) { color: #17202c }
 html[data-theme=light] .ys-workspace [role=banner] button[aria-label="关闭"]:hover { color: white }
+html[data-theme=light] .ys-logo-dark,
+html:not([data-theme=light]) .ys-logo-light { display: none }
 /* Theme surfaces independently of whether they live in the workspace or a popup. */
 html[data-theme=light] :is(.ys-hud-shell, .ys-quick, .ys-image-preview) {
   background-color: #f8f9fa;
@@ -718,3 +720,27 @@ html[data-theme=light] .ys-stitch button.bg-black\/75:enabled:hover {background:
 html[data-theme=light] :is(.ys-settings,.ys-quick,.ys-hud-shell) button > .lucide-check:not(.glass-btn-sky *) {color:#00754a;stroke-width:2.6}
 html[data-theme=light] ::-webkit-scrollbar-thumb {background:#36485e47}
 html[data-theme=light] ::-webkit-scrollbar-thumb:hover {background:#36485e80}
+
+/* Size the toolbar against the visible board, including when a drawer is open. */
+[data-board-stage] { container: boardStage / inline-size; }
+.ys-board-tools { width:max-content; flex-wrap:nowrap; }
+.ys-board-tools > * { flex-shrink:0 }
+@container boardStage (max-width: 600px) {
+  .ys-board-tools { gap:2px; padding-inline:5px }
+  .ys-board-tools > button, .ys-board-tools > div > button { padding-inline:6px }
+}
+@container boardStage (max-width: 510px) {
+  .ys-board-tools > button, .ys-board-tools > div > button {
+    font-size:0; gap:0; width:34px; justify-content:center; padding:0;
+  }
+  .ys-board-tools > button > span, .ys-board-tools > div > button > span {
+    position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden;
+  }
+  .ys-board-tools > div > button > svg.lucide-chevron-down {width:10px}
+  .ys-board-tools > span:not(.w-px) {padding-inline:3px}
+}
+@container boardStage (max-width: 350px) {
+  .ys-board-tools {gap:0}
+  .ys-board-tools > button, .ys-board-tools > div > button {width:28px}
+  .ys-board-tools > span {display:none}
+}

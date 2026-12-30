@@ -17,6 +17,7 @@ import {
   ClipboardPaste,
   Columns2,
   Copy,
+  Crop,
   Download,
   ExternalLink,
   Eye,
@@ -836,14 +837,14 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     [flash],
   );
 
-  const [cutout,setCutout]=useState<{ids:string[],boardId:string,privateMode:boolean}|null>(null)
+  const [cutout,setCutout]=useState<{ids:string[],boardId:string,privateMode:boolean,crop:boolean}|null>(null)
   const closeCutout=useCallback(()=>setCutout(null),[])
-  const handleCutout = useCallback(async (id: string|string[]) => {
+  const handleCutout = useCallback(async (id: string|string[], crop = false) => {
     setContextMenu(null);setOpenMenu(null)
     const state=useBoardStore.getState()
     try{
       await persistNow()
-      setCutout({ids:Array.isArray(id)?id:[id],boardId:state.boardId,privateMode:state.incognito})
+      setCutout({crop,ids:Array.isArray(id)?id:[id],boardId:state.boardId,privateMode:state.incognito})
     }catch(err){flash(String(err))}
   },[persistNow,flash])
   const applyCutout=async(id:string,replace:boolean,selection:string[]=[id])=>{
@@ -2220,6 +2221,13 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                         <Languages size={13} className="text-sky-300" />
                         <span>翻译图片</span>
                       </button>
+                      {targetItem.kind === "image" && (!selectedIds.includes(targetItem.id) || selectedItems.length === 1) && (
+                        <button type="button" onClick={() => void handleCutout(targetItem.id, true)}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10">
+                          <Crop size={14} className="text-sky-300" />
+                          <span>裁剪</span>
+                        </button>
+                      )}
                       {targetItem.kind === "image" && (
                         <button type="button" onClick={() => void handleCutout(selectedItems.length > 1 && selectedIds.includes(targetItem.id) ? selectedItems.filter(i=>i.kind==="image").map(i=>i.id) : targetItem.id)}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10">
@@ -2311,7 +2319,17 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
           <div
             data-board-popover="true"
             onPointerDown={(e) => e.stopPropagation()}
-            className="ys-board-tools absolute bottom-11 left-1/2 z-30 flex flex-wrap justify-center max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-2xl border border-white/20 bg-slate-950/88 px-2 py-1.5 text-xs shadow-2xl backdrop-blur-xl [&>button]:shrink-0"
+            ref={bar => {
+              if (!bar) return;
+              for (const button of bar.querySelectorAll<HTMLButtonElement>(":scope > button, :scope > div > button")) {
+                const label = button.textContent?.trim();
+                if (label && (!button.title || button.dataset.autoTitle)) {
+                  button.title = label;
+                  button.dataset.autoTitle = "true";
+                }
+              }
+            }}
+            className="ys-board-tools absolute bottom-11 left-1/2 z-30 flex w-max flex-nowrap justify-center max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-2xl border border-white/20 bg-slate-950/88 px-2 py-1.5 text-xs shadow-2xl backdrop-blur-xl [&>button]:shrink-0"
           >
             {/* CASE 1: No Selection */}
             {selectedItems.length === 0 && (
@@ -2542,6 +2560,13 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                   <Languages size={14} className="text-sky-300" />
                   <span>翻译</span>
                 </button>
+                {singleSelected.kind === "image" && (
+                  <button type="button" onClick={() => void handleCutout(singleSelected.id, true)}
+                    className="flex h-8 items-center gap-1.5 rounded-xl px-2.5 text-slate-100 transition hover:bg-sky-500/20">
+                    <Crop size={14} className="text-sky-300" />
+                    <span>裁剪</span>
+                  </button>
+                )}
                 {singleSelected.kind === "image" && (
                   <button type="button" onClick={() => void handleCutout(singleSelected.id)}
                     className="flex h-8 items-center gap-1.5 rounded-xl px-2.5 text-slate-100 transition hover:bg-sky-500/20">

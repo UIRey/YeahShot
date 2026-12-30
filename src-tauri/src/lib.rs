@@ -493,6 +493,7 @@ pub fn run() {
             board::ocr_board_item,
             commands::matting::matting_board_item,
             commands::matting::matting_batch_item,
+            commands::matting::crop_board_image,
             commands::matting::matting_close,
             board::compose_board_collage,
             commands::cancel_translation,

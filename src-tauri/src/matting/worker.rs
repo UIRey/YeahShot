@@ -47,8 +47,19 @@ impl Model {
         downloaded
     }
     fn valid(self, p: &std::path::Path) -> bool {
-        p.metadata().is_ok_and(|m| m.len() == self.size)
-            && crate::ocr::models::sha256_file(p).is_ok_and(|v| v.eq_ignore_ascii_case(self.hash))
+        use sha2::{Digest, Sha256};
+        let Ok(mut file) = std::fs::File::open(p) else { return false };
+        if !file.metadata().is_ok_and(|m|m.len()==self.size) {return false;}
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hash.update(&buf[..n]),
+                Err(_) => return false,
+            }
+        }
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>() == self.hash
     }
 }
 pub fn installed() -> bool {
@@ -259,6 +270,9 @@ pub fn infer(
                 super::source(win, session)?;
                 cpu = true;
                 continue;
+            }
+            if !MODEL.valid(&MODEL.path()) {
+                return Err("MODEL_INVALID".into());
             }
             return Err("智能抠图未完成，请重试或改用颜色".into());
         }

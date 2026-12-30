@@ -159,6 +159,7 @@ window.__TAURI_INTERNALS__ = {
       return item.id
     }
     if(cmd==="matting_board_item")return "edit-"+calls.length
+    if(cmd==="crop_board_image")return boardItems[0].id
     if(cmd==="matting_source")return new Uint8Array([1,0,0,0,1,0,0,0,1,255,0,0,255]).buffer
     if(cmd==="matting_preview")return new Uint8Array([255,0,0,255]).buffer
     if (cmd === "plugin:dialog|save") return null;
@@ -620,7 +621,8 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   // 7. Open lazy Settings modal & QuickTranslate modal, verify Esc closes one layer
   findBtn("设置").click();
   await tick(180);
-  const settingsModalOpen = document.body.textContent.includes("默认目标语言");
+  const settingsModalOpen = document.body.textContent.includes("关于与反馈") &&
+    !!(findBtn("通用设置").compareDocumentPosition(findBtn("翻译与视觉")) & Node.DOCUMENT_POSITION_FOLLOWING);
   findBtn("通用设置").click();
   await tick(100);
   const about = [...document.querySelectorAll("summary")].find(el => el.textContent.includes("关于与反馈"));
@@ -631,7 +633,7 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   const feedbackCopied = calls.slice(contactsStart).filter(c => c.cmd === "copy_text").map(c => c.args.text);
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await tick(100);
-  const settingsClosedOnEsc = !document.body.textContent.includes("默认目标语言");
+  const settingsClosedOnEsc = !document.querySelector(".ys-settings");
 
   findBtn("快译").click();
   await tick(180);
@@ -867,6 +869,30 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   const card=document.querySelector('[data-board-item="view-after-export"]')
   card.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:510,clientY:400}))
   await tick(80)
+  const bar=document.querySelector(".ys-board-tools");
+  const toolbarStage=bar.closest("[data-board-stage]");
+  const priorStyle=toolbarStage.style.cssText;
+  for (const width of [360,480,540,890]) {
+    toolbarStage.style.cssText=priorStyle+";width:"+width+"px!important;max-width:"+width+"px!important";
+    if(bar.offsetHeight>55 || bar.scrollWidth>bar.clientWidth+1)throw Error("toolbar overflow "+width+" "+bar.scrollWidth+"/"+bar.clientWidth);
+  }
+  toolbarStage.style.cssText=priorStyle;
+  findBtn("裁剪").click();
+  await tick(140);
+  const photo=document.querySelector(".cropPhoto");
+  photo.querySelector("img").src="${IMG_HIST}";
+  await tick(160);
+  photo.setPointerCapture=()=>{};
+  const imageRect=photo.getBoundingClientRect();
+  const draw=(type,x,y)=>photo.dispatchEvent(new PointerEvent(type,{bubbles:true,clientX:imageRect.x+x,clientY:imageRect.y+y}));
+  draw("pointerdown",240,150);draw("pointermove",40,10);draw("pointerup",40,10);
+  await tick(60);
+  findBtn("应用裁剪").click();
+  await tick(120);
+  const crop=calls.find(c=>c.cmd==="crop_board_image")?.args;
+  if(!crop?.replace||crop.bounds.join()!=="40,10,200,140"||document.querySelector(".boardCutout"))throw Error("crop "+JSON.stringify(crop));
+  card.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:510,clientY:400}))
+  await tick(80)
   cutoutButtons().at(-1).click()
   await tick(300)
   const finish=document.querySelector('.cutFinish button[title="添加为新图"]')
@@ -897,6 +923,8 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
     await tick(100)
     await clickBatch("批量抠图")
     await tick(120)
+    const batch=document.querySelector("dialog.batchDialog");
+    if(batch.offsetWidth>600||batch.querySelectorAll(".batchTile img").length<2)throw Error("batch previews");
     await clickBatch("开始抠图")
     await tick(60)
     if(cancel)await clickBatch("停止")

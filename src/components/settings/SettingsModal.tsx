@@ -605,8 +605,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="flex items-center gap-2">
             {(
               [
-                ["model", "翻译与视觉", Cpu],
                 ["general", "通用设置", Keyboard],
+                ["model", "翻译与视觉", Cpu],
               ] as const
             ).map(([id, label, Icon]) => {
               const active = section === id;

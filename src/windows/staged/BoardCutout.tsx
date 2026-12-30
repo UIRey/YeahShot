@@ -1,23 +1,33 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { MattingEditor } from "../matting/MattingEditor";
+import { Check, CircleAlert, Loader2, Scissors, X, Pencil, ArrowRight } from "lucide-react";
+import BoardCrop from "./BoardCrop";
+import { getBoardMediaUrl } from "./BoardItemCard";
 import { useBoardStore } from "./boardStore";
 
 type Props = {
   ids: string[];
+  crop: boolean;
   boardId: string;
   privateMode: boolean;
   close: () => void;
   done: (id: string, replace: boolean, selection?: string[]) => Promise<void>;
 };
-export default function BoardCutout({ ids, boardId, privateMode, close, done }: Props) {
+export default function BoardCutout({ ids, crop, boardId, privateMode, close, done }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const [index, next] = useState(0);
   const [session, setSession] = useState("");
   const [error, setError] = useState("");
   const [mode, setMode] = useState<"choose" | "run" | "summary" | "edit">(ids.length > 1 ? "choose" : "edit");
   const [failures, setFailures] = useState<{id:string; message:string}[]>([]);
-  const [completed, setCompleted] = useState(0);
+  const [saving,setSaving] = useState(false);
+  const [outputs,setOutputs] = useState<Record<string,string>>({});
+  const activeTile = useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    if (mode === "run") activeTile.current?.scrollIntoView({block:"nearest"});
+  },[mode,index]);
+  const completed = Object.keys(outputs).length;
   const [stopping, setStopping] = useState(false);
   const stopped = useRef(false);
   const [items, setItems] = useState(ids);
@@ -51,12 +61,15 @@ export default function BoardCutout({ ids, boardId, privateMode, close, done }: 
         const key = await invoke<string>("matting_board_item", {id:item, boardId});
         activeSession.current = key;
         if (stopped.current) break;
-        saved.push(await invoke<string>("matting_batch_item", {session:key}));
+        const output = await invoke<string>("matting_batch_item", {session:key});
+        saved.push(output);
+        setOutputs(prev=>({...prev,[item]:output}));
         cursor.current = i + 1;
       } catch(e) {
         if (stopped.current) break;
         cursor.current = i + 1;
-        failed.push({id:item, message: "第 "+(i+1)+" 张 · "+String(e)});
+        failed.push({id:item, message: String(e)});
+        setFailures([...failed]);
       } finally {
         const key = activeSession.current;
         activeSession.current = "";
@@ -68,7 +81,7 @@ export default function BoardCutout({ ids, boardId, privateMode, close, done }: 
       catch(e) {setError("图片已保存，请重新打开画板刷新 · "+String(e));}
     }
     setFailures(failed);
-    setCompleted(saved.length);
+
     running.current = false;
     setMode("summary");
   }
@@ -98,7 +111,7 @@ export default function BoardCutout({ ids, boardId, privateMode, close, done }: 
         setSession(value);
       })
       .catch((e) => {
-        if (alive) setError(String(e));
+        if (alive) setError(crop && String(e).includes("图片过大") ? "裁剪支持 3200 万像素以内的图片" : String(e));
       });
     return () => {
       alive = false;
@@ -116,13 +129,13 @@ export default function BoardCutout({ ids, boardId, privateMode, close, done }: 
   }
   return (
     <dialog
-      className="boardCutout"
-      aria-label="画板抠图"
+      className={"boardCutout "+(mode !== "edit" ? "batchDialog" : !session ? "loadingDialog" : crop ? "cropDialog" : "")}
+      aria-label={crop?"裁剪图片":"画板抠图"}
       ref={ref}
       onCancel={(e) => {
         e.preventDefault();
         if (mode === "run") cancel();
-        else if (!session) close();
+        else if (!saving && (crop || !session)) close();
       }}
       onDrop={(e) => {
         e.stopPropagation();
@@ -130,33 +143,52 @@ export default function BoardCutout({ ids, boardId, privateMode, close, done }: 
       }}
     >
       {mode !== "edit" ? (
-        <div className="cut items-center justify-center gap-3">
-          {mode === "choose" ? <>
-            <strong>批量抠图 · {ids.length} 张</strong>
-            <small>{enough ? "保留原图，结果添加到画板" : "画板还可添加 "+free+" 张，请减少选择或逐张编辑"}</small>
-            <section>
+        <div className="cut batchPanel">
+          <div className="editTitle">
+            <Scissors size={17}/>
+            <strong>{mode==="choose"?"批量抠图":mode==="run"?(stopping?"正在停止…":"正在抠图"):remaining?"已停止":"处理完成"}</strong>
+            <span>{mode==="choose"?ids.length+" 张":mode==="run"?(index+1)+" / "+ids.length:"已添加 "+completed+" 张"}</span>
+            {mode!=="run" && <button aria-label="关闭" onClick={close}><X size={16}/></button>}
+          </div>
+          {mode==="run" && <progress className="batchProgress" value={completed+failures.length} max={ids.length}/>}
+          <div className="batchGrid">
+            {ids.map((key,i)=>{
+              const output = outputs[key];
+              const failure = failures.find(f=>f.id===key);
+              const active = mode==="run" && i===index && !failure && !output;
+              return <div key={key} ref={active?activeTile:null}
+                className={"batchTile "+(active?"working":failure?"failed":output?"finished":"")}>
+                <img loading="lazy" alt={"第 "+(i+1)+" 张"} src={getBoardMediaUrl(output||key,"low")}/>
+                {active && <div className="cutSweep"/>}
+                <span>{i+1}</span>
+                {active?<b><Loader2 className="animate-spin" size={15}/></b>:
+                  output?<b aria-label="已完成"><Check size={14}/></b>:
+                  failure?<b title={failure.message}><CircleAlert size={15}/></b>:null}
+              </div>
+            })}
+          </div>
+          <div className="batchInfo" role="status">
+            {error || (mode==="choose"?(enough?"保留原图，结果添加到画板":"画板还可添加 "+free+" 张，请减少选择或逐张编辑"):
+              mode==="run"?"已完成 "+completed+" 张"+(failures.length?" · 失败 "+failures.length+" 张":""):
+              [remaining?"剩余 "+remaining+" 张":"",failures.length?failures.length+" 张未完成":"",!enough?"画板空间不足":""].filter(Boolean).join(" · "))}
+          </div>
+          {mode==="summary" && failures.length>0 && <div className="batchErrors">
+            {failures.map(f=><div key={f.id}>第 {ids.indexOf(f.id)+1} 张 · {f.message}</div>)}
+          </div>}
+          <footer className="editActions">
+            {mode==="choose"?<>
               <button onClick={close}>取消</button>
-              <button onClick={()=>setMode("edit")}>逐张编辑</button>
-              <button className="primary" disabled={!enough} onClick={()=>void run()}>开始抠图</button>
-            </section>
-          </> : mode === "run" ? <>
-            <strong>{stopping ? "正在停止…" : "正在抠图"} · {index+1} / {ids.length}</strong>
-            <progress value={index} max={ids.length} style={{accentColor:"var(--accent)",width:"60%"}} />
-            <button disabled={stopping} onClick={cancel}>停止</button>
-          </> : <>
-            <strong>{stopping ? "已停止" : "处理完成"} · 已添加 {completed} 张</strong>
-            {error && <small>{error}</small>}
-            {remaining>0 && <small>剩余 {remaining} 张{!enough && " · 画板空间不足"}</small>}
-            <div style={{maxHeight:"40%",overflow:"auto"}}>
-              {failures.map(f=><div key={f.id}>{f.message}</div>)}
-            </div>
-            <section>
+              <button onClick={()=>setMode("edit")}><Pencil size={14}/>逐张编辑</button>
+              <button className="primary" disabled={!enough} onClick={()=>void run()}>开始抠图<ArrowRight size={14}/></button>
+            </>:mode==="run"?<button disabled={stopping} onClick={cancel}>停止</button>:<>
               {remaining>0 && enough && <button onClick={()=>void run()}>继续处理</button>}
               {failures.length>0 && <button onClick={()=>{setItems(failures.map(f=>f.id));next(0);setError("");setMode("edit")}}>编辑失败项</button>}
               <button className="primary" onClick={close}>返回画板</button>
-            </section>
-          </>}
+            </>}
+          </footer>
         </div>
+      ) : session && current && crop ? (
+        <BoardCrop id={id} session={session} done={done} close={close} saving={saving} setSaving={setSaving} full={!free}/>
       ) : session && current ? (
         <MattingEditor
           session={session}
@@ -169,10 +201,13 @@ export default function BoardCutout({ ids, boardId, privateMode, close, done }: 
           }}
         />
       ) : (
-        <div className="cut items-center justify-center gap-3">
-          {error || "正在读取原图…"}
-          <button onClick={close}>返回画板</button>
-          {error && index + 1 < items.length && <button onClick={advance}>跳过</button>}
+        <div className="cut items-center justify-center gap-3 p-5">
+          {error ? <CircleAlert size={20}/> : <Loader2 className="animate-spin" size={20}/>}
+          <span role="status">{error || "正在读取原图…"}</span>
+          <section>
+            <button onClick={close}>{error ? "返回画板" : "取消"}</button>
+            {error && index + 1 < items.length && <button onClick={advance}>跳过</button>}
+          </section>
         </div>
       )}
     </dialog>

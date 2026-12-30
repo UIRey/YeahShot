@@ -705,7 +705,12 @@ export const SettingsApp: React.FC = () => {
               <img
                 src={new URL("../../../src-tauri/icons/128x128.png", import.meta.url).href}
                 alt=""
-                className="pointer-events-none size-6 shrink-0"
+                className="ys-logo-dark pointer-events-none size-6 shrink-0"
+              />
+              <img
+                src={new URL("../../../src-tauri/icons/128x128-light.png", import.meta.url).href}
+                alt=""
+                className="ys-logo-light pointer-events-none size-6 shrink-0"
               />
               <span className="hidden text-xs font-semibold tracking-tight text-slate-100 lg:inline">YeahShot</span>
               <span className="h-3.5 w-px bg-white/15" />
@@ -926,7 +931,7 @@ export const SettingsApp: React.FC = () => {
                 onClick={() => {
                   startTransition(() => {
                     setQuickTranslateOpen(false);
-                    setSettingsSection((cur) => (cur ? null : "model"));
+                    setSettingsSection((cur) => (cur ? null : "general"));
                   });
                 }}
                 className={`flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium transition ${

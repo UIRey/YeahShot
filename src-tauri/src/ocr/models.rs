@@ -90,7 +90,7 @@ impl OcrTier {
     }
 
     pub fn is_bundled(self) -> bool {
-        matches!(self, Self::Fast)
+        matches!(self, Self::Fast) || bundled_tier_dir(self).is_some()
     }
 
     pub fn downloadable_files(self) -> &'static [ModelFileSpec] {
@@ -250,6 +250,39 @@ fn verify_file_fast(path: &Path, spec: &ModelFileSpec) -> bool {
     false
 }
 
+// Offline installers ship the optional tiers next to the executable. Never
+// write verification sidecars in the installation directory.
+fn bundled_tier_dir(tier: OcrTier) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::sync::OnceLock;
+    static SMALL: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static MEDIUM: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let slot = match tier {
+        OcrTier::Fast => return None,
+        OcrTier::Balanced => &SMALL,
+        OcrTier::Ultra => &MEDIUM,
+    };
+    slot.get_or_init(|| {
+        let dir = std::env::current_exe().ok()?.parent()?.join("resources/models");
+        for spec in tier.downloadable_files() {
+            let mut file = File::open(dir.join(spec.name)).ok()?;
+            if file.metadata().ok()?.len() != spec.size {
+                return None;
+            }
+            let mut hash = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf).ok()?;
+                if n == 0 { break; }
+                hash.update(&buf[..n]);
+            }
+            let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            if actual != spec.sha256 { return None; }
+        }
+        Some(dir)
+    }).clone()
+}
+
 pub fn resolve_tier_paths(tier: OcrTier) -> Result<ResolvedModelPaths, String> {
     match tier {
         OcrTier::Fast => {
@@ -264,8 +297,15 @@ pub fn resolve_tier_paths(tier: OcrTier) -> Result<ResolvedModelPaths, String> {
             })
         }
         OcrTier::Balanced | OcrTier::Ultra => {
-            let dir = downloaded_models_dir();
             let specs = tier.downloadable_files();
+            if let Some(dir) = bundled_tier_dir(tier) {
+                return Ok(ResolvedModelPaths {
+                    det: dir.join(specs[0].name),
+                    rec: dir.join(specs[1].name),
+                    dict: dir.join(specs[2].name),
+                });
+            }
+            let dir = downloaded_models_dir();
             for spec in specs {
                 let p = dir.join(spec.name);
                 if !verify_file_fast(&p, spec) {
@@ -304,7 +344,7 @@ fn tier_disk_bytes(tier: OcrTier) -> u64 {
             })
             .unwrap_or(0),
         OcrTier::Balanced | OcrTier::Ultra => {
-            let dir = downloaded_models_dir();
+            let dir = bundled_tier_dir(tier).unwrap_or_else(downloaded_models_dir);
             tier.downloadable_files()
                 .iter()
                 .filter_map(|spec| fs::metadata(dir.join(spec.name)).ok().map(|m| m.len()))
@@ -332,7 +372,7 @@ pub fn list_tier_statuses(active_tier: OcrTier) -> Vec<OcrTierStatusDto> {
 
 pub fn delete_downloaded_tier(tier: OcrTier) -> Result<(), String> {
     if tier.is_bundled() {
-        return Err("内置 PP-OCRv4 兜底模型不可删除".into());
+        return Err("内置识别模型不可删除".into());
     }
     let dir = downloaded_models_dir();
     let specs = tier.downloadable_files();

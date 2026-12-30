@@ -94,6 +94,7 @@ const listen=async()=>()=>{}
 let ranSmart=false, attempts=0, dragged=false, undone=false
 const save=async()=>"C:/test.png"
 const invoke=async(cmd,args,opts)=>{
+ if(cmd==="matting_preview"&&args.smart&&attempts===2)throw "MODEL_INVALID"
  if(cmd==="matting_preview"&&args.retry)throw Error("retry unavailable")
  if(cmd==="matting_preview"&&!args.smart){
     if(args.points.length>=2) {dragged=true; await new Promise(resolve=>setTimeout(resolve,100))}
@@ -134,6 +135,10 @@ setTimeout(()=>{
  if(location.hash==="#light"){
    setTimeout(()=>document.querySelector(".cutSub .primary").click(),120)
    setTimeout(()=>{if(!document.querySelector("output")?.textContent.includes("offline"))throw Error("missing retry");document.querySelector(".cutSub .primary").click()},245)
+   setTimeout(()=>{
+     if(!document.querySelector("output")?.textContent.includes("模型缺失或损坏")||!find("导入模型"))throw Error("missing model recovery")
+     document.querySelector(".cutSub .primary").click()
+   },425)
  }else {
    find("取色").click()
    setTimeout(()=>{
@@ -179,7 +184,7 @@ setTimeout(()=>{
     },100)
     },60)
  },100)
-},500)
+},700)
 },500)
 `
 esbuild.buildSync({stdin:{contents:harness+source,loader:"tsx",resolveDir:path.resolve("src/windows/matting")},bundle:true,jsx:"automatic",outfile:path.join(dir,"app.js")})

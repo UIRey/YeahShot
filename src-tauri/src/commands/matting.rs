@@ -480,6 +480,44 @@ fn commit_cutout(
     );
 }
 
+fn crop_pixels(img: &RgbaImage, [x, y, w, h]: [u32; 4]) -> Result<RgbaImage, String> {
+    if w == 0 || h == 0 || w > img.width() || h > img.height()
+        || x > img.width() - w || y > img.height() - h {
+        return Err("裁剪范围超出图片".into());
+    }
+    Ok(image::imageops::crop_imm(img, x, y, w, h).to_image())
+}
+
+#[test]
+fn board_crop_preserves_alpha_and_checks_bounds() {
+    let mut img = RgbaImage::new(6, 4);
+    img[(5, 3)] = image::Rgba([18, 32, 55, 107]);
+    let out = crop_pixels(&img, [3, 2, 3, 2]).unwrap();
+    assert_eq!(out.dimensions(), (3, 2));
+    assert_eq!(out[(2, 1)], img[(5, 3)]);
+    for invalid in [[0, 0, 0, 1], [0, 0, 1, 5], [u32::MAX, 0, 2, 1], [4, 2, 3, 1]] {
+        assert!(crop_pixels(&img, invalid).is_err());
+    }
+}
+
+#[tauri::command]
+pub async fn crop_board_image(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    session: String,
+    bounds: [u32; 4],
+    replace: bool,
+) -> Result<String, String> {
+    let s = source(&window, Some(&session))?;
+    if s.board.is_none() { return Err("请选择画板图片".into()); }
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = crop_pixels(&s.image, bounds)?;
+        let [x, y, w, h] = bounds;
+        let png = encode_rgba_to_png_bytes(img.as_raw(), w, h).ok_or("无法生成图片")?;
+        commit_cutout(&app, &s, replace, (x, y, w, h), png)
+    }).await.map_err(|_| "裁剪中断")?
+}
+
 #[tauri::command]
 pub async fn matting_batch_item(
     app: AppHandle,
@@ -527,7 +565,11 @@ pub async fn matting_batch_item(
             if !worker::installed() {
                 return Err("请先打开单张图片，下载或导入抠图模型".to_string());
             }
-            let mask = worker::infer(&window, Some(&session), src, false)?;
+            let mask = worker::infer(&window, Some(&session), src, false).map_err(|e| {
+                if e == "MODEL_INVALID" {
+                    "模型缺失或损坏，请先打开单张图片重新下载或导入".to_owned()
+                } else { e }
+            })?;
             if !mask.iter().any(|&a| a < 128) || !mask.iter().any(|&a| a >= 128) {
                 return Err("未找到主体".to_string());
             }
