@@ -1,6 +1,6 @@
 # Windows x64 轻量版
 
-v2.13.2 的安装版与便携版包含基础 OCR 和 DirectML。智能抠图使用 InSPyReNet-768，首次使用时可下载或导入。模型和许可说明见 [模型仓库](https://huggingface.co/ReyneX/YeahShot-Models)。
+v2.13.3 的安装版与便携版包含基础 OCR 和 DirectML。智能抠图使用 InSPyReNet-768，首次使用时可下载或导入。模型和许可说明见 [模型仓库](https://huggingface.co/ReyneX/YeahShot-Models)。
 
 在仓库根目录执行以下 PowerShell 命令。打包前请确保 resources/models 仅含基础 OCR 文件。
 

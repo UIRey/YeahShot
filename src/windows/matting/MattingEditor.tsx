@@ -24,6 +24,7 @@ import {
 import { Pixels } from "./pixels";
 
 type Point = [number, number];
+type DownloadState = { percent: number; downloaded: number; total: number; verifying: boolean };
 type Params = {
   smart?: boolean;
   retry?: boolean;
@@ -47,13 +48,14 @@ export function MattingEditor({ session, onClose, onPin, onDone, counter }: Edit
   const embedded = !!session;
   const requestClose = () => {
     if (!saving) {
+      if (dl) void invoke("cancel_matting_install", { session }).catch(() => {});
       if (embedded && edited) confirmDiscard(true);
       else onClose();
     }
   };
   const [available, ready] = useState(0),
     [download, ask] = useState(false);
-  const [progress, percent] = useState<number>();
+  const [dl, setDl] = useState<DownloadState>();
   const installed = !!(available & 2);
   const cached = useRef(new Map<boolean, Uint8ClampedArray>());
   const manualView = useRef(false);
@@ -434,13 +436,19 @@ export function MattingEditor({ session, onClose, onPin, onDone, counter }: Edit
   }
   async function install(local = false) {
     say("");
-    percent(0);
     let stop: (() => void) | undefined;
     try {
       const path = local ? await open({ multiple: false, filters: [{ name: "InSPyReNet-768", extensions: ["onnx"] }] }) : null;
       if (local && !path) return;
-      if (local) percent(99);
-      stop = await listen<number>("matting-progress", (e) => percent(e.payload));
+      setDl({ percent: local ? 99 : 0, downloaded: 0, total: 0, verifying: local });
+      stop = await listen<DownloadState | number>("matting-progress", (e) => {
+        const v = e.payload;
+        if (typeof v === "number") {
+          setDl({ percent: v, downloaded: 0, total: 0, verifying: v >= 99 });
+        } else if (v && typeof v === "object") {
+          setDl(v);
+        }
+      });
       await invoke("install_matting", { session, path });
       ready(available | 2);
       ask(false);
@@ -449,10 +457,10 @@ export function MattingEditor({ session, onClose, onPin, onDone, counter }: Edit
       say(String(e));
     } finally {
       stop?.();
-      percent(undefined);
+      setDl(undefined);
     }
   }
-  const locked = busy || saving || progress !== undefined;
+  const locked = busy || saving || dl !== undefined;
   const edited = !!p?.undo.length;
   const config = params ?? defaults;
   function automaticCut() {
@@ -744,10 +752,23 @@ export function MattingEditor({ session, onClose, onPin, onDone, counter }: Edit
               <section className="cutBar cutSub">
                 {download ? (
                   <>
-                    {progress !== undefined ? (
+                    {dl !== undefined ? (
                       <>
-                        <progress value={progress} max={100} />
-                        <small className="cutNum">{progress === 99 ? "校验中" : progress + "%"}</small>
+                        <progress value={dl.percent} max={100} />
+                        <small className="cutNum">
+                          {dl.verifying
+                            ? "校验中…"
+                            : dl.downloaded > 0 && dl.total > 0
+                              ? `${dl.percent}% · ${Math.round(dl.downloaded / 1048576)}/${Math.round(dl.total / 1048576)} MiB`
+                              : "连接中…"}
+                        </small>
+                        {!dl.verifying && (
+                          <button
+                            onClick={() => void invoke("cancel_matting_install", { session }).catch(() => {})}
+                          >
+                            取消
+                          </button>
+                        )}
                       </>
                     ) : (
                       <>

@@ -14,12 +14,19 @@ pub mod worker;
 
 #[tauri::command]
 pub async fn install_matting(
+    app: AppHandle,
     path: Option<String>,
     window: tauri::WebviewWindow,
     session: Option<String>,
 ) -> Result<(), String> {
     source(&window, session.as_deref())?;
-    worker::install(&window, session.as_deref(), path).await
+    let proxy_url = app.state::<AppState>().settings.read().proxy_url.clone();
+    worker::install(&window, session.as_deref(), path, &proxy_url).await
+}
+
+#[tauri::command]
+pub fn cancel_matting_install(window: tauri::WebviewWindow, session: Option<String>) {
+    worker::cancel_for(&source_key(window.label(), session.as_deref()));
 }
 #[path = "../matting/refine.rs"]
 #[allow(dead_code)]
@@ -52,6 +59,7 @@ fn source(w: &tauri::WebviewWindow, session: Option<&str>) -> Result<Arc<Source>
         .ok_or_else(|| "请重新截图".into())
 }
 pub fn release(label: &str) {
+    worker::cancel_prefix(label);
     let prefix = format!("{label}:");
     SOURCES
         .write()
@@ -59,9 +67,9 @@ pub fn release(label: &str) {
 }
 #[tauri::command]
 pub fn matting_close(window: tauri::WebviewWindow, session: String) {
-    SOURCES
-        .write()
-        .remove(&source_key(window.label(), Some(&session)));
+    let key = source_key(window.label(), Some(&session));
+    worker::cancel_for(&key);
+    SOURCES.write().remove(&key);
 }
 
 #[tauri::command]

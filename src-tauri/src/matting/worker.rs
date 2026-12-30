@@ -58,7 +58,7 @@ pub fn installed() -> bool {
 
 #[path = "install.rs"]
 mod installer;
-pub use installer::install;
+pub use installer::{cancel_for, cancel_prefix, install};
 
 pub fn serve_if_worker() -> bool {
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(ARG)) {

@@ -583,7 +583,7 @@ pub fn run() {
             commands::detect_sensitive_regions,
             commands::inpaint_eraser_stroke,
             commands::text_task::start_text_task,
-            commands::matting::prepare_matting, commands::matting::install_matting, commands::matting::start_matting, commands::matting::matting_source,
+            commands::matting::prepare_matting, commands::matting::install_matting, commands::matting::cancel_matting_install, commands::matting::start_matting, commands::matting::matting_source,
             commands::matting::matting_preview, commands::matting::matting_output,
             commands::text_task::pending_text,
             commands::text_task::ack_text,
