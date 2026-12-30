@@ -210,15 +210,14 @@
 }
 .cut .cutDock {
   position: absolute;
-  left: 50%;
+  left: 10px;
+  right: 10px;
   bottom: 14px;
-  transform: translateX(-50%);
   z-index: 20;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 7px;
-  max-width: calc(100% - 20px);
   pointer-events: none;
 }
 .cut .cutDock > * {
@@ -239,7 +238,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px;
   width: fit-content;
   max-width: 100%;
@@ -279,7 +278,9 @@
   cursor: pointer;
 }
 .cut input[type="range"] {
-  width: clamp(86px, 14vw, 148px);
+  width: clamp(64px, 14vw, 144px);
+  min-width: 48px;
+  flex: 0 1 auto;
   height: 4px;
   margin-inline: 4px;
 }
@@ -397,16 +398,33 @@ html[data-theme="light"] :is(.cutFinish > div, .cutDiscard section) {
   .cut .cutBtnText {
     display: none;
   }
-  .cut button,
-  .cut button.primary {
+  .cut button {
     padding: 0 7px;
+    gap: 4px;
+  }
+  .cut button.primary {
+    padding: 0 10px;
   }
   .cut .cutDock {
+    left: 6px;
+    right: 6px;
     bottom: 10px;
     gap: 5px;
   }
   .cut .cutBar {
     padding: 4px 6px;
-    gap: 3px;
+    gap: 2px;
+    font-size: 12px;
+  }
+  .cut .cutBar svg {
+    width: 14px;
+    height: 14px;
+  }
+  .cut .cutBar label {
+    margin-inline: 2px;
+    gap: 4px;
+  }
+  .cut .cutBar .cutSep {
+    margin-inline: 1px;
   }
 }
