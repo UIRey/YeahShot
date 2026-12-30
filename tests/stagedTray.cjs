@@ -40,6 +40,7 @@ const getCurrentWebviewWindow = () => ({
 });
 const calls = [];
 const sampleBoard = {
+  boardId: "export-test",
   version: 1,
   viewport: { panX: 40, panY: 40, zoom: 1 },
   arrangeMode: "auto",
@@ -65,8 +66,8 @@ async function invoke(cmd, args = {}) {
   calls.push({ cmd, args });
   if (cmd === "get_board_state") return JSON.parse(JSON.stringify(sampleBoard));
   if (cmd === "save_board_layout") return null;
-  if (cmd === "save_board_items") return { saved: 4, indexed: 4, failed: [], incognito: false };
-  if (cmd === "compose_board_collage") return "已保存拼图并加入画板";
+  if (cmd === "save_board_items") return { saved: 3, indexed: 0, notIndexed: 1, failed: ["第 2 项 · 未找到动图"], viewError: "目录不可用", incognito: false };
+  if (cmd === "compose_board_collage") return new Promise(resolve => { window.finishCollage = resolve; });
   if (cmd === "copy_board_item") return null;
   if (cmd === "remove_board_items") return sampleBoard;
   return null;
@@ -149,15 +150,45 @@ const clickBtn = (label) => {
   const selectionCleared = !!findBtn("全部保存");
 
   // Open Collage modal & trigger compose_board_collage
+  const opener = findBtn("拼图");
+  opener.focus();
   clickBtn("拼图");
   await tick();
+  findBtn("自由拼图").focus();
   clickBtn("自由拼图");
   await tick();
+  if (document.activeElement?.getAttribute("aria-pressed") !== "true")
+    throw Error("Expected focus on selected layout");
   const modalOpen = document.body.textContent.includes("拼图与导出") && !!document.querySelector("canvas");
-  clickBtn("拼图并复制");
+  const copyCollage = findBtn("拼图并复制");
+  opener.focus();
+  if (document.activeElement === opener) throw Error("Focus escaped collage");
+  copyCollage.click();
+  copyCollage.click();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key:"Escape", bubbles:true }));
+  await tick();
+  const dialog = copyCollage.closest("dialog");
+  if (!dialog?.matches(":modal") || dialog.dispatchEvent(new Event("cancel", {cancelable:true})))
+    throw Error("Native cancel must be blocked during export");
+  if (!document.body.textContent.includes("拼图与导出") ||
+      calls.filter(c => c.cmd === "compose_board_collage").length !== 1)
+    throw Error("Export must stay open and run only once");
+  window.finishCollage("已复制拼图");
   await tick();
   await tick();
+  if (document.activeElement !== opener) throw Error("Collage did not restore focus");
   const collageCall = calls.find((c) => c.cmd === "compose_board_collage");
+
+  const saveTrigger = findBtn("全部保存");
+  saveTrigger.click();
+  await tick();
+  findBtn("导出整块画布").focus();
+  clickBtn("导出整块画布");
+  await tick();
+  document.querySelector("dialog:modal").dispatchEvent(new Event("cancel", {cancelable:true}));
+  await tick();
+  if (document.querySelector("dialog:modal") || document.activeElement !== saveTrigger)
+    throw Error("Cancel should restore focus to Save");
 
   // Save & View
   clickBtn("全部保存");
@@ -180,7 +211,11 @@ const clickBtn = (label) => {
     selectionCleared,
     modalOpen,
     collageMode: collageCall?.args?.req?.mode,
+    collageOrigin: collageCall?.args?.req?.origin,
     saveView: !!saveViewCall,
+    exportOrigin: saveViewCall?.args.origin,
+    savedIds: saveViewCall?.args.ids.slice().sort(),
+    partialFeedback: ["已保存 3 项", "第 2 项 · 未找到动图", "1 张图片未记入历史", "目录不可用"].every(msg => document.body.textContent.includes(msg)),
   });
 })().catch((e) => (parent.document.title = "error " + e.message));
 `;
@@ -284,7 +319,11 @@ try {
       selectionCleared: true,
       modalOpen: true,
       collageMode: "free",
+      collageOrigin: { boardId: "export-test", incognito: false },
       saveView: true,
+      exportOrigin: { boardId: "export-test", incognito: false },
+      savedIds: ["1", "2", "3", "4"],
+      partialFeedback: true,
     });
   }
 } finally {

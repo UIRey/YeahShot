@@ -87,7 +87,7 @@ export const StitchHudApp:React.FC=()=>{
   const moving=pan&&!lost&&!status.paused&&motion[0]===status.previewVersion&&(motion[1]!==0||motion[2]!==0);
   const size=crop?[status.cropWidth,status.cropHeight]:[status?.canvasWidth,status?.canvasHeight];
   const btn="flex h-8 min-w-8 items-center justify-center gap-1 rounded-lg px-2 hover:bg-black/10 dark:hover:bg-white/10 disabled:opacity-40";
-  return <div className="ys-hud-shell flex h-screen flex-col text-xs">
+  return <div className="ys-hud-shell ys-stitch flex h-screen flex-col text-xs">
     <header data-tauri-drag-region className="ys-hud-bar flex h-12 shrink-0 items-center gap-1 border-b px-3">
       <span className="pointer-events-none flex flex-1 items-center gap-2 font-semibold">{pan?<Map size={16}/>:<ScrollText size={16}/>}{pan?"全景截图":"滚动截图"}</span>
       <button className={btn} title={status?.paused?"继续":"暂停"} disabled={busy} onClick={()=>void invoke("toggle_stitch_pause")}>{status?.paused?<Play size={15}/>:<Pause size={15}/>}</button>

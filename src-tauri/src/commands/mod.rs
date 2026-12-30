@@ -1267,29 +1267,75 @@ fn prepare_export_rgba(
     (width, height, rgba)
 }
 
-// Explicit Save As paths follow the dialog's overwrite choice. Quick saves
-// must never replace another capture with the same second-resolution name.
-fn create_image_file(mut path: PathBuf, automatic: bool) -> Result<(PathBuf, fs::File), String> {
-    if !automatic {
-        let file = fs::File::create(&path).map_err(|e| format!("无法创建图片：{e}"))?;
-        return Ok((path, file));
-    }
+// Reserve quick-save names atomically, including concurrent saves.
+fn reserve_export(mut path: PathBuf) -> Result<(PathBuf, fs::File), String> {
     match fs::File::create_new(&path) {
         Ok(file) => return Ok((path, file)),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("无法创建图片：{e}")),
+        Err(e) => return Err(format!("无法创建文件：{e}")),
     }
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let ext = path.extension().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let ext = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     for suffix in 1..=u32::MAX {
         path.set_file_name(format!("{stem}_{suffix}.{ext}"));
         match fs::File::create_new(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("无法创建图片：{e}")),
+            Err(e) => return Err(format!("无法创建文件：{e}")),
         }
     }
-    Err("同名截图过多".into())
+    Err("同名文件过多".into())
+}
+
+// Never truncate a confirmed Save As destination before encoding succeeds.
+// A sibling file keeps the final rename on the same filesystem.
+pub(crate) fn write_export_file(
+    path: PathBuf,
+    automatic: bool,
+    write: impl FnOnce(fs::File) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let candidate = if automatic {
+        path.clone()
+    } else {
+        path.with_file_name(format!(
+            ".yeahshot-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    };
+    let (reserved, file) = reserve_export(candidate)?;
+    let result = write(file).and_then(|()| {
+        if !automatic {
+            fs::rename(&reserved, &path)
+                .map_err(|e| format!("无法替换文件，请检查权限或文件占用情况：{e}"))?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        let _ = fs::remove_file(&reserved);
+        return Err(error);
+    }
+    Ok(if automatic { reserved } else { path })
+}
+
+pub(crate) fn write_export_bytes(
+    path: PathBuf,
+    automatic: bool,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    write_export_file(path, automatic, |mut file| {
+        std::io::Write::write_all(&mut file, bytes).map_err(|e| format!("写入文件失败：{e}"))
+    })
 }
 
 fn write_rgba_by_settings(
@@ -1315,36 +1361,46 @@ fn write_rgba_by_settings(
     {
         return Err("JPEG 尺寸超出范围，请改用 PNG".to_string());
     }
-    let (target_path, file) = create_image_file(target_path, automatic)?;
-    match ext.as_str() {
-        "jpg" | "jpeg" => {
-            use std::io::{BufWriter, Write};
-            // The JPEG bit writer emits single bytes. Buffer them and let
-            // encode_image read RGBA blocks instead of cloning the RGB plane.
-            let capacity = (width as usize * height as usize).saturating_mul(3).min(16 * 1024);
-            let mut writer = BufWriter::with_capacity(capacity, file);
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality.clamp(60, 100))
+    write_export_file(target_path, automatic, |file| {
+        match ext.as_str() {
+            "jpg" | "jpeg" => {
+                use std::io::{BufWriter, Write};
+                // The JPEG bit writer emits single bytes. Buffer them and let
+                // encode_image read RGBA blocks instead of cloning the RGB plane.
+                let capacity = (width as usize * height as usize)
+                    .saturating_mul(3)
+                    .min(16 * 1024);
+                let mut writer = BufWriter::with_capacity(capacity, file);
+                image::codecs::jpeg::JpegEncoder::new_with_quality(
+                    &mut writer,
+                    quality.clamp(60, 100),
+                )
                 .encode_image(&img)
                 .map_err(|e| format!("Failed to encode JPEG: {e}"))?;
-            writer.flush().map_err(|e| format!("Failed to write JPEG: {e}"))?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("Failed to write JPEG: {e}"))?;
+            }
+            "webp" => {
+                let enc = image::codecs::webp::WebPEncoder::new_lossless(file);
+                enc.encode(rgba, width, height, image::ExtendedColorType::Rgba8)
+                    .map_err(|e| format!("Failed to encode WebP: {e}"))?;
+            }
+            _ => {
+                use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+                use image::ImageEncoder;
+                use std::io::{BufWriter, Write};
+                let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, PngFilter::Sub)
+                    .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+                    .map_err(|e| format!("Failed to save PNG: {e}"))?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("Failed to write PNG: {e}"))?;
+            }
         }
-        "webp" => {
-            let enc = image::codecs::webp::WebPEncoder::new_lossless(file);
-            enc.encode(rgba, width, height, image::ExtendedColorType::Rgba8)
-                .map_err(|e| format!("Failed to encode WebP: {e}"))?;
-        }
-        _ => {
-            use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
-            use image::ImageEncoder;
-            use std::io::{BufWriter, Write};
-            let mut writer = BufWriter::with_capacity(64 * 1024, file);
-            PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, PngFilter::Sub)
-                .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
-                .map_err(|e| format!("Failed to save PNG: {e}"))?;
-            writer.flush().map_err(|e| format!("Failed to write PNG: {e}"))?;
-        }
-    }
-    Ok(target_path)
+        Ok(())
+    })
 }
 
 fn decode_image_data_url_to_rgba(data_url: &str) -> Result<(u32, u32, Vec<u8>), String> {
@@ -1528,12 +1584,14 @@ pub fn copy_staged_clip(state: State<'_, AppState>, id: String) -> Result<String
 }
 
 #[tauri::command]
-pub fn save_staged_clip(
+pub async fn save_staged_clip(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     custom_path: Option<String>,
 ) -> Result<String, String> {
-    crate::board::save_board_item(state, id, custom_path)
+    let origin = crate::board::current_export_origin(&state);
+    crate::board::save_board_item(app, id, custom_path, origin).await
 }
 
 fn write_staged_png(
@@ -1559,14 +1617,7 @@ fn write_staged_png(
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
 
-    let (target_path, mut file) = create_image_file(target_path, automatic)?;
-    if let Err(e) = std::io::Write::write_all(&mut file, &found.png_bytes) {
-        drop(file);
-        if automatic {
-            let _ = fs::remove_file(&target_path);
-        }
-        return Err(format!("保存暂存 PNG 失败: {e}"));
-    }
+    let target_path = write_export_bytes(target_path, automatic, &found.png_bytes)?;
     Ok(target_path.to_string_lossy().into_owned())
 }
 
@@ -2289,9 +2340,7 @@ pub fn save_annotated_bytes(
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent dir: {e}"))?;
         }
-        let (target_path, mut file) = create_image_file(target_path, automatic)?;
-        std::io::Write::write_all(&mut file, raw).map_err(|e| format!("写入 PNG 文件失败: {e}"))?;
-        drop(file);
+        let target_path = write_export_bytes(target_path, automatic, raw)?;
         let path_str = target_path.to_string_lossy().into_owned();
         capture::perf::mark_output_written(session_id);
 
@@ -4006,7 +4055,7 @@ pub async fn clear_history(state: State<'_, AppState>, keep_favorites: bool) -> 
 }
 
 #[tauri::command]
-pub fn copy_history_thumbnail(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn copy_history_thumbnail(state: State<'_, AppState>, id: String) -> Result<(), String> {
     // For animated GIF history items, copy via Windows CF_HDROP so WeChat/Feishu/QQ paste plays animation!
     if let Some(gif_path) = state.history.resolve_gif_path(&id) {
         return gif_rec::copy_file_to_clipboard(&gif_path);
@@ -4014,9 +4063,9 @@ pub fn copy_history_thumbnail(state: State<'_, AppState>, id: String) -> Result<
     let bytes = state
         .history
         .read_full_image_bytes(&id)
-        .ok_or_else(|| "未找到该记录的原图或缩略图".to_string())?;
+        .ok_or_else(|| "原图不可用，请检查文件是否已移动或删除".to_string())?;
     let dyn_img = image::load_from_memory(&bytes).map_err(|e| format!("解码图片失败: {e}"))?;
-    let rgba = dyn_img.to_rgba8();
+    let rgba = dyn_img.into_rgba8();
     let mut clipboard =
         Clipboard::new().map_err(|e| format!("Failed to open system clipboard: {e}"))?;
     clipboard
@@ -4029,7 +4078,7 @@ pub fn copy_history_thumbnail(state: State<'_, AppState>, id: String) -> Result<
 }
 
 #[tauri::command]
-pub fn save_history_original(
+pub async fn save_history_original(
     state: State<'_, AppState>,
     id: String,
     custom_path: Option<String>,
@@ -4039,11 +4088,28 @@ pub fn save_history_original(
         .read_full_image_bytes(&id)
         .ok_or_else(|| "未找到该记录的原图".to_string())?;
 
+    let automatic = custom_path.as_deref().is_none_or(|p| std::path::Path::new(p).extension().is_none());
+    let gif = bytes.starts_with(b"GIF8");
+    let custom_path = custom_path.map(|name| {
+        let mut path = PathBuf::from(name);
+        if path.extension().is_none() {
+            path.set_extension(if gif { "gif" } else { "png" });
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if gif && ext != "gif" {
+            return Err("请选择 GIF 格式");
+        }
+        if !gif && !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            return Err("请选择 PNG、JPEG 或 WebP 格式");
+        }
+        Ok(path)
+    }).transpose()?;
+
     // Preserve animated GIF verbatim instead of flattening to a single frame
-    if bytes.starts_with(b"GIF8") {
+    if gif {
         let dir_str = state.settings.read().screenshot_dir.clone();
         let target_path = if let Some(p) = custom_path {
-            PathBuf::from(p)
+            p
         } else {
             let dir = PathBuf::from(dir_str);
             fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
@@ -4053,14 +4119,14 @@ pub fn save_history_original(
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
         }
-        fs::write(&target_path, &bytes).map_err(|e| format!("保存 GIF 失败: {e}"))?;
+        let target_path = write_export_bytes(target_path, automatic, &bytes)?;
         return Ok(target_path.to_string_lossy().into_owned());
     }
 
     let dyn_img = image::load_from_memory(&bytes).map_err(|e| format!("解码图片失败: {e}"))?;
     let rgba = dyn_img.into_rgba8();
     drop(bytes);
-    let automatic = custom_path.is_none();
+
 
     let (img_format, img_quality, dir_str) = {
         let s = state.settings.read();
@@ -4071,12 +4137,12 @@ pub fn save_history_original(
         )
     };
     let target_path = if let Some(p) = custom_path {
-        PathBuf::from(p)
+        p
     } else {
         let dir = PathBuf::from(dir_str);
         fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
         let ts = Local::now().format("%Y%m%d_%H%M%S");
-        let ext = default_ext_for_format(&img_format);
+        let ext = crate::board::board_image_ext(&img_format, rgba.as_raw());
         dir.join(format!("YeahShot_hist_{ts}.{ext}"))
     };
     if let Some(parent) = target_path.parent() {

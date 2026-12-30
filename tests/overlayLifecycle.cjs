@@ -53,7 +53,7 @@ let src = fs.readFileSync(process.argv[2] || path.join(dir,"OverlayApp.tsx"),"ut
     }`)
  .replace('import { listen } from "@tauri-apps/api/event";','const callbacks={};const listen=async(name,fn)=>{callbacks[name]=fn;return ()=>{};};')
  .replace('  const isFramePainted =',`
-    view={annotationTool,annotationColor,watermarkOpen,watermarkConfig,sampling,selection,setSelection,setAnnotationTool,handleQuickSave,toast,session,shapes,redoStack,stagedClips,
+    view={setInPlaceActive,setInPlaceBlocks,setInPlacePhase,annotationTool,annotationColor,watermarkOpen,watermarkConfig,sampling,selection,setSelection,setAnnotationTool,handleQuickSave,toast,session,shapes,redoStack,stagedClips,
       setStagedClips,setShapes,setRedoStack,showToast,handleCommitEraser,handleUndo,handleRedo,buildCompositePngIfNeeded,
       closeOverlay,runTranslation,runOcrOnly,rgbaRef,layerStackRef};
     const isFramePainted =`);
@@ -194,6 +194,18 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
   if(view.selection?.width!==innerWidth/2||view.selection?.height!==innerHeight/2)throw Error("early selection scale");
   flushSync(()=>view.setSelection(area));await tick()
   const tools=()=>document.querySelector('[data-ys-tools]')
+  flushSync(()=>{
+    view.setInPlaceActive(true);view.setInPlacePhase("done")
+    view.setInPlaceBlocks([{id:1,x:0,y:0,width:80,height:20,bgColor:"#151515",fontSizePx:14,rawText:"Example"}])
+  })
+  for(const theme of ["light","dark"]){
+    document.documentElement.dataset.theme=theme
+    const copy=tools().querySelector('.ys-inplace-tools [data-ys-actions] button[title="复制译图"]')
+    if(!copy || copy.disabled || getComputedStyle(copy).color!==(theme==="light"?"rgb(16, 27, 41)":"rgb(248, 250, 252)"))
+      throw Error("translation toolbar contrast "+theme+" "+(copy&&getComputedStyle(copy).color))
+  }
+  delete document.documentElement.dataset.theme
+  flushSync(()=>{view.setInPlaceActive(false);view.setInPlaceBlocks([]);view.setInPlacePhase("idle")})
   const labelled=label=>tools().querySelector('[aria-label="'+label+'"]')
   const press=async label=>{const el=labelled(label);if(!el)throw Error('missing '+label);el.click();await tick()}
   const counts=()=>['标注颜色','线宽','框外蒙版浓度','撤销标注'].map(k=>tools().querySelectorAll('[aria-label^="'+k+'"]').length)
@@ -221,6 +233,18 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
   await press('马赛克')
   noExtraDividers();const mosaic=counts()
   await press('消除笔')
+  const mark=labelled("水印")
+  mark.setAttribute("data-test-hover","")
+  mark.style.transition="none"
+  for(const theme of ["light","dark"]){
+    document.documentElement.dataset.theme=theme
+    const s=getComputedStyle(mark)
+    if(s.color!==(theme==="light"?"rgb(9, 28, 48)":"rgb(255, 255, 255)") ||
+       s.backgroundColor!==(theme==="light"?"rgb(226, 243, 255)":"rgb(36, 73, 97)"))
+      throw Error("watermark hover "+theme+" "+s.color+" "+s.backgroundColor)
+  }
+  mark.removeAttribute("data-test-hover")
+  delete document.documentElement.dataset.theme
   noExtraDividers();const eraser=counts()
   await press('文字')
   const background=labelled('文字背景')
@@ -378,7 +402,8 @@ const open=async(id,nestDepth=1,width=640,height=360)=>{
 `;
 esbuild.buildSync({stdin:{contents:src,loader:'tsx',resolveDir:dir},bundle:true,define:{'process.env.NODE_ENV':'"production"'},outfile:path.join(d,'probe.js')});
 const style=fs.readFileSync("dist/overlay.html","utf8").match(/href="(\/assets\/index-[^"]+\.css)"/)[1];
-const css=fs.readFileSync('dist'+style,'utf8');
+// Synthetic mouse events don't set CSS :hover in headless Chrome.
+const css=fs.readFileSync('dist'+style,'utf8').replace(/(?<!\\):hover\b/g,":is(:hover,[data-test-hover])");
 fs.writeFileSync(path.join(d,'probe.html'),'<html><head><style>'+css+'</style><title>pending</title></head><body><main></main><script>window.onerror=m=>document.title=m</script><script>'+fs.readFileSync(path.join(d,'probe.js'),'utf8')+'</script></body></html>');
 
 

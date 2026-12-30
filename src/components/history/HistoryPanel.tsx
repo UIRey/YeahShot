@@ -29,7 +29,7 @@ interface HistoryPanelProps {
   incognitoMode: boolean;
   sidebar?: boolean;
   autoFocusSearch?: boolean;
-  onAddImageToBoard?: (id: string) => void;
+  onAddImageToBoard?: (id: string) => void | Promise<boolean>;
 }
 
 function dateBucketLabel(createdAtSec: number): string {
@@ -74,6 +74,12 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   const [search, setSearch] = useState(filters?.current?.search ?? "");
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [stats, setStats] = useState<HistoryStats | null>(null);
+  const [actionError, setActionError] = useState("");
+  const errorNotice = actionError && (
+    <button type="button" className="text-left text-xs text-rose-500" onClick={() => setActionError("")}>
+      <span role="alert">{actionError}</span> ×
+    </button>
+  );
   const [writeFailed, setWriteFailed] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savingOriginal, setSavingOriginal] = useState(false);
@@ -148,18 +154,27 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   };
 
   const handleCopyImage = async (id: string) => {
-    await invoke("copy_history_thumbnail", { id });
-    markCopied(`img-${id}`);
+    setActionError("");
+    try {
+      await invoke("copy_history_thumbnail", { id });
+      markCopied(`img-${id}`);
+    } catch (error) {
+      setActionError(String(error));
+    }
   };
 
   const handleSendToBoard = async (id: string) => {
-    if (onAddImageToBoard) {
-      onAddImageToBoard(id);
+    setActionError("");
+    try {
+      if (onAddImageToBoard) {
+        if ((await onAddImageToBoard(id)) === false) return;
+      } else {
+        await invoke("send_history_to_board", { ids: [id] });
+      }
       markCopied(`board-${id}`);
-      return;
+    } catch (error) {
+      setActionError(String(error));
     }
-    await invoke("send_history_to_board", { ids: [id] });
-    markCopied(`board-${id}`);
   };
 
   const wall = useRef<HTMLDivElement>(null);
@@ -183,15 +198,15 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   const handleSaveOriginal = async (item: HistoryItem) => {
     setSavingOriginal(true);
     try {
-    const isGif = item.kind === "gif";
-    const picked = await saveDialog({
-      defaultPath: isGif ? `YeahShot_GIF_${item.id}.gif` : `YeahShot_${item.id}.png`,
-      filters: isGif
-        ? [{ name: "GIF 动图", extensions: ["gif"] }]
-        : [{ name: "图片文件", extensions: ["png", "jpg", "jpeg", "webp"] }],
-    });
-    if (!picked) return;
-    await invoke("save_history_original", { id: item.id, customPath: picked });
+      const isGif = item.kind === "gif";
+      const picked = await saveDialog({
+        defaultPath: isGif ? `YeahShot_GIF_${item.id}.gif` : `YeahShot_${item.id}.png`,
+        filters: isGif
+          ? [{ name: "GIF 动图", extensions: ["gif"] }]
+          : [{ name: "图片文件", extensions: ["png", "jpg", "jpeg", "webp"] }],
+      });
+      if (!picked) return false as const;
+      await invoke("save_history_original", { id: item.id, customPath: picked });
     } finally { setSavingOriginal(false); }
   };
 
@@ -213,7 +228,8 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   if (sidebar) {
     return (
       <div className="flex h-full min-h-0 flex-col gap-2.5 text-xs text-slate-100">
-        {writeFailed && (
+        {errorNotice}
+      {writeFailed && (
           <p role="alert" className="text-[11px] text-rose-300">
             历史记录未能更新，请检查存储目录后重试。
           </p>
@@ -506,6 +522,8 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
         {previewItem && (
           <ImageLightbox
+            key={previewItem.id}
+            fallbackSrc={getThumbUrl(previewItem.id)}
             src={getOriginalUrl(previewItem.id)}
             title={
               previewItem.kind === "translate"
@@ -516,7 +534,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
             }
             subtitle={previewItem.savedPath || undefined}
             onClose={() => setPreviewItem(null)}
-            onCopy={() => handleCopyImage(previewItem.id)}
+            onCopy={() => invoke<void>("copy_history_thumbnail", { id: previewItem.id })}
             onSave={() => handleSaveOriginal(previewItem)}
           />
         )}
@@ -526,6 +544,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
   return (
     <div className="mx-auto max-w-3xl space-y-4">
+      {errorNotice}
       {writeFailed && <p role="alert" className="text-sm text-rose-300">历史记录未能更新，请检查存储目录和可用空间后重试。</p>}
       {incognitoMode && (
         <div className="flex items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
@@ -910,6 +929,8 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       {/* Full-Resolution Lossless Lightbox Preview */}
       {previewItem && (
         <ImageLightbox
+          key={previewItem.id}
+          fallbackSrc={getThumbUrl(previewItem.id)}
           src={getOriginalUrl(previewItem.id)}
           title={
             previewItem.kind === "translate"
@@ -920,7 +941,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
           }
           subtitle={previewItem.savedPath || undefined}
           onClose={() => setPreviewItem(null)}
-          onCopy={() => handleCopyImage(previewItem.id)}
+          onCopy={() => invoke<void>("copy_history_thumbnail", { id: previewItem.id })}
           onSave={() => handleSaveOriginal(previewItem)}
         />
       )}

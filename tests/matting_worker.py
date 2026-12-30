@@ -6,9 +6,9 @@ import numpy as np
 from PIL import Image
 
 exe, weights, archive, *flags = sys.argv[1:]
-preview = '--inspyrenet' in flags
-side = 768 if preview else 1024
-filename = 'inspyrenet-768.onnx' if preview else 'birefnet-lite-1024.onnx'
+bundled = '--inspyrenet' in flags or '--bundled' in flags
+side = 768
+filename = 'inspyrenet-768.onnx'
 worker_args = ['--yeahshot-matting-worker-v1']
 if '--cpu' in flags:
     worker_args.append('--cpu')
@@ -16,12 +16,12 @@ z=zipfile.ZipFile(archive)
 with tempfile.TemporaryDirectory() as tmp:
     root=Path(tmp)
     (root/'portable.flag').touch()
-    models=root/('resources' if preview else 'data')/'models'
+    models=root/('resources' if bundled else 'data')/'models'
     models.mkdir(parents=True)
     shutil.copyfile(weights,models/filename)
     binary=root/'yeahshot.exe'
     shutil.copyfile(exe,binary)
-    if preview:
+    if Path(exe).with_name('DirectML.dll').exists():
         shutil.copyfile(Path(exe).with_name('DirectML.dll'), root/'DirectML.dll')
     with subprocess.Popen([str(binary),*worker_args],stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW) as child:
@@ -35,8 +35,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 child.stdin.flush()
                 data=child.stdout.read(side**2)
                 assert len(data)==side**2,len(data)
-                if preview:
-                    assert min(data)<128<=max(data), 'Missing foreground or transparent background'
+                assert min(data)<128<=max(data), 'Missing foreground or transparent background'
                 dt=time.perf_counter()-start
                 sel=np.asarray(Image.frombytes('L',(side,side),data).resize(mask.size))>127
                 gt=np.asarray(mask)>127

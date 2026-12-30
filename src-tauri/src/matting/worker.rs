@@ -20,33 +20,32 @@ struct Model {
     hash: &'static str,
     mean: [f32; 3],
 }
-#[cfg(feature = "inspyrenet-preview")]
 const MODEL: Model = Model {
     file: "inspyrenet-768.onnx",
     size: 394931783,
     hash: "e84041a1d027a6d1aa23034ce95e7434d1208df5821ad71228c3ec24a678a070",
     mean: [0.485, 0.456, 0.406],
 };
-#[cfg(not(feature = "inspyrenet-preview"))]
-const MODEL: Model = Model {
-    file: "birefnet-lite-1024.onnx",
-    size: 180666557,
-    hash: "a97176abb6fe55525b11113bf5bead5a9b5866b2c0d4ac058186cabb86cadfff",
-    mean: [0.485, 0.456, 0.406],
-};
 impl Model {
     fn path(self) -> std::path::PathBuf {
-        #[cfg(feature = "inspyrenet-preview")]
+        let downloaded = crate::ocr::downloaded_models_dir().join(self.file);
+        if downloaded.metadata().is_ok_and(|m| m.len() == self.size) {
+            return downloaded;
+        }
         if let Some(path) = std::env::current_exe().ok().and_then(|exe| {
-            Some(exe.parent()?.join("resources").join("models").join(self.file))
+            Some(
+                exe.parent()?
+                    .join("resources")
+                    .join("models")
+                    .join(self.file),
+            )
         }) {
-            if path.is_file() {
+            if path.metadata().is_ok_and(|m| m.len() == self.size) {
                 return path;
             }
         }
-        crate::ocr::downloaded_models_dir().join(self.file)
+        downloaded
     }
-    #[cfg(not(feature = "inspyrenet-preview"))]
     fn valid(self, p: &std::path::Path) -> bool {
         p.metadata().is_ok_and(|m| m.len() == self.size)
             && crate::ocr::models::sha256_file(p).is_ok_and(|v| v.eq_ignore_ascii_case(self.hash))
@@ -54,91 +53,12 @@ impl Model {
 }
 pub fn installed() -> bool {
     let m = MODEL;
-    // The isolated worker verifies the entire file before loading it.
-    #[cfg(feature = "inspyrenet-preview")]
-    return m.path().metadata().is_ok_and(|v| v.len() == m.size);
-    #[cfg(not(feature = "inspyrenet-preview"))]
-    m.valid(&m.path())
+    m.path().metadata().is_ok_and(|v| v.len() == m.size)
 }
-#[cfg(feature = "inspyrenet-preview")]
-pub async fn install(_: &tauri::WebviewWindow) -> Result<(), String> {
-    Err("请重新安装或完整解压应用".into())
-}
-#[cfg(not(feature = "inspyrenet-preview"))]
-static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-#[cfg(not(feature = "inspyrenet-preview"))]
-pub async fn install(win: &tauri::WebviewWindow) -> Result<(), String> {
-    use tauri::Emitter;
-    let _guard = DOWNLOAD.try_lock().map_err(|_| "另一窗口正在下载")?;
-    let spec = MODEL;
-    let dest = spec.path();
-    if spec.valid(&dest) {
-        return Ok(());
-    }
-    std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
-    let part = dest.with_extension("onnx.part");
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(1800))
-        .build()
-        .map_err(|e| e.to_string())?;
-    for host in ["hf-mirror.com", "huggingface.co"] {
-        let url=format!("https://{host}/AssetFurnace/birefnet-lite-onnx/resolve/7d8f1d2b2bb8ece3c6feeefc1a10682fd5de53b0/{}?download=true",spec.file);
-        super::source(win)?;
-        let offset = part.metadata().map(|f| f.len()).unwrap_or(0);
-        let mut req = client.get(url);
-        if offset > 0 && offset < spec.size {
-            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-        }
-        let Ok(mut r) = req.send().await.and_then(|r| r.error_for_status()) else {
-            continue;
-        };
-        let resume = r.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        if resume {
-            let range = format!("bytes {}-{}/{}", offset, spec.size - 1, spec.size);
-            if r.headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|h| h.to_str().ok())
-                != Some(range.as_str())
-            {
-                continue;
-            }
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(resume)
-            .truncate(!resume)
-            .open(&part)
-            .map_err(|e| e.to_string())?;
-        let mut total = if resume { offset } else { 0 };
-        let mut progress = 0;
-        while let Ok(Some(chunk)) = r.chunk().await {
-            if super::source(win).is_err() {
-                drop(f);
-                // Keep verified-length partial downloads for the next request.
-                return Err("已取消".into());
-            }
-            total += chunk.len() as u64;
-            if total > spec.size || f.write_all(&chunk).is_err() {
-                break;
-            }
-            if total * 100 / spec.size > progress {
-                progress = total * 100 / spec.size;
-                let _ = win.emit("matting-progress", progress);
-            }
-        }
-        drop(f);
-        if total == spec.size && spec.valid(&part) {
-            std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
-            return Ok(());
-        }
-        if total >= spec.size {
-            let _ = std::fs::remove_file(&part);
-        }
-    }
-    Err("下载未完成，请检查网络后重试".into())
-}
+
+#[path = "install.rs"]
+mod installer;
+pub use installer::install;
 
 pub fn serve_if_worker() -> bool {
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(ARG)) {
@@ -151,39 +71,20 @@ pub fn serve_if_worker() -> bool {
 fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let spec = MODEL;
     let model = spec.path();
-    #[cfg(not(feature = "inspyrenet-preview"))]
-    if !spec.valid(&model) {
-        return Err("invalid weights".into());
-    }
     let env = ort::init().build()?;
     let builder = Session::builder(&env)?
         .with_intra_threads(6)?
         .with_memory_pattern(false)?;
-    #[cfg(feature = "inspyrenet-preview")]
-    let gpu = !std::env::args_os().any(|a| a == "--cpu");
-    #[cfg(not(feature = "inspyrenet-preview"))]
-    let gpu = false;
+    let gpu = cfg!(feature = "directml") && !std::env::args_os().any(|a| a == "--cpu");
     let mut builder = if gpu {
-        #[cfg(feature = "inspyrenet-preview")]
-        {
-            builder
-                .with_parallel_execution(false)?
-                .with_execution_providers([ort::ep::DirectML::default()
-                    .build()
-                    .error_on_failure()])?
-        }
-        #[cfg(not(feature = "inspyrenet-preview"))]
-        {
-            unreachable!()
-        }
+        builder
+            .with_parallel_execution(false)?
+            .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])?
     } else {
         builder.with_execution_providers([ort::ep::CPU::default()
             .with_arena_allocator(false)
             .build()])?
     };
-    #[cfg(not(feature = "inspyrenet-preview"))]
-    let mut session = builder.commit_from_file(model)?;
-    #[cfg(feature = "inspyrenet-preview")]
     let mut session = {
         use sha2::{Digest, Sha256};
         let mut bytes = Vec::with_capacity(spec.size as usize);
@@ -227,8 +128,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         if data.len() != N || !shape.ends_with(&[SIDE as i64, SIDE as i64]) {
             return Err("mask".into());
         }
-        let mask =
-            alpha_bytes(data, cfg!(feature = "inspyrenet-preview")).ok_or("invalid alpha")?;
+        let mask = alpha_bytes(data, true).ok_or("invalid alpha")?;
         output.write_all(&mask)?;
         output.flush()?;
     }
@@ -306,7 +206,7 @@ fn start(cpu: bool, warmup: bool) -> std::io::Result<Worker> {
     })
 }
 pub fn preload() {
-    if !cfg!(feature = "inspyrenet-preview") || !installed() {
+    if !installed() {
         return;
     }
     if let Ok(mut slot) = SLOT.try_lock() {
@@ -318,18 +218,23 @@ pub fn preload() {
         }
     }
 }
-pub fn infer(win: &tauri::WebviewWindow, img: &RgbaImage, retry: bool) -> Result<Vec<u8>, String> {
+pub fn infer(
+    win: &tauri::WebviewWindow,
+    session: Option<&str>,
+    img: &RgbaImage,
+    retry: bool,
+) -> Result<Vec<u8>, String> {
     let mut slot = SLOT.lock().map_err(|_| "请重试")?;
-    super::source(win)?;
+    super::source(win, session)?;
 
-    let mut cpu = !cfg!(feature = "inspyrenet-preview");
+    let mut cpu = false;
     let prediction = loop {
         if slot.is_none() {
             *slot = Some(start(cpu, false).map_err(|_| "无法启动智能抠图")?)
         }
         let worker = slot.as_mut().unwrap();
         let child = worker.child.clone();
-        let label = win.label().to_owned();
+        let key = super::source_key(win.label(), session);
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             let since = Instant::now();
@@ -337,7 +242,7 @@ pub fn infer(win: &tauri::WebviewWindow, img: &RgbaImage, retry: bool) -> Result
                 rx.recv_timeout(Duration::from_millis(150))
             {
                 if since.elapsed() > Duration::from_secs(30)
-                    || !super::SOURCES.read().contains_key(&label)
+                    || !super::SOURCES.read().contains_key(&key)
                 {
                     stop(&child);
                     return;
@@ -351,20 +256,14 @@ pub fn infer(win: &tauri::WebviewWindow, img: &RgbaImage, retry: bool) -> Result
             let failed_cpu = worker.cpu;
             *slot = None;
             if !failed_cpu {
-                super::source(win)?;
+                super::source(win, session)?;
                 cpu = true;
                 continue;
             }
             return Err("智能抠图未完成，请重试或改用颜色".into());
         }
         // Keep the longer grace period for batches, not isolated captures.
-        let idle = if !cfg!(feature = "inspyrenet-preview") {
-            30
-        } else if worker.used {
-            600
-        } else {
-            180
-        };
+        let idle = if worker.used { 600 } else { 180 };
         worker.used = true;
         expire(worker, idle);
         break result.map_err(|e| e.to_string())?;

@@ -252,7 +252,7 @@ pub fn run() {
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, mime)
                             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                            .header("Cache-Control", "max-age=3600")
+                            .header("Cache-Control", "no-store")
                             .body(bytes)
                             .unwrap()
                     } else {
@@ -441,7 +441,6 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             tray_builder.build(app)?;
-            #[cfg(feature = "inspyrenet-preview")]
             std::thread::spawn(commands::matting::worker::preload);
 
             Ok(())
@@ -470,6 +469,7 @@ pub fn run() {
             commands::stage_selection_clip,
             commands::stitch_staged_clips,
             board::get_board_state,
+            board::library::board_library,
             board::save_board_layout,
             board::rename_board,
             board::open_board,
@@ -492,6 +492,8 @@ pub fn run() {
             board::pin_board_item,
             board::ocr_board_item,
             commands::matting::matting_board_item,
+            commands::matting::matting_batch_item,
+            commands::matting::matting_close,
             board::compose_board_collage,
             commands::cancel_translation,
             commands::copy_selection_image,

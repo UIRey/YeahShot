@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -57,7 +57,7 @@ import {
   type ArrangeKind,
   type SnapGuide,
 } from "./boardLayout";
-import { captureDataTransferSync, resolveDropPayloads } from "./boardDrop";
+import { captureDataTransferSync, resolveDropPayloads, fileToPayload } from "./boardDrop";
 import {
   BoardItemCard,
   getBoardMediaUrl,
@@ -81,6 +81,23 @@ type OpenMenu =
   | "align"
   | "singleMore";
 
+function importMessage(dto:Pick<BoardStateDto,"importReport">, fallback:string) {
+  const report=dto.importReport;
+  if (!report) return fallback;
+  return [`已添加 ${report.added} 项`, report.skipped && `跳过 ${report.skipped} 项`,
+    report.truncated && "仅处理前 24 项"].filter(Boolean).join(" · ");
+}
+
+function boardScope() {
+  const { generation, boardId, incognito } = useBoardStore.getState();
+  return (dto?:BoardStateDto) => {
+    const current = useBoardStore.getState();
+    return current.generation === generation && current.incognito === incognito &&
+      current.boardId === boardId && (!dto || ((dto.boardId ?? "default") === boardId && dto.incognito === incognito));
+  };
+}
+
+const BoardCutout=React.lazy(()=>import("./BoardCutout"))
 export interface BoardHandle {
   getStageRect: () => DOMRect | null;
   screenToWorld: (clientX: number, clientY: number) => { x: number; y: number } | null;
@@ -169,7 +186,13 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     x2: number;
     y2: number;
   } | null>(null);
+  const collageBusy = useRef(false);
+  const collageTrigger = useRef<HTMLButtonElement>(null);
+  const saveTrigger = useRef<HTMLButtonElement>(null);
+  // Even the largest tile fits within the 360 × 270 preview canvas.
+  const previewCollageImage = useCallback((id: string) => getBoardImageUrl(id, "low"), []);
   const [collageModal, setCollageModal] = useState<{
+    origin: { boardId: string; incognito: boolean };
     items: BoardItem[];
     mode: CollageMode;
   } | null>(null);
@@ -224,6 +247,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     }
   }, [viewport]);
 
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const persistNow = useCallback(async () => {
     if (saveTimerRef.current !== null) {
@@ -234,7 +258,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     try {
       await invoke("save_board_layout", {
         patch: {
-          incognito: s.incognito,
+          boardId:s.boardId, incognito: s.incognito,
           items: s.items,
           groups: s.groups,
           viewport: vpRef.current,
@@ -246,7 +270,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
       });
       setSaveFailed(false);
     } catch (error) {
-      if (s.incognito === useBoardStore.getState().incognito) setSaveFailed(true);
+      if (s.incognito === useBoardStore.getState().incognito && s.boardId===useBoardStore.getState().boardId) setSaveFailed(true);
       throw error;
     }
   }, []);
@@ -278,6 +302,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     void invoke<BoardStateDto>("get_board_state")
       .then((dto) => {
         if (!alive || !dto || !Array.isArray(dto.items)) return;
+        setLoadFailed(!!dto.loadFailed);
         setSaveFailed(!!dto.saveFailed);
         useBoardStore.getState().hydrate(dto, false);
         if (
@@ -306,16 +331,18 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     const unlistenState = safeSub<BoardStateDto>("board-state-updated", (ev) => {
       if (!alive) return;
       const current = useBoardStore.getState();
-      if (current.incognito !== ev.payload.incognito) {
+      if (current.incognito !== ev.payload.incognito || current.boardId!==ev.payload.boardId) {
         if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
         if (wheelSettleTimerRef.current !== null) window.clearTimeout(wheelSettleTimerRef.current);
         setSaveFailed(false);
         setEditingTextId(null);
+        setCollageModal(null);
       }
+      setLoadFailed(!!ev.payload.loadFailed);
       setSaveFailed(!!ev.payload.saveFailed);
       const hadItems = current.items.length;
       useBoardStore.getState().hydrate(ev.payload, true);
-      if (hadItems === 0 && ev.payload.items.length > 0) {
+      if (current.boardId===ev.payload.boardId && hadItems === 0 && ev.payload.items.length > 0) {
         requestAnimationFrame(() => fitAll(ev.payload.items));
       }
     });
@@ -354,7 +381,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     let unlistenDrop: Promise<() => void> = Promise.resolve(() => {});
     try {
       unlistenDrop = getCurrentWebview().onDragDropEvent((ev) => {
-        if (!alive) return;
+        if (!alive || document.querySelector(".boardCutout, dialog:modal")) return;
         if (ev.payload.type === "enter" || ev.payload.type === "over") {
           setDropActive(true);
         } else if (ev.payload.type === "leave") {
@@ -366,14 +393,16 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
           const vp = vpRef.current;
           const wx = el ? (el.clientWidth * 0.5 - vp.panX) / vp.zoom : 0;
           const wy = el ? (el.clientHeight * 0.5 - vp.panY) / vp.zoom : 0;
+          const active = boardScope();
           void invoke<BoardStateDto>("add_external_images_to_board", {
             paths: ev.payload.paths,
             anchorX: wx,
             anchorY: wy,
           })
             .then((dto) => {
+              if (!active(dto)) return;
               useBoardStore.getState().hydrate(dto, true);
-              flash("已添加素材到画板");
+              flash(importMessage(dto,"已添加素材到画板"));
             })
             .catch((e) => flash(String(e)));
         }
@@ -422,6 +451,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
       setDropActive(false);
       if (!e.dataTransfer) return;
 
+      const active = boardScope();
       const captured = captureDataTransferSync(e.dataTransfer);
       const rect = stageRef.current?.getBoundingClientRect();
       const vp = vpRef.current;
@@ -429,7 +459,8 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
       const baseWx = rect ? (e.clientX - rect.left - vp.panX) / z : 0;
       const baseWy = rect ? (e.clientY - rect.top - vp.panY) / z : 0;
 
-      const { payloads, folderName } = await resolveDropPayloads(captured);
+      const { payloads, folderName, truncated } = await resolveDropPayloads(captured);
+      if (!active()) return;
       if (!payloads.length) {
         flash("未识别到可放入画板的图片、动图或文字");
         return;
@@ -439,17 +470,28 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         flash("正在导入网页内容…", 4000);
       }
 
+      const board = useBoardStore.getState();
+      const room = Math.max(0,board.maxItems-board.items.length);
+      if (payloads.length > room) {
+        flash(`画板还可添加 ${room} 项，本次未导入`);
+        return;
+      }
       let added = 0;
       let lastErr: string | null = null;
       const cols = payloads.length > 3 ? Math.ceil(Math.sqrt(payloads.length)) : payloads.length;
 
       for (let idx = 0; idx < payloads.length; idx++) {
-        const p = payloads[idx];
-        const col = idx % cols;
-        const row = Math.floor(idx / cols);
-        const ax = baseWx + col * 320;
-        const ay = baseWy + row * 240;
+        if (!active()) return;
+        const entry = payloads[idx];
+        const ax = baseWx + (added % cols) * 384;
+        const ay = baseWy + Math.floor(added / cols) * 384;
         try {
+          const p = entry.type === "file" ? await fileToPayload(entry.file) : entry;
+          if (!active()) return;
+          if (!p) {
+            lastErr = "文件为空、过大或无法读取";
+            continue;
+          }
           let dto: BoardStateDto;
           if (p.type === "media") {
             dto = await invoke<BoardStateDto>("add_media_bytes_to_board", {
@@ -477,6 +519,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
               anchorY: ay,
             });
           }
+          if (!active(dto)) return;
           useBoardStore.getState().hydrate(dto, true);
           added++;
         } catch (err) {
@@ -484,8 +527,11 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         }
       }
 
+      if (!active()) return;
       if (added > 0) {
-        if (folderName) {
+        if (lastErr || truncated) {
+          flash(importMessage({importReport:{added,skipped:payloads.length-added,truncated:!!truncated}},""),3200);
+        } else if (folderName) {
           flash(`已从文件夹「${folderName}」导入 ${added} 项素材`);
         } else if (added === 1) {
           const single = payloads[0];
@@ -517,6 +563,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
   // Actions
   const handleAddFiles = useCallback(async () => {
     setOpenMenu(null);
+    const active = boardScope();
     const picked = await openDialog({
       multiple: true,
       filters: [
@@ -526,7 +573,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         },
       ],
     });
-    if (!picked) return;
+    if (!picked || !active()) return;
     const paths = Array.isArray(picked) ? picked : [picked];
     if (!paths.length) return;
     try {
@@ -535,8 +582,9 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         anchorX: null,
         anchorY: null,
       });
+      if (!active(dto)) return;
       useBoardStore.getState().hydrate(dto, true);
-      flash(`已添加 ${paths.length} 项素材`);
+      flash(importMessage(dto,"已添加素材"));
     } catch (err) {
       flash(String(err));
     }
@@ -581,6 +629,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
           : item.textContent || ""
       ).trim();
       if (!source || translatingTextId) return;
+      const {boardId, incognito} = useBoardStore.getState();
       setContextMenu(null);
       setTranslatingTextId(item.id);
       try {
@@ -598,27 +647,17 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
           flash("未获取到译文");
           return;
         }
-        useBoardStore.getState().pushUndoSnapshot();
-        useBoardStore.getState().updateItemsLive(
-          (list) =>
-            list.map((it) =>
-              it.id === item.id
-                ? {
-                    ...it,
-                    textStyle: "translate",
-                    textSecondary: source,
-                    textContent: translated,
-                    sourceLabel: res.engineLabel ? `翻译 · ${res.engineLabel}` : "双语文字块",
-                    displayH: Math.max(it.displayH, 160),
-                  }
-                : it,
-            ),
-          false,
-        );
+        const result = useBoardStore.getState().applyTranslation({boardId, incognito}, item, source, translated, res.engineLabel);
+        if (result === "gone") return;
+        if (result === "changed") {
+          flash("文字已更改，请重新翻译");
+          return;
+        }
         schedulePersist();
-        flash("已就地转为双语翻译卡片");
+        flash("已翻译");
       } catch (err) {
-        flash(String(err), 3200);
+        const current = useBoardStore.getState();
+        if (current.boardId === boardId && current.incognito === incognito) flash(String(err), 3200);
       } finally {
         setTranslatingTextId(null);
       }
@@ -652,12 +691,14 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         const vp = vpRef.current;
         const wx = anchor ? anchor.x : el ? (el.clientWidth * 0.5 - vp.panX) / vp.zoom : null;
         const wy = anchor ? anchor.y : el ? (el.clientHeight * 0.5 - vp.panY) / vp.zoom : null;
+        const active = boardScope();
         const dto = await invoke<BoardStateDto>("paste_clipboard_to_board", {
           anchorX: wx,
           anchorY: wy,
         });
+        if (!active(dto)) return;
         useBoardStore.getState().hydrate(dto, true);
-        flash("已粘贴剪贴板内容到画板");
+        flash(importMessage(dto,"已粘贴剪贴板内容到画板"));
       } catch (err) {
         flash(String(err));
       }
@@ -665,14 +706,40 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     [flash],
   );
 
-  const handleRemoveSelected = useCallback(async () => {
-    const ids = useBoardStore.getState().selectedIds;
+  const removing = useRef(false);
+  const removeItems = useCallback(async (clear:boolean) => {
+    if (removing.current) return;
+    const {items, selectedIds, boardId, boardName, incognito} = useBoardStore.getState();
+    const ids = clear ? items.map(i=>i.id) : selectedIds;
     if (!ids.length) return;
+    const active = boardScope();
+    removing.current = true;
     setOpenMenu(null);
-    const dto = await invoke<BoardStateDto>("remove_board_items", { ids });
-    useBoardStore.getState().hydrate(dto, false);
-    flash(`已移除 ${ids.length} 张图片`);
-  }, [flash]);
+    setContextMenu(null);
+    try {
+      if (clear && !await ask(`清空「${boardName}」中的 ${ids.length} 项素材？此操作无法撤销。`,
+          {title:"清空画板",kind:"warning",okLabel:"清空",cancelLabel:"取消"})) return;
+      if (!active()) return;
+      await persistNow();
+      if (!active()) return;
+      const dto = await invoke<BoardStateDto>(clear ? "clear_board" : "remove_board_items", {boardId,incognito,ids});
+      // The update event may already have arrived, followed by another import.
+      // Never replay the older removal response over those newer cards.
+      const current = useBoardStore.getState();
+      if (current.boardId !== boardId || current.incognito !== incognito) return;
+      const removed = new Set(ids);
+      if (current.items.some(item=>removed.has(item.id))) {
+        if (!active(dto)) return;
+        current.hydrate(dto, false);
+      }
+      flash(clear ? "画板已清空" : `已移除 ${ids.length} 项素材`);
+    } catch (error) {
+      if (active()) flash(String(error));
+    } finally {
+      removing.current = false;
+    }
+  }, [flash,persistNow]);
+  const handleRemoveSelected = useCallback(()=>removeItems(false),[removeItems]);
 
   const handleCopySingle = useCallback(
     async (id: string) => {
@@ -691,8 +758,11 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
   const handleSaveSingle = useCallback(
     async (id: string, saveAs: boolean) => {
       setOpenMenu(null);
+      const active = boardScope();
+      const { boardId, incognito, items } = useBoardStore.getState();
+      const origin = { boardId, incognito };
       try {
-        const item = useBoardStore.getState().items.find((i) => i.id === id);
+        const item = items.find((i) => i.id === id);
         let customPath: string | null = null;
         if (saveAs) {
           const isGif = item?.kind === "gif";
@@ -709,13 +779,13 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                 ? [{ name: "GIF 动图", extensions: ["gif"] }]
                 : [{ name: "PNG 图像", extensions: ["png"] }],
           });
-          if (!picked) return;
+          if (!picked || !active()) return;
           customPath = picked;
         }
-        await invoke<string>("save_board_item", { id, customPath });
-        flash(saveAs ? "已另存文件" : "已保存到默认目录");
+        await invoke<string>("save_board_item", { id, customPath, origin });
+        if (active()) flash(saveAs ? "已另存文件" : "已保存到默认目录");
       } catch (err) {
-        flash(String(err));
+        if (active()) flash(String(err));
       }
     },
     [flash],
@@ -726,21 +796,27 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
       setOpenMenu(null);
       if (busyBatch) return;
       setBusyBatch(true);
+      const active = boardScope();
+      const { boardId, incognito, items } = useBoardStore.getState();
+      const origin = { boardId, incognito };
       try {
+        const targets = ids.length ? ids : items.map((item) => item.id);
+        if (!targets.length) return;
         const res = await invoke<{
           saved: number;
           failed: string[];
-          incognito: boolean;
-        }>("save_board_items", { ids, view });
-        if (res.failed.length) {
-          flash(`已保存 ${res.saved} 张，${res.failed.length} 张失败`, 3200);
-        } else if (res.incognito) {
-          flash(`已保存 ${res.saved} 张（无痕模式不记入历史）`);
-        } else if (!view) {
-          flash(`已保存 ${res.saved} 张到默认目录`);
-        }
+          notIndexed?: number;
+          viewError?: string | null;
+        }>("save_board_items", { ids: targets, view, origin });
+        if (!active()) return;
+        const messages = [`已保存 ${res.saved} 项`];
+        if (res.failed.length) messages.push(`${res.failed.length} 项失败（${res.failed[0]}）`);
+        if (res.notIndexed) messages.push(`其中 ${res.notIndexed} 张图片未记入历史`);
+        if (res.viewError) messages.push(`无法打开文件夹（${res.viewError}）`);
+        if (messages.length > 1) flash(messages.join("，"), 5500);
+        else if (!view) flash(messages[0] + "到默认目录");
       } catch (err) {
-        flash(String(err));
+        if (active()) flash(String(err));
       } finally {
         setBusyBatch(false);
       }
@@ -760,20 +836,36 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     [flash],
   );
 
-  const openingCutout = useRef(false);
-  const handleCutout = useCallback(async (id: string) => {
-    setContextMenu(null);
-    setOpenMenu(null);
-    if (openingCutout.current) return;
-    openingCutout.current = true;
-    try {
-      await invoke("matting_board_item", { id });
-    } catch (err) {
-      flash(String(err));
-    } finally {
-      openingCutout.current = false;
+  const [cutout,setCutout]=useState<{ids:string[],boardId:string,privateMode:boolean}|null>(null)
+  const closeCutout=useCallback(()=>setCutout(null),[])
+  const handleCutout = useCallback(async (id: string|string[]) => {
+    setContextMenu(null);setOpenMenu(null)
+    const state=useBoardStore.getState()
+    try{
+      await persistNow()
+      setCutout({ids:Array.isArray(id)?id:[id],boardId:state.boardId,privateMode:state.incognito})
+    }catch(err){flash(String(err))}
+  },[persistNow,flash])
+  const applyCutout=async(id:string,replace:boolean,selection:string[]=[id])=>{
+    const dto=await invoke<BoardStateDto>("get_board_state")
+    const state=useBoardStore.getState()
+    if(!cutout||dto.boardId!==cutout.boardId||dto.incognito!==cutout.privateMode)return
+    if(state.boardId!==dto.boardId||state.incognito!==dto.incognito)return
+    if(replace)state.pushUndoSnapshot()
+    state.hydrate(dto,false)
+    state.setSelectedIds(selection)
+    state.setFocusedReturn(null,null)
+    const item=dto.items.find(i=>i.id===id), stage=stageRef.current
+    if(!stage||!item)return
+    const vp={...vpRef.current}
+    const reveal=(pos:number,size:number,limit:number,pan:number)=>{
+      const a=pos*vp.zoom+pan,w=size*vp.zoom
+      return a>=0&&a+w<=limit?pan:Math.round((limit-w)/2-pos*vp.zoom)
     }
-  }, [flash]);
+    vp.panX=reveal(item.x,item.displayW,stage.clientWidth,vp.panX)
+    vp.panY=reveal(item.y,item.displayH,stage.clientHeight-80,vp.panY)
+    vpRef.current=vp;state.setViewport(vp);schedulePersist()
+  }
 
   const handleOcrSingle = useCallback(
     async (id: string, translate: boolean) => {
@@ -791,12 +883,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     await invoke("hide_board");
   }, [persistNow]);
 
-  const handleClearBoard = useCallback(async () => {
-    setOpenMenu(null);
-    const dto = await invoke<BoardStateDto>("clear_board");
-    useBoardStore.getState().hydrate(dto, false);
-    flash("画板已清空");
-  }, [flash]);
+  const handleClearBoard = useCallback(()=>removeItems(true),[removeItems]);
 
   const handleToggleAlwaysOnTop = useCallback(async () => {
     const next = !useBoardStore.getState().alwaysOnTop;
@@ -903,10 +990,15 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
   useEffect(()=>{
     if (!items.length) return;
     const ids=items.map(item=>item.id);
+    const active = boardScope();
+    const selection = useBoardStore.getState().selectedIds;
+    let cancelled = false;
     void invoke<string|null>("take_board_focus",{ids}).then(id=>{
       if(!id)return;
       requestAnimationFrame(()=>{
         const s=useBoardStore.getState(), el=stageRef.current;
+        if (cancelled || !active() || s.selectedIds.length !== selection.length ||
+            s.selectedIds.some((value, i)=>value!==selection[i])) return;
         const item=s.items.find(i=>i.id===id);
         if(!item||!el)return;
         const back=s.preFocusViewport??{...vpRef.current};
@@ -919,6 +1011,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         applyDomViewport(vp);s.setViewport(vp);s.setFocusedReturn(id,back);s.setSelectedIds([id]);
       });
     }).catch(()=>{});
+    return ()=>{ cancelled = true; };
   },[items.length,items.at(-1)?.id,applyDomViewport]);
 
   useImperativeHandle(
@@ -957,7 +1050,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         schedulePersist();
       },
       persistNow,
-      isBusy: () => busyBatch || Boolean(collageModal) || activePointerOpRef.current,
+      isBusy: () => busyBatch || Boolean(cutout) || Boolean(collageModal) || activePointerOpRef.current,
       toggleAlwaysOnTop: handleToggleAlwaysOnTop,
       toggleHideOnCapture: handleToggleHideOnCapture,
       toggleGrid: () => {
@@ -984,7 +1077,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     [
       applyDomViewport,
       busyBatch,
-      collageModal,
+      cutout, collageModal,
       fitAll,
       flash,
       handleAddFiles,
@@ -1020,13 +1113,13 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
   // Global Keyboard Shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (shortcutsDisabled) return;
+      if (shortcutsDisabled || cutout) return;
       const target = e.target instanceof Element ? e.target : null;
       const inEditable = Boolean(
         target?.closest("input,textarea,select,[contenteditable='true']"),
       );
       if (collageModal) {
-        if (e.key === "Escape") setCollageModal(null);
+        if (e.key === "Escape" && !collageBusy.current) setCollageModal(null);
         return;
       }
       if (inEditable) return;
@@ -1137,7 +1230,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
     };
   }, [
     shortcutsDisabled,
-    collageModal,
+    cutout, collageModal,
     openMenu,
     contextMenu,
     fitAll,
@@ -1284,13 +1377,14 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
       setContextMenu(null);
 
       const store = useBoardStore.getState();
+      const transfer=!!document.querySelector(".boardLibrary.side")
       const additive = e.ctrlKey || e.metaKey || e.shiftKey;
-      if (additive) {
+      if (additive && !(transfer&&e.ctrlKey)) {
         store.toggleSelect(item.id, true);
         return;
       }
       if (!store.selectedIds.includes(item.id)) {
-        store.toggleSelect(item.id, false);
+        store.toggleSelect(item.id, additive);
       }
 
       const dragIds = new Set(useBoardStore.getState().selectedIds);
@@ -1301,6 +1395,9 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
       const startBox = getBoundingBox(movingItems);
       if (!startBox) return;
 
+      const startState=useBoardStore.getState()
+      let over:HTMLElement|null=null
+      const dropTarget=(ev:PointerEvent)=>transfer?document.elementFromPoint(ev.clientX,ev.clientY)?.closest<HTMLElement>("[data-board-target]")??null:null
       const origPositions = new Map(movingItems.map((i) => [i.id, { x: i.x, y: i.y }]));
       const startX = e.clientX;
       const startY = e.clientY;
@@ -1322,6 +1419,10 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
           pushedUndo = true;
         }
 
+        if(transfer){
+          const hover=dropTarget(ev)
+          if(hover!==over){over?.removeAttribute("data-over");over=hover;over?.setAttribute("data-over","")}
+        }
         let dx = rawDx;
         let dy = rawDy;
         if (!ev.altKey && otherItems.length > 0) {
@@ -1361,7 +1462,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         }
       };
 
-      const onUp = () => {
+      const onUp = (event:PointerEvent) => {
         if (dragRaf) {
           cancelAnimationFrame(dragRaf);
           applyDrag();
@@ -1370,6 +1471,17 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         setSnapGuides([]);
+        over?.removeAttribute("data-over")
+        const target=dropTarget(event)?.dataset.boardTarget
+        if(!pushedUndo&&transfer&&e.ctrlKey&&store.selectedIds.includes(item.id))store.toggleSelect(item.id,true)
+        if(transfer&&pushedUndo&&document.elementFromPoint(event.clientX,event.clientY)?.closest(".boardLibrary")){
+          const now=useBoardStore.getState()
+          if(now.incognito!==startState.incognito||now.boardId!==startState.boardId)return
+          const originals=new Map(movingItems.map(i=>[i.id,i]))
+          useBoardStore.setState({items:now.items.map(i=>originals.get(i.id)??i),arrangeMode:startState.arrangeMode,past:startState.past,future:startState.future})
+          if(target)window.dispatchEvent(new CustomEvent("board-transfer",{detail:{target,ids:[...dragIds],copy:event.ctrlKey}}))
+          return
+        }
         if (pushedUndo) {
           schedulePersist();
         }
@@ -1541,7 +1653,10 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
   );
 
   const openCollage = (mode: CollageMode) => {
+    // Return to the persistent trigger when the selected menu item unmounts.
+    (openMenu === "save" ? saveTrigger : collageTrigger).current?.focus({ preventScroll: true });
     setOpenMenu(null);
+    if (collageBusy.current) return;
     const list = selectedItems.length >= 2 ? selectedItems : items;
     if (mode !== "free" && list.length < 2) {
       flash("至少需要 2 项素材");
@@ -1551,7 +1666,8 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
       flash("画板暂无素材");
       return;
     }
-    setCollageModal({ items: list, mode });
+    const { boardId, incognito } = useBoardStore.getState();
+    setCollageModal({ items: list, mode, origin: { boardId, incognito } });
   };
 
   const toggleMaximize = async () => {
@@ -1934,7 +2050,11 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         )}
 
         {/* Toast Feedback */}
-        {saveFailed && (
+        {loadFailed ? (
+          <div role="alert" className="absolute top-3 left-1/2 z-50 w-max max-w-[90%] -translate-x-1/2 rounded-xl bg-slate-900 px-4 py-2 text-sm text-slate-100 shadow">
+            原画板无法读取，已暂停自动保存。请先导出新增内容，再检查文件并重启。
+          </div>
+        ) : saveFailed && (
           <div role="alert" className="absolute top-3 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-slate-900 px-4 py-2 text-sm text-slate-100 shadow">
             画板未保存
             <button className="ml-3 text-sky-300" onClick={() => void persistNow().catch(() => {})}>重试</button>
@@ -2101,10 +2221,10 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                         <span>翻译图片</span>
                       </button>
                       {targetItem.kind === "image" && (
-                        <button type="button" onClick={() => void handleCutout(targetItem.id)}
+                        <button type="button" onClick={() => void handleCutout(selectedItems.length > 1 && selectedIds.includes(targetItem.id) ? selectedItems.filter(i=>i.kind==="image").map(i=>i.id) : targetItem.id)}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10">
                           <Scissors size={13} className="text-sky-300" />
-                          <span>抠图</span>
+                          <span>{selectedItems.filter(i=>i.kind==="image").length>1 && selectedIds.includes(targetItem.id) ? "批量抠图" : "抠图"}</span>
                         </button>
                       )}
                       <button
@@ -2191,7 +2311,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
           <div
             data-board-popover="true"
             onPointerDown={(e) => e.stopPropagation()}
-            className="absolute bottom-11 left-1/2 z-30 flex flex-wrap justify-center max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-2xl border border-white/20 bg-slate-950/88 px-2 py-1.5 text-xs shadow-2xl backdrop-blur-xl [&>button]:shrink-0"
+            className="ys-board-tools absolute bottom-11 left-1/2 z-30 flex flex-wrap justify-center max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-2xl border border-white/20 bg-slate-950/88 px-2 py-1.5 text-xs shadow-2xl backdrop-blur-xl [&>button]:shrink-0"
           >
             {/* CASE 1: No Selection */}
             {selectedItems.length === 0 && (
@@ -2255,6 +2375,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                   <button
                     type="button"
                     disabled={!items.length}
+                    ref={collageTrigger}
                     onClick={() => setOpenMenu((m) => (m === "collage" ? null : "collage"))}
                     className="flex h-8 items-center gap-1 rounded-xl px-2.5 text-slate-100 transition hover:bg-white/12 disabled:opacity-40"
                   >
@@ -2292,6 +2413,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                   <button
                     type="button"
                     disabled={!items.length || busyBatch}
+                    ref={saveTrigger}
                     onClick={() => setOpenMenu((m) => (m === "save" ? null : "save"))}
                     className="glass-btn-sky flex h-8 items-center gap-1 rounded-xl px-3 font-medium disabled:opacity-40"
                   >
@@ -2530,6 +2652,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                 <span className="px-2 font-mono text-[11px] text-sky-300">
                   已选 {selectedItems.length}
                 </span>
+                {selectedItems.some(i=>i.kind==="image")&&<button className="flex h-8 items-center gap-1 rounded-xl px-2 hover:bg-white/10" onClick={()=>void handleCutout(selectedItems.filter(i=>i.kind==="image").map(i=>i.id))}><Scissors size={14}/>{selectedItems.filter(i=>i.kind==="image").length>1?"批量抠图":"抠图"}</button>}
 
                 <div className="relative">
                   <button
@@ -2630,6 +2753,7 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
                 <div className="relative">
                   <button
                     type="button"
+                    ref={collageTrigger}
                     onClick={() => setOpenMenu((m) => (m === "collage" ? null : "collage"))}
                     className="flex h-8 items-center gap-1 rounded-xl px-2.5 text-slate-100 transition hover:bg-white/12"
                   >
@@ -2774,11 +2898,14 @@ export const StagedTrayApp: React.FC<StagedTrayAppProps> = ({
         )}
       </div>
 
+      {cutout&&<React.Suspense fallback={null}><BoardCutout {...cutout} close={closeCutout} done={applyCutout}/></React.Suspense>}
       {collageModal && (
         <CollageModal
           items={collageModal.items}
           initialMode={collageModal.mode}
-          getPreviewUrl={(id) => getBoardImageUrl(id, "mid")}
+          origin={collageModal.origin}
+          exportLock={collageBusy}
+          getPreviewUrl={previewCollageImage}
           onClose={() => setCollageModal(null)}
           onDone={(msg) => flash(msg)}
         />

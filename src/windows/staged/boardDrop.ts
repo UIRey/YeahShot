@@ -61,14 +61,16 @@ export function captureDataTransferSync(dt: DataTransfer): CapturedDropSync {
   return { entries, files, html, uriList, plainText };
 }
 
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  const chunk = 0x8000;
-  const parts: string[] = [];
-  for (let i = 0; i < bytes.length; i += chunk) {
-    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunk)));
-  }
-  return btoa(parts.join(""));
+function fileBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const data = String(reader.result);
+      resolve(data.slice(data.indexOf(",") + 1));
+    };
+    reader.onerror = reader.onabort = () => reject(new Error("无法读取文件"));
+    reader.readAsDataURL(file);
+  });
 }
 
 async function rasterizeSvgToPngBase64(svgTextOrDataUrl: string): Promise<string | null> {
@@ -145,7 +147,7 @@ async function collectFilesFromEntries(
   out: File[] = [],
 ): Promise<File[]> {
   for (const entry of entries) {
-    if (out.length >= MAX_FILES_PER_DROP) break;
+    if (out.length > MAX_FILES_PER_DROP) break;
     if (entry.isFile) {
       const f = await readEntryFile(entry as FileSystemFileEntry);
       if (f && isSupportedDroppedFile(f)) {
@@ -169,7 +171,7 @@ function isSupportedDroppedFile(f: File): boolean {
   return false;
 }
 
-async function fileToPayload(file: File): Promise<BoardDropPayload | null> {
+export async function fileToPayload(file: File): Promise<BoardDropPayload | null> {
   const typeLower = (file.type || "").toLowerCase();
   const isSvg = typeLower === "image/svg+xml" || /\.svg$/i.test(file.name);
   const isImage = typeLower.startsWith("image/") || IMAGE_EXT_RE.test(file.name);
@@ -184,12 +186,11 @@ async function fileToPayload(file: File): Promise<BoardDropPayload | null> {
 
   if (isImage) {
     if (file.size === 0 || file.size > MAX_MEDIA_BYTES) return null;
-    const buf = await file.arrayBuffer();
     return {
       type: "media",
       name: file.name || undefined,
       mime: file.type || undefined,
-      base64: arrayBufferToBase64(buf),
+      base64: await fileBase64(file),
     };
   }
 
@@ -213,7 +214,7 @@ function extractRefererOrigin(url: string): string | undefined {
 
 export async function resolveDropPayloads(
   captured: CapturedDropSync,
-): Promise<{ payloads: BoardDropPayload[]; folderName?: string }> {
+): Promise<{ payloads: (BoardDropPayload | {type:"file";file:File})[]; folderName?: string; truncated?:boolean }> {
   // 1) Local files & folders (Windows Explorer, desktop, macOS Finder, browser synthesized blobs)
   let folderName: string | undefined;
   let candidateFiles: File[] = [];
@@ -223,17 +224,15 @@ export async function resolveDropPayloads(
     candidateFiles = await collectFilesFromEntries(captured.entries);
   }
   if (candidateFiles.length === 0 && captured.files.length > 0) {
-    candidateFiles = captured.files.filter(isSupportedDroppedFile).slice(0, MAX_FILES_PER_DROP);
+    candidateFiles = captured.files.filter(isSupportedDroppedFile).slice(0, MAX_FILES_PER_DROP+1);
   }
   if (candidateFiles.length > 0) {
-    const payloads: BoardDropPayload[] = [];
-    for (const f of candidateFiles) {
-      const p = await fileToPayload(f);
-      if (p) payloads.push(p);
-    }
-    if (payloads.length > 0) {
-      return { payloads, folderName };
-    }
+    // Keep only file handles until the preceding upload has completed.
+    return {
+      payloads: candidateFiles.slice(0, MAX_FILES_PER_DROP).map(file=>({type:"file" as const,file})),
+      folderName,
+      truncated:candidateFiles.length>MAX_FILES_PER_DROP,
+    };
   }
 
   // 2) Dragged webpage HTML (images or rich content from Chrome / Edge / Firefox / Electron)

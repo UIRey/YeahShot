@@ -26,6 +26,27 @@ pub enum HistoryKind {
     Color,
 }
 
+/// Cheap change detector for externally saved originals. Old records have no stamp.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok().filter(|t| *t >= std::time::UNIX_EPOCH),
+        }
+    }
+
+    fn capture(path: &str) -> Option<Self> {
+        if path.is_empty() { return None; }
+        fs::metadata(path).ok().map(|meta| Self::from_meta(&meta))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryItem {
@@ -50,6 +71,8 @@ pub struct HistoryItem {
     pub height: u32,
     #[serde(default)]
     pub saved_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_stamp: Option<FileStamp>,
     #[serde(default)]
     pub thumb_file: String,
     /// Color picker fields
@@ -119,6 +142,7 @@ struct QueuedScreenshotTask {
     width: u32,
     height: u32,
     saved_path: String,
+    file_stamp: Option<FileStamp>,
     encoded_png: Option<Vec<u8>>,
     max_mb: u32,
     retention_days: u32,
@@ -154,11 +178,76 @@ impl Default for AsyncHistoryQueue {
 }
 
 struct HistoryCore {
+    clear_epoch: AtomicU64,
     usage: Mutex<Option<u64>>,
     mu: Mutex<HistoryIndex>,
     thumbs_dir: PathBuf,
     originals_dir: PathBuf,
     index_path: PathBuf,
+}
+
+// Stage only metadata and small on-disk thumbnails. A board export owns
+// neither the user's output files nor a second copy of their pixel buffers.
+pub(crate) struct BoardHistoryBatch {
+    core: Arc<HistoryCore>,
+    epoch: u64,
+    pending: Vec<HistoryItem>,
+}
+
+impl HistoryStore {
+    pub(crate) fn board_batch(&self) -> BoardHistoryBatch {
+        BoardHistoryBatch {
+            core: self.core.clone(),
+            epoch: self.core.clear_epoch.load(Ordering::Acquire),
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl BoardHistoryBatch {
+    pub(crate) fn stage(&mut self, rgba: &[u8], w: u32, h: u32, path: String) {
+        if self.core.clear_epoch.load(Ordering::Acquire) != self.epoch {
+            return;
+        }
+        let id = HistoryStore::next_id();
+        let file_stamp = FileStamp::capture(&path);
+        let thumb = self.core.save_thumbnail_jpeg(&id, rgba, w, h);
+        self.pending.push(HistoryCore::screenshot_item(
+            id, Utc::now().timestamp(), Local::now().format("%m-%d %H:%M").to_string(),
+            w, h, path, file_stamp, thumb,
+        ));
+    }
+
+    pub(crate) fn finish(&mut self, max_mb: u32, days: u32) -> usize {
+        if self.pending.is_empty() {
+            return 0;
+        }
+        let mut index = self.core.mu.lock();
+        // Check under the same lock as clear_now so stale exports cannot
+        // repopulate a history that was cleared during encoding.
+        if self.core.clear_epoch.load(Ordering::Acquire) != self.epoch {
+            return 0;
+        }
+        index.items.splice(0..0, self.pending.iter().rev().cloned());
+        self.core.prune_locked(&mut index, max_mb, days, true);
+        // commit reloads the previous index on failure. Count by fresh ID,
+        // since an older entry may already refer to the same Save As path.
+        let retained: std::collections::HashSet<_> =
+            index.items.iter().map(|item| item.id.as_str()).collect();
+        let total = self.pending.len();
+        self.pending.retain(|item| !retained.contains(item.id.as_str()));
+        total - self.pending.len()
+    }
+}
+
+impl Drop for BoardHistoryBatch {
+    fn drop(&mut self) {
+        for item in &self.pending {
+            if !item.thumb_file.is_empty() {
+                let _ = fs::remove_file(self.core.thumbs_dir.join(&item.thumb_file));
+            }
+        }
+    }
 }
 
 pub struct HistoryStore {
@@ -196,6 +285,7 @@ impl HistoryStore {
 
         Self {
             core: Arc::new(HistoryCore {
+                clear_epoch: AtomicU64::new(0),
                 usage: Mutex::new(None),
                 mu: Mutex::new(index),
                 thumbs_dir,
@@ -276,6 +366,7 @@ impl HistoryStore {
                                 width,
                                 height,
                                 saved_path,
+                                file_stamp,
                                 encoded_png,
                                 max_mb,
                                 retention_days,
@@ -315,6 +406,7 @@ impl HistoryStore {
                                 eff_rgba,
                                 (eff_w, eff_h),
                                 saved_path,
+                                file_stamp,
                                 encoded_png.as_deref(),
                                 max_mb,
                                 retention_days,
@@ -359,6 +451,7 @@ impl HistoryStore {
         let id = Self::next_id();
         let created_at = Utc::now().timestamp();
         let created_label = Local::now().format("%m-%d %H:%M").to_string();
+        let file_stamp = FileStamp::capture(&saved_path);
         let byte_cost = rgba
             .len()
             .saturating_add(encoded_png.as_ref().map_or(0, |p| p.len()));
@@ -381,6 +474,7 @@ impl HistoryStore {
                 width,
                 height,
                 saved_path,
+                file_stamp,
                 encoded_png,
                 max_mb,
                 retention_days,
@@ -400,6 +494,7 @@ impl HistoryStore {
             &rgba,
             (width, height),
             saved_path,
+            file_stamp,
             encoded_png.as_deref(),
             max_mb,
             retention_days,
@@ -428,93 +523,67 @@ impl HistoryStore {
         fs::read(path).ok()
     }
 
-    /// Reads the FULL-RESOLUTION lossless image for a history item:
-    /// 1) Saved file on disk (`saved_path`) if it still exists;
-    /// 2) Cached lossless original PNG in `history/originals/{id}.png`;
-    /// 3) Fallback to `thumbs/{id}.jpg` only for legacy records without an original.
-    pub fn read_full_image_bytes(&self, id: &str) -> Option<Vec<u8>> {
-        let _ = self.flush_pending(Duration::from_millis(800));
-        let saved_path = {
-            let guard = self.core.mu.lock();
-            guard
-                .items
-                .iter()
-                .find(|it| it.id == id)
-                .map(|it| it.saved_path.clone())
+    // Never substitute a preview for an original: callers export, copy or
+    // import these bytes, and JPEG thumbnails lose alpha and animation.
+    fn original_file(&self, id: &str) -> Option<(PathBuf, fs::File, bool)> {
+        let lookup = || {
+            let index = self.core.mu.lock();
+            let item = index.items.iter().find(|item| item.id == id)?;
+            Some((item.saved_path.clone(), item.kind == HistoryKind::Gif, item.file_stamp))
         };
-        if let Some(p) = saved_path {
-            if !p.is_empty() {
-                if let Ok(bytes) = fs::read(&p) {
-                    return Some(bytes);
+        let (saved, gif, stamp) = lookup().or_else(|| {
+            let _ = self.flush_pending(Duration::from_millis(800));
+            lookup()
+        })?;
+        if !saved.is_empty() {
+            let path = PathBuf::from(saved);
+            if let Ok(file) = fs::File::open(&path) {
+                let meta = file.metadata().ok()?;
+                if meta.is_file() && stamp.is_none_or(|s| s == FileStamp::from_meta(&meta)) {
+                    return Some((path, file, gif));
                 }
             }
         }
-        let safe_id = HistoryCore::sanitize_id(id);
-        if !safe_id.is_empty() {
-            let orig_gif = self.core.originals_dir.join(format!("{safe_id}.gif"));
-            if let Ok(bytes) = fs::read(orig_gif) {
-                return Some(bytes);
-            }
-            let orig = self.core.originals_dir.join(format!("{safe_id}.png"));
-            if let Ok(bytes) = fs::read(orig) {
-                return Some(bytes);
-            }
+        if id.is_empty() || HistoryCore::sanitize_id(id) != id {
+            return None;
         }
-        self.read_thumbnail_bytes(id)
+        let ext = if gif { "gif" } else { "png" };
+        let path = self.core.originals_dir.join(format!("{id}.{ext}"));
+        let file = fs::File::open(&path).ok()?;
+        Some((path, file, gif))
     }
 
-    /// Resolves an existing on-disk lossless `.png` file path for a history item,
-    /// enabling zero-copy hard-linking into the infinite board without re-encoding.
+    pub fn read_full_image_bytes(&self, id: &str) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let (_, mut file, gif) = self.original_file(id)?;
+        let before = FileStamp::from_meta(&file.metadata().ok()?);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(usize::try_from(before.len).ok()?).ok()?;
+        file.read_to_end(&mut bytes).ok()?;
+        if before != FileStamp::from_meta(&file.metadata().ok()?) {
+            return None;
+        }
+        let format = image::guess_format(&bytes).ok()?;
+        (gif == (format == image::ImageFormat::Gif)).then_some(bytes)
+    }
+
+    fn matching_path(&self, id: &str, format: image::ImageFormat) -> Option<PathBuf> {
+        use std::io::Read;
+        let (path, mut file, gif) = self.original_file(id)?;
+        if gif != (format == image::ImageFormat::Gif) {
+            return None;
+        }
+        let mut header = [0; 12];
+        file.read_exact(&mut header).ok()?;
+        (image::guess_format(&header).ok()? == format).then_some(path)
+    }
+
     pub fn resolve_png_path(&self, id: &str) -> Option<PathBuf> {
-        let _ = self.flush_pending(Duration::from_millis(800));
-        let saved_path = {
-            let guard = self.core.mu.lock();
-            guard
-                .items
-                .iter()
-                .find(|it| it.id == id)
-                .map(|it| it.saved_path.clone())
-        }?;
-        if !saved_path.is_empty() && saved_path.to_ascii_lowercase().ends_with(".png") {
-            let p = PathBuf::from(&saved_path);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        let safe_id = HistoryCore::sanitize_id(id);
-        if !safe_id.is_empty() {
-            let orig_png = self.core.originals_dir.join(format!("{safe_id}.png"));
-            if orig_png.is_file() {
-                return Some(orig_png);
-            }
-        }
-        None
+        self.matching_path(id, image::ImageFormat::Png)
     }
 
-    /// Resolves an existing on-disk `.gif` file path for a GIF history item (for CF_HDROP clipboard paste)
     pub fn resolve_gif_path(&self, id: &str) -> Option<PathBuf> {
-        let saved_path = {
-            let guard = self.core.mu.lock();
-            guard
-                .items
-                .iter()
-                .find(|it| it.id == id && it.kind == HistoryKind::Gif)
-                .map(|it| it.saved_path.clone())
-        }?;
-        if !saved_path.is_empty() {
-            let p = PathBuf::from(&saved_path);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        let safe_id = HistoryCore::sanitize_id(id);
-        if !safe_id.is_empty() {
-            let orig_gif = self.core.originals_dir.join(format!("{safe_id}.gif"));
-            if orig_gif.exists() {
-                return Some(orig_gif);
-            }
-        }
-        None
+        self.matching_path(id, image::ImageFormat::Gif)
     }
 
     pub fn add_translation(
@@ -554,6 +623,7 @@ impl HistoryStore {
             width,
             height,
             saved_path: String::new(),
+            file_stamp: None,
             thumb_file,
             color_hex: String::new(),
             color_rgb: String::new(),
@@ -589,6 +659,7 @@ impl HistoryStore {
         max_mb: u32,
         retention_days: u32,
     ) {
+        let file_stamp = FileStamp::capture(&saved_path);
         let _ = self.flush_pending(Duration::from_millis(800));
         let id = Self::next_id();
         let created_at = Utc::now().timestamp();
@@ -600,6 +671,7 @@ impl HistoryStore {
             rgba,
             (width, height),
             saved_path,
+            file_stamp,
             encoded_png,
             max_mb,
             retention_days,
@@ -649,6 +721,7 @@ impl HistoryStore {
             engine_label,
             width,
             height,
+            file_stamp: FileStamp::capture(&saved_path),
             saved_path,
             thumb_file: String::new(),
             color_hex: String::new(),
@@ -704,6 +777,7 @@ impl HistoryStore {
             width: 0,
             height: 0,
             saved_path: String::new(),
+            file_stamp: None,
             thumb_file: String::new(),
             color_hex: hex,
             color_rgb: rgb,
@@ -859,7 +933,11 @@ impl HistoryCore {
             .into_iter()
             .partition(|it| keep_favorites && it.favorite);
         guard.items = kept;
-        self.commit(&mut guard, removed)
+        let cleared = self.commit(&mut guard, removed);
+        if cleared {
+            self.clear_epoch.fetch_add(1, Ordering::Release);
+        }
+        cleared
     }
 
     fn sanitize_id(id: &str) -> String {
@@ -916,6 +994,7 @@ impl HistoryCore {
         rgba: &[u8],
         (width, height): (u32, u32),
         saved_path: String,
+        file_stamp: Option<FileStamp>,
         encoded_png: Option<&[u8]>,
         max_mb: u32,
         retention_days: u32,
@@ -933,7 +1012,21 @@ impl HistoryCore {
         } else if saved_path.is_empty() {
             self.save_original_png(&id, rgba, width, height);
         }
-        let item = HistoryItem {
+        let item = Self::screenshot_item(id, created_at, created_label, width, height, saved_path, file_stamp, thumb_file);
+        self.insert_and_prune(item, max_mb, retention_days);
+    }
+
+    fn screenshot_item(
+        id: String,
+        created_at: i64,
+        created_label: String,
+        width: u32,
+        height: u32,
+        saved_path: String,
+        file_stamp: Option<FileStamp>,
+        thumb_file: String,
+    ) -> HistoryItem {
+        HistoryItem {
             id,
             kind: HistoryKind::Screenshot,
             created_at,
@@ -950,6 +1043,7 @@ impl HistoryCore {
             width,
             height,
             saved_path,
+            file_stamp,
             thumb_file,
             color_hex: String::new(),
             color_rgb: String::new(),
@@ -957,8 +1051,7 @@ impl HistoryCore {
             color_oklch: String::new(),
             contrast_white: String::new(),
             contrast_black: String::new(),
-        };
-        self.insert_and_prune(item, max_mb, retention_days);
+        }
     }
 
     fn asset_paths(&self, id: &str, thumb_file: &str) -> Vec<PathBuf> {
@@ -1073,6 +1166,100 @@ impl HistoryCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_batch_respects_clear_and_failed_index_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "ys-board-history-{}-{}", std::process::id(), Utc::now().timestamp_micros()
+        ));
+        let store = HistoryStore::open_at(root.clone());
+        let output = root.join("user.png");
+        fs::write(&output, b"saved").unwrap();
+        let path = output.to_string_lossy().into_owned();
+        let mut stale = store.board_batch();
+        stale.stage(&[255; 16], 2, 2, path.clone());
+        assert!(store.clear(false));
+        stale.stage(&[255; 16], 2, 2, path.clone());
+        assert_eq!(stale.finish(200, 30), 0);
+        drop(stale);
+        assert_eq!(fs::read_dir(&store.core.thumbs_dir).unwrap().count(), 0);
+
+        let mut batch = store.board_batch();
+        batch.stage(&[255; 16], 2, 2, path.clone());
+        batch.stage(&[255; 16], 2, 2, "second.png".into());
+        assert!(store.core.mu.lock().items.is_empty());
+        assert_eq!(batch.finish(200, 30), 2);
+        drop(batch);
+        assert_eq!(store.core.mu.lock().items[0].saved_path, "second.png");
+
+        let blocked = store.core.index_path.with_added_extension("tmp");
+        fs::create_dir(&blocked).unwrap();
+        let mut failed = store.board_batch();
+        failed.stage(&[255; 16], 2, 2, path);
+        assert_eq!(failed.finish(200, 30), 0);
+        drop(failed);
+        assert_eq!(store.core.mu.lock().items.len(), 2);
+        assert_eq!(fs::read_dir(&store.core.thumbs_dir).unwrap().count(), 2);
+        assert_eq!(fs::read(output).unwrap(), b"saved");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replaced_png_is_rejected_after_restart_but_legacy_entries_still_load() {
+        let root = std::env::temp_dir().join(format!(
+            "ys-replaced-{}-{}", std::process::id(), Utc::now().timestamp_micros()
+        ));
+        let store = HistoryStore::open_at(root.clone());
+        let path = root.join("same.png");
+        let original = crate::commands::encode_rgba_to_png_bytes(&[120; 16], 2, 2).unwrap();
+        fs::write(&path, &original).unwrap();
+        store.add_screenshot(&[120; 16], 2, 2, path.to_string_lossy().into_owned(), 200, 30);
+        let id = store.core.mu.lock().items[0].id.clone();
+        drop(store);
+        let store = HistoryStore::open_at(root.clone());
+        assert_eq!(store.read_full_image_bytes(&id).unwrap(), original);
+        let other = crate::commands::encode_rgba_to_png_bytes(&[1; 4096], 32, 32).unwrap();
+        fs::write(&path, &other).unwrap();
+        assert!(store.read_full_image_bytes(&id).is_none());
+        assert!(store.resolve_png_path(&id).is_none());
+        let mut legacy = serde_json::to_value(&store.core.mu.lock().items[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("fileStamp");
+        store.core.mu.lock().items[0] = serde_json::from_value(legacy).unwrap();
+        assert_eq!(store.read_full_image_bytes(&id).unwrap(), other);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_original_never_exports_thumbnail_or_unindexed_file() {
+        let root = std::env::temp_dir().join(format!(
+            "ys-missing-{}-{}", std::process::id(), Utc::now().timestamp_micros()
+        ));
+        let store = HistoryStore::open_at(root.clone());
+        let path = root.join("saved.png");
+        let pixels = [11, 33, 55, 0].repeat(600);
+        let png = crate::commands::encode_rgba_to_png_bytes(&pixels, 600, 1).unwrap();
+        fs::write(&path, &png).unwrap();
+        store.add_screenshot(&pixels, 600, 1, path.to_string_lossy().into_owned(), 200, 30);
+        let id = store.core.mu.lock().items[0].id.clone();
+        assert_eq!(store.resolve_png_path(&id).as_ref(), Some(&path));
+        fs::write(&path, b"not an image").unwrap();
+        assert!(store.resolve_png_path(&id).is_none());
+        assert!(store.read_full_image_bytes(&id).is_none());
+        fs::remove_file(&path).unwrap();
+        assert!(store.read_thumbnail_bytes(&id).is_some());
+        assert!(store.read_full_image_bytes(&id).is_none());
+        let cached = store.core.originals_dir.join(format!("{id}.png"));
+        fs::create_dir_all(&store.core.originals_dir).unwrap();
+        fs::write(&cached, &png).unwrap();
+        assert_eq!(store.read_full_image_bytes(&id).unwrap(), png);
+        assert!(store.clear(false));
+        fs::write(cached, png).unwrap();
+        assert!(store.read_full_image_bytes(&id).is_none());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn staged_history_recovers_original_pixels_after_tray_release() {

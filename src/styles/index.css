@@ -404,7 +404,18 @@
 @media(hover:none){.history-item .record-actions{opacity:1}}
 
 /* Only UI surfaces change theme. Screenshot, GIF and annotation pixels are untouched. */
-html[data-theme=light] :is(.ys-settings,.prism-shell-bg,.ys-hud-shell,.glass-surface,[data-ys-tools]) {
+/* Shared light window chrome. Keep color tokens away from capture pixels and artwork. */
+html[data-theme=light] {
+  --ys-light-ink: #101b29;
+  --ys-light-glass: linear-gradient(150deg,#fffffff5,#f6f9fce6 55%,#e0e7efed);
+  --ys-light-bar: linear-gradient(175deg,#ffffffac,transparent 52%,#d7e1ec38);
+  --ys-light-edge: #17273924;
+  --ys-light-lift: 0 5px 16px #12213126,0 0 0 1px var(--ys-light-edge),inset 0 1px 1px white;
+  --ys-light-primary: linear-gradient(#0079b6,#00649e);
+  --ys-card-shadow: 0 2px 5px #12213112,0 6px 16px #12213114;
+  --ys-card-active-shadow: 0 4px 8px #12213118,0 10px 24px #12213120;
+}
+html[data-theme=light] :is(.ys-settings,.prism-shell-bg,.ys-hud-shell,.glass-surface,.ys-capture-badge,[data-ys-tools]) {
   color-scheme:light;
   --ys-tint:249,250,251;
   --ys-border-glass:#22252b28;--ys-border-subtle:#22252b19;
@@ -426,7 +437,7 @@ html[data-theme=light] :is(.ys-settings,.prism-shell-bg,.ys-hud-shell,.glass-sur
 html[data-theme=light] .ys-workspace.prism-shell-bg {
   background: linear-gradient(145deg, #f6f7f8, #e9ebee);
 }
-html[data-theme=light] .ys-workspace [role=banner] { background-color: #fafbfc }
+html[data-theme=light] .ys-workspace [role=banner] { background-color: #fafbfc; background-image:var(--ys-light-bar) }
 html[data-theme=light] .ys-workspace [role=banner] button:hover:not([aria-label="关闭"]) { color: #17202c }
 html[data-theme=light] .ys-workspace [role=banner] button[aria-label="关闭"]:hover { color: white }
 /* Theme surfaces independently of whether they live in the workspace or a popup. */
@@ -450,7 +461,7 @@ html[data-theme=light] .ys-assets .ys-asset-card:is(:hover,:focus-within) {
 html[data-theme=light] .ys-assets input::placeholder { color: #59636f }
 html[data-theme=light] :is(.ys-workspace,.ys-hud-shell,.ys-pin-dock) [class*="hover:text-white"]:hover:not(.glass-btn-sky) { color: #152535 }
 html[data-theme=light] :is(.ys-workspace,.ys-hud-shell) :is(.glass-btn-sky,button.bg-sky-500,button[aria-pressed=true][class~="aria-pressed:bg-sky-500"]) {
-  background: #036b9f;
+  background: var(--ys-light-primary);
   color: white;
   text-shadow: none;
 }
@@ -462,7 +473,7 @@ html[data-theme=light] .ys-hud-shell button[aria-pressed=true][class*="aria-pres
 html[data-theme=light] .ys-settings.prism-shell-bg,html[data-theme=light] .ys-settings > div > header.ys-hud-bar{background:#f8f9fa}
 html[data-theme=light] .ys-settings aside{background:#eef0f3;border-color:#0001}
 html[data-theme=light] .ys-theme{background:#e6e9ed}
-html[data-theme=light] :is(.ys-hud-shell,.rs.prism-shell-bg){background-image:linear-gradient(145deg,#ffffff6b,#ffffff20);border-color:#131b2b28}
+html[data-theme=light] :is(.ys-hud-shell,.rs.prism-shell-bg){background-image:var(--ys-light-bar);border-color:var(--ys-light-edge);box-shadow:inset 0 1px 1px white,inset 0 -1px 1px #ffffff96}
 html[data-theme=light] #root > .ys-optical[data-tier=L2]+:is(.ys-hud-shell,.rs.prism-shell-bg){background-color:#fcfdffe0!important}
 html[data-theme=light] :is(.prism-glass-card,.clip-card,.history-item){background:#fff;border:1px solid #1f293719;box-shadow:0 2px 5px #11182706}
 html[data-theme=light] .clip-card:is(:hover,:focus-within){border-color:#0786c4a0}
@@ -479,22 +490,23 @@ html[data-theme=light] .rs .rsLayout.glass-surface{background:transparent}
 html[data-theme=light] .rs .rsWord:not(.related):not([aria-pressed=true])::before{background:#1725350e;box-shadow:inset 0 0 0 1px #1725351a}
 html[data-theme=light] .ys-mat{--mat-top:#fff;--mat-base:#f1f3f5}
 html[data-theme=light] [data-ys-tools] .glass-surface {
-  background:linear-gradient(150deg,#fffffff5,#f6f9fce6 55%,#e0e7efed);
+  background:var(--ys-light-glass);
   border-color:#ffffffd9;
-  box-shadow:0 5px 16px #12213126,0 0 0 1px #17273924,inset 0 1px 1px white;
+  box-shadow:var(--ys-light-lift);
 }
 html[data-theme=light] [data-ys-tools] .glass-surface >canvas {
-  opacity:.36;
+  opacity:.26;
   filter:saturate(1.35) brightness(1.15);
 }
 html[data-theme=light] [data-ys-tools] .glass-surface [data-ys-actions] {
   background:linear-gradient(175deg,#ffffff61,transparent 47%,#ffffff20);
 }
 html[data-theme=light] [data-ys-tools] [data-ys-actions] button:where(:not([data-ys-terminal])) {
-  color:#101b29;
+  color:var(--ys-light-ink);
 }
-html[data-theme=light] [data-ys-tools] [data-ys-actions] button:not([data-ys-terminal]):enabled:is(:hover,:focus-visible) {
-  color:#004972;
+html[data-theme=light] [data-ys-tools] [data-ys-actions] button:where(:not([data-ys-terminal])):enabled:is(:hover,:focus-visible) {
+  background-color:#e2f3ff;
+  color:#091c30;
 }
 html[data-theme=light] [data-ys-tools] [data-ys-actions] button:enabled:is([aria-pressed=true],[aria-expanded=true],.bg-sky-500) {
   color:white;background:#006fae;
@@ -503,7 +515,7 @@ html[data-theme=light] [data-ys-tools] [data-ys-actions] button:enabled:is([aria
 [data-ys-tools] [data-ys-actions] [data-ys-terminal].text-emerald-400 {color:#00e699}
 html[data-theme=light] [data-ys-tools] [data-ys-actions] [data-ys-terminal].text-rose-400 {color:#df0739}
 html[data-theme=light] [data-ys-tools] [data-ys-actions] [data-ys-terminal].text-emerald-400 {color:#008751}
-html[data-theme=light] .ys-hud-shell .text-white:not([class*="bg-"]){color:#232832}
+html[data-theme=light] .ys-hud-shell .text-white:not([class*="bg-"],.glass-btn-sky,.gifScreen *){color:#232832}
 
 html[data-theme=light] .rs .rsBody{background:#ffffffb8}
 html[data-theme=light] .rs :is(.rsMenu,.rsPopover,.rsDialog,.rsNotice,.rsEditArea){background:#fff;color:#202328;border-color:#0002;box-shadow:0 6px 22px #0002}
@@ -515,7 +527,7 @@ html[data-theme=light] .clip-card .clip-body{color:#202328}
 html[data-theme=light] .clip-card .clip-body:hover{color:#075784}
 html[data-theme=light] .ys-settings .clip-card button:focus-visible{outline-color:#0071ae}
 html[data-theme=light] .ys-pin-dock{background:#f8f9faf5;color:#222326;border-color:#0002;box-shadow:0 3px 10px #0002}
-html[data-theme=light] .ys-pin-dock :is(span,button){color:#234059}
+html[data-theme=light] .ys-pin-dock :is(span,button){color:var(--ys-light-ink)}
 
 html[data-theme=light] :is(.prism-shell-bg,.ys-hud-shell) .ys-pill-btn{color:#3a4450;border-color:#17253526}
 html[data-theme=light] :is(.prism-shell-bg,.ys-hud-shell) .ys-pill-btn:hover{background:#0b76b00f;color:#075784}
@@ -538,11 +550,11 @@ html[data-theme=light] [data-ys-tools] :is([data-watermark-strip] select,[data-w
 html[data-theme=light] [data-ys-tools] button[class*="hover:text-white"]:hover:not([aria-pressed=true]):not(.bg-sky-500) { color: #075784 }
 html[data-theme=light] .ys-hud-shell .gifTools { color: #fff }
 html[data-theme=light] .tray-card [role=switch][aria-checked=false] > span { background-color: #778391 }
-html[data-theme=light] .tray-card button:hover { background-color: #dce6f0 }
+html[data-theme=light] .tray-card button:hover { background-color: #1527390e }
 html[data-theme=light] .ys-pin-dock button:hover { background-color: #19202b14 }
 html[data-theme=light] .ys-hud-shell .text-amber-500 { color: #895000 }
 html[data-theme=light] .rs .rsWord[aria-pressed=true]::before { background: linear-gradient(#0879ad,#00629d) }
-html[data-theme=light] .rs button.main { background: #036b9f }
+html[data-theme=light] .rs button.main { background: var(--ys-light-primary) }
 html[data-theme=light] .rs button.main:hover:not(:disabled) { background: #005986 }
 html[data-theme=light] .ys-quick button[class~="bg-sky-500/85"] { background: #036b9f }
 
@@ -557,12 +569,18 @@ html[data-theme=light] [data-ys-tools] .ys-sub-popup { --ys-popup-edge: #1527383
   border-radius: 0;
   box-shadow: none;
 }
+/* Keep glyphs opaque while the glass and hover fill change behind them. */
+html[data-theme=dark] [data-ys-tools] .glass-surface [data-ys-actions] {
+  background:linear-gradient(#171c2461,#10151d80);
+  color:#f8fafc;
+}
+html[data-theme=light] .ys-inplace-tools [data-ys-actions] > span {background-color:var(--ys-light-edge)}
 [data-ys-actions] button:not([data-ys-terminal]):not(:disabled) {
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 100ms ease;
 }
 [data-ys-actions] button:not([data-ys-terminal]):not(:disabled):is(:hover,:focus-visible) {
-  background-color: rgb(14 165 233 / 23%);
-  color: var(--color-sky-200);
+  background-color: #244961;
+  color: #fff;
 }
 [data-ys-tools] [data-ys-actions] button:not([data-ys-terminal]):not(:disabled):is(:active,[aria-pressed=true],[aria-expanded=true],.bg-sky-500) {
   background-color: #0284c7;
@@ -630,3 +648,73 @@ body.ys-trace .ys-workspace.prism-shell-bg {
 .ys-pin-rim [data-edge$=e] {right:0}
 .ys-pin-rim :is([data-edge=n],[data-edge=s]) {left:0;width:100%;height:calc(6 * var(--u))}
 .ys-pin-rim :is([data-edge=e],[data-edge=w]) {top:0;height:100%;width:calc(6 * var(--u) + 3px)}
+
+/* Floating controls need a readable base even over dark images. */
+html[data-theme=light] :is(.ys-board-tools,.ys-pin-dock,.ys-capture-badge,.ys-workspace .absolute.bg-slate-950\/95,.ys-stitch .bottom-full) {
+  background:var(--ys-light-glass);
+  border-color:#ffffffd9;
+  box-shadow:var(--ys-light-lift);
+  color:var(--ys-light-ink);
+}
+html[data-theme=light] :is(.ys-settings,.ys-quick,.ys-image-preview,.ys-assets) {
+  background-image:var(--ys-light-bar);
+  border-color:var(--ys-light-edge);
+  box-shadow:var(--ys-card-shadow);
+}
+html[data-theme=light] :is(.ys-hud-bar,.rs header,.rs footer,.cut header,.cut footer,.ys-quick header,.ys-settings header:not(.clip-card *)) {
+  background-image:var(--ys-light-bar);
+  color:var(--ys-light-ink);
+}
+html[data-theme=light] :is(.ys-workspace [role=banner],.ys-board-tools,.ys-hud-bar,.ys-quick header,.ys-assets,.tray-card,.gif-record-strip) {
+  --color-slate-300:#202e3d;
+  --color-slate-400:#425166;
+}
+html[data-theme=light] :is(.ys-workspace [role=banner],.ys-board-tools,.ys-pin-dock,.ys-hud-bar,.rs header,.rs footer,.cut,.ys-stitch,.tray-card,.gif-record-strip) button > svg.lucide {
+  stroke-width:2.15;
+}
+html[data-theme=light] :is(.ys-workspace [role=banner],.ys-board-tools) :is(.w-px,.h-px) {
+  background-color:var(--ys-light-edge);
+}
+html[data-theme=light] :is(.ys-workspace,.ys-hud-shell,.rs,.cut,.ys-pin-dock) button:focus-visible {
+  outline:2px solid #006fae;
+  outline-offset:1px;
+}
+html[data-theme=light] :is(.rs header,.rs footer,.rsMenu,.cut header,.cut footer,.ys-stitch,.gifEdit .gifRow,.gifEdit .gifSettings) button:enabled:hover:not(.main,.primary,.glass-btn-sky,[aria-pressed=true],[aria-checked=true]) {
+  background-color:#0a567b12;
+  color:#004972;
+}
+html[data-theme=light] :is(.ys-pin-dock,.cut,.rs,.ys-workspace,.ys-hud-shell) button[title^="关闭"] > svg.lucide-x {
+  color:#df0739;
+  stroke-width:2.6;
+}
+html[data-theme=light] .ys-workspace [role=banner] button[aria-label="关闭"]:hover > svg.lucide-x {color:white}
+html[data-theme=light] .ys-hud-shell button.text-rose-400 > svg.lucide-x {color:#df0739;stroke-width:2.6}
+html[data-theme=light] .rs .rsStrategy,
+html[data-theme=light] .ys-stitch :is(.bg-black\/10,.bg-black\/15),
+html[data-theme=light] .tray-card .bg-white\/5 {background-color:#182b4010}
+html[data-theme=light] .rs .rsWord:not(.related):not([aria-pressed=true]):hover::before {background:#0078b51a}
+html[data-theme=light] .ys-stitch .bg-black\/20 {background-color:#1928380d}
+html[data-theme=light] :is(.ys-stitch [role=status],.cut output,.gifEdit .gifError,.gifEdit .gifSize small) {
+  background:#fff;
+  color:var(--ys-light-ink);
+  box-shadow:var(--ys-light-lift);
+}
+html[data-theme=light] :is(.gifEdit .gifError,.gifEdit .gifSize small) {color:#982c15}
+html[data-theme=light] .gifEdit .gifSave button:last-child::before {background:var(--ys-light-edge)}
+html[data-theme=light] .cut {
+  background:var(--ys-light-bar),#f8f9fbfa;
+  color:var(--ys-light-ink);
+  --accent:#00699e;
+  --line:var(--ys-light-edge);
+  border-color:var(--line);
+  box-shadow:inset 0 1px white;
+}
+html[data-theme=light] .cut button.primary {background:var(--ys-light-primary)}
+html[data-theme=light] .cut button.primary:hover:enabled {background:#005986}
+html[data-theme=light] .ys-capture-badge label {color:var(--ys-light-ink);border-color:var(--ys-light-edge)}
+html[data-theme=light] .ys-capture-badge button:hover {color:#004972}
+html[data-theme=light] .ys-stitch .bg-black\/75 {background:var(--ys-light-glass);color:var(--ys-light-ink);box-shadow:var(--ys-light-lift)}
+html[data-theme=light] .ys-stitch button.bg-black\/75:enabled:hover {background:#eef6fc;color:#004972}
+html[data-theme=light] :is(.ys-settings,.ys-quick,.ys-hud-shell) button > .lucide-check:not(.glass-btn-sky *) {color:#00754a;stroke-width:2.6}
+html[data-theme=light] ::-webkit-scrollbar-thumb {background:#36485e47}
+html[data-theme=light] ::-webkit-scrollbar-thumb:hover {background:#36485e80}

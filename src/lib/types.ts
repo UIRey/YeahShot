@@ -52,7 +52,10 @@ export interface BoardItem {
 }
 
 export interface BoardStateDto {
+  importReport?: {added:number; skipped:number; truncated:boolean};
+  revisionOwners?: Record<string, string>;
   saveFailed?: boolean;
+  loadFailed?: boolean;
   version?: number;
   boardId?: string;
   boardName?: string;

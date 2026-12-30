@@ -6,7 +6,7 @@ const fs = require("node:fs"),
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ys-skin-"));
 const write = (name, body) => fs.writeFileSync(path.join(dir, name), body);
 const mock = String.raw`
-export const emit=async()=>{},listen=async()=>()=>{},open=async()=>null,save=open
+export const emit=async()=>{},listen=async()=>()=>{},open=async()=>null,save=open,ask=async()=>false
 const rows=[
  ["Text","截取屏幕上的任意区域，拖动四角的圆点即可调整圆角。"],
  ["Link","https://example.com/guide"],
@@ -92,6 +92,15 @@ const click=label=>{const btn=[...document.querySelectorAll("button")].find(b=>b
  if(!location.search.includes('preview')) {
   for(const Hud of [GifHudApp,StitchHudApp]){
     root.render(<><Hud/><button id="target">focus</button></>);await wait()
+    const shell=document.querySelector(".ys-hud-shell")
+    const light=getComputedStyle(shell).backgroundColor
+    check(getComputedStyle(shell).backgroundImage.includes("linear-gradient"),"HUD surface "+Hud.name)
+    const close=shell.querySelector("button .lucide-x")
+    check(close && getComputedStyle(close).color==="rgb(223, 7, 57)","close contrast "+Hud.name)
+    chooseAppearance("dark")
+    check(getComputedStyle(shell).backgroundColor!==light,"HUD dark switch "+Hud.name)
+    chooseAppearance("light")
+    check(getComputedStyle(shell).backgroundColor===light,"HUD light restore "+Hud.name)
     const b=document.getElementById("target");b.focus()
     window.captureCount=0
     for(const args of [{},{altKey:true},{repeat:true}])b.dispatchEvent(new KeyboardEvent('keydown',{key:'F1',bubbles:true,cancelable:true,...args}))

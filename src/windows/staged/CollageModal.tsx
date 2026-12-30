@@ -12,12 +12,15 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { freeCollage, regularCollage } from "./freeCollage";
 import type { BoardItem } from "@/lib/types";
 
 export type CollageMode = "horizontal" | "vertical" | "grid" | "free";
 type BgMode = "dark" | "light" | "transparent";
 
 interface Props {
+  origin: { boardId: string; incognito: boolean };
+  exportLock: { current: boolean };
   items: BoardItem[];
   initialMode: CollageMode;
   getPreviewUrl: (id: string) => string;
@@ -82,6 +85,8 @@ function renderTextCard(item: BoardItem) {
 export const CollageModal: React.FC<Props> = ({
   items,
   initialMode,
+  origin,
+  exportLock,
   getPreviewUrl,
   onClose,
   onDone,
@@ -116,27 +121,83 @@ export const CollageModal: React.FC<Props> = ({
     [items, cards],
   );
 
-  // Load lightweight preview HTMLImageElements once for 0ms real-time canvas preview
+  const [missing, setMissing] = useState(0);
+  const retryPreview = useRef<(() => void) | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  React.useLayoutEffect(() => {
+    const dialog = dialogRef.current!;
+    dialog.showModal();
+    dialog.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus({ preventScroll: true });
+    return () => dialog.close();
+  }, []);
   useEffect(() => {
-    let alive = true;
     const map = loadedImgsRef.current;
-    for (const it of orderedItems) {
-      if (it.kind === "text" || map.has(it.id)) continue;
+    const pending = new Set<HTMLImageElement>();
+    let frame = 0;
+    const failures: string[] = [];
+    setMissing(0);
+    const redraw = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        setLoadedTick(t => t + 1);
+        setMissing(failures.length);
+      });
+    };
+    const needed = new Set(orderedItems.filter(it => it.kind !== "text").map(it => it.id));
+    for (const id of map.keys()) if (!needed.has(id)) map.delete(id);
+    const queue = [...needed].filter(id => !map.has(id));
+    let cursor = 0;
+    let stopped = false;
+    // Match the board's three decode lanes; never enqueue the whole board in
+    // the WebView protocol. Both success and failure release their slot.
+    function next() {
+      if (stopped || cursor >= queue.length) return;
+      const id = queue[cursor++];
       const img = new Image();
+      pending.add(img);
       img.crossOrigin = "anonymous";
-      img.onload = () => {
-        if (!alive) return;
-        map.set(it.id, img);
-        setLoadedTick((t) => t + 1);
+      const complete = (loaded: boolean) => {
+        if (stopped || !pending.delete(img)) return;
+        img.onload = img.onerror = null;
+        if (loaded) map.set(id, img);
+        else failures.push(id);
+        redraw();
+        next();
       };
-      img.src = getPreviewUrl(it.id);
+      img.onload = () => complete(true);
+      img.onerror = () => complete(false);
+      img.src = getPreviewUrl(id);
     }
+    const fillSlots = () => {
+      while (!stopped && pending.size < 3 && cursor < queue.length) next();
+    };
+    retryPreview.current = () => {
+      if (!failures.length) return;
+      queue.splice(0, cursor, ...failures.splice(0));
+      cursor = 0;
+      setMissing(0);
+      fillSlots();
+    };
+    fillSlots();
     return () => {
-      alive = false;
+      stopped = true;
+      retryPreview.current = null;
+      cancelAnimationFrame(frame);
+      pending.forEach(img => {
+        img.onload = img.onerror = null;
+        img.removeAttribute("src");
+      });
     };
   }, [orderedItems, getPreviewUrl]);
 
-  // 0ms real-time preview renderer
+  const layout = useMemo(
+    () => mode === "free" ? freeCollage(orderedItems, padding)
+      : regularCollage(orderedItems, mode, alignMax, gap, padding),
+    [orderedItems, mode, alignMax, gap, padding],
+  );
+  const layoutError = cards.error || (!layout ? "素材比例差异过大，请关闭等比齐边" : "");
+
   useEffect(() => {
     const cv = canvasRef.current;
     if (!cv || !orderedItems.length) return;
@@ -155,71 +216,8 @@ export const CollageModal: React.FC<Props> = ({
       }
     }
 
-    type Slot = { item: BoardItem; x: number; y: number; w: number; h: number };
-    const slots: Slot[] = [];
-    let rawW = 1;
-    let rawH = 1;
-
-    if (mode === "free") {
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const it of orderedItems) {
-        minX = Math.min(minX, it.x);
-        minY = Math.min(minY, it.y);
-        maxX = Math.max(maxX, it.x + it.displayW);
-        maxY = Math.max(maxY, it.y + it.displayH);
-      }
-      rawW = Math.max(1, maxX - minX) + padding * 2;
-      rawH = Math.max(1, maxY - minY) + padding * 2;
-      for (const it of orderedItems) {
-        slots.push({
-          item: it,
-          x: it.x - minX + padding,
-          y: it.y - minY + padding,
-          w: it.displayW,
-          h: it.displayH,
-        });
-      }
-    } else if (mode === "grid") {
-      const cols = Math.ceil(Math.sqrt(orderedItems.length));
-      const rows = Math.ceil(orderedItems.length / cols);
-      const cellW = Math.max(...orderedItems.map((i) => i.width));
-      const cellH = Math.max(...orderedItems.map((i) => i.height));
-      rawW = padding * 2 + cellW * cols + gap * Math.max(0, cols - 1);
-      rawH = padding * 2 + cellH * rows + gap * Math.max(0, rows - 1);
-      orderedItems.forEach((it, idx) => {
-        const c = idx % cols;
-        const r = Math.floor(idx / cols);
-        const cx = padding + c * (cellW + gap);
-        const cy = padding + r * (cellH + gap);
-        const s = alignMax ? Math.min(cellW / it.width, cellH / it.height) : 1;
-        const dw = it.width * s;
-        const dh = it.height * s;
-        slots.push({ item: it, x: cx + (cellW - dw) / 2, y: cy + (cellH - dh) / 2, w: dw, h: dh });
-      });
-    } else if (mode === "horizontal") {
-      const maxH = Math.max(...orderedItems.map((i) => i.height));
-      let cx = padding;
-      for (const it of orderedItems) {
-        const dh = alignMax ? maxH : it.height;
-        const dw = alignMax ? (it.width * maxH) / Math.max(1, it.height) : it.width;
-        slots.push({ item: it, x: cx, y: padding + (maxH - dh) / 2, w: dw, h: dh });
-        cx += dw + gap;
-      }
-      rawW = cx - gap + padding;
-      rawH = maxH + padding * 2;
-    } else {
-      const maxW = Math.max(...orderedItems.map((i) => i.width));
-      let cy = padding;
-      for (const it of orderedItems) {
-        const dw = alignMax ? maxW : it.width;
-        const dh = alignMax ? (it.height * maxW) / Math.max(1, it.width) : it.height;
-        slots.push({ item: it, x: padding + (maxW - dw) / 2, y: cy, w: dw, h: dh });
-        cy += dh + gap;
-      }
-      rawW = maxW + padding * 2;
-      rawH = cy - gap + padding;
-    }
-
+    if (!layout || layoutError) return;
+    const {width: rawW, height: rawH, slots} = layout;
     const fit = Math.min((W - 28) / rawW, (H - 28) / rawH);
     const dw = rawW * fit;
     const dh = rawH * fit;
@@ -238,8 +236,8 @@ export const CollageModal: React.FC<Props> = ({
     for (const s of slots) {
       const rx = ox + s.x * fit;
       const ry = oy + s.y * fit;
-      const rw = Math.max(2, s.w * fit);
-      const rh = Math.max(2, s.h * fit);
+      const rw = s.w * fit;
+      const rh = s.h * fit;
       const rad = Math.min(cornerRadius * fit, rw / 2, rh / 2);
 
       ctx.save();
@@ -255,27 +253,28 @@ export const CollageModal: React.FC<Props> = ({
       }
       ctx.restore();
     }
-  }, [orderedItems, mode, alignMax, gap, padding, cornerRadius, background, loadedTick]);
+  }, [layout, layoutError, orderedItems, cornerRadius, background, loadedTick]);
 
   const execute = async (action: "copy" | "save" | "saveAs") => {
-    if (busy) return;
+    if (busy || layoutError || exportLock.current) return;
+    exportLock.current = true;
     setErrMsg(null);
-    let customPath: string | null = null;
-    if (action === "saveAs") {
-      const picked = await saveDialog({
-        defaultPath: `YeahShot_Board_${mode}_${Date.now()}.png`,
-        filters: [{ name: "PNG 图像", extensions: ["png"] }],
-      });
-      if (!picked) return;
-      customPath = picked;
-    }
     setBusy(action);
     try {
-      if (cards.error) throw Error(cards.error);
+      let customPath: string | null = null;
+      if (action === "saveAs") {
+        const picked = await saveDialog({
+          defaultPath: `YeahShot_Board_${mode}_${Date.now()}.png`,
+          filters: [{ name: "PNG 图像", extensions: ["png"] }],
+        });
+        if (!picked) return;
+        customPath = picked;
+      }
       const textCards = Object.fromEntries(Array.from(cards.rendered, ([id, card]) =>
         [id, card.toDataURL("image/png").split(",")[1]]));
       const msg = await invoke<string>("compose_board_collage", {
         req: {
+          origin,
           mode,
           textCards,
           itemIds: orderedItems.map((i) => i.id),
@@ -302,18 +301,25 @@ export const CollageModal: React.FC<Props> = ({
     } catch (err) {
       setErrMsg(String(err));
     } finally {
+      exportLock.current = false;
       setBusy(null);
     }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm"
+    <dialog
+      ref={dialogRef}
+      aria-label="拼图与导出"
+      className="fixed inset-0 m-0 flex h-full max-h-none w-full max-w-none items-center justify-center border-0 bg-transparent p-4 backdrop:bg-slate-950/65 backdrop:backdrop-blur-sm"
+      onCancel={e => {
+        e.preventDefault();
+        if (!exportLock.current) onClose();
+      }}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
+        if (e.target === e.currentTarget && !exportLock.current) onClose();
       }}
     >
-      <div className="ys-hud-shell flex w-full max-w-[660px] flex-col overflow-hidden rounded-2xl border border-white/20 text-slate-100 shadow-2xl">
+      <div aria-busy={!!busy} className="ys-hud-shell flex max-h-full w-full max-w-[660px] flex-col overflow-hidden rounded-2xl border border-white/20 text-slate-100 shadow-2xl">
         <div className="ys-hud-bar flex items-center justify-between border-b px-4 py-3">
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold text-white">拼图与导出</span>
@@ -324,26 +330,33 @@ export const CollageModal: React.FC<Props> = ({
           <button
             type="button"
             disabled={!!busy}
-            onClick={onClose}
+            title="关闭拼图" onClick={onClose}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white"
           >
             <X size={16} />
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-[1.25fr_1fr]">
-          {/* Left: 0ms Real-Time Preview Canvas */}
-          <div className="flex flex-col gap-2">
+        <div className="grid min-h-0 grid-cols-1 gap-4 overflow-y-auto overscroll-contain p-4 sm:grid-cols-[1.25fr_1fr]">
+          <div className="flex min-w-0 flex-col gap-2">
             <div className="overflow-hidden rounded-xl border border-white/12 bg-slate-950/70">
               <canvas ref={canvasRef} width={360} height={270} className="block h-[240px] w-full object-contain" />
             </div>
             <div className="text-center text-[11px] text-slate-400">
-              画布缩放仅影响预览，导出始终使用原始高清像素
+              {layout && !layoutError && (
+                <span>{layout.width} × {layout.height} px{layout.reduced && " · 已等比缩小"}</span>
+              )}
+              {missing > 0 && (
+                <div role="status">
+                  {missing} 项预览加载失败
+                  <button type="button" className="ml-2 underline" disabled={!!busy}
+                    onClick={() => retryPreview.current?.()}>重试</button>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Right: On-Demand Compact Parameters */}
-          <div className="flex flex-col gap-3 text-xs">
+          <fieldset disabled={!!busy} aria-label="拼图设置" className="flex min-w-0 flex-col gap-3 text-xs disabled:opacity-70">
             <div className="grid grid-cols-4 gap-1 rounded-xl border border-white/10 bg-white/[0.04] p-1">
               {MODES.map(({ id, label, Icon }) => {
                 const disabled = id !== "free" && orderedItems.length < 2;
@@ -351,6 +364,7 @@ export const CollageModal: React.FC<Props> = ({
                   <button
                     key={id}
                     type="button"
+                    aria-pressed={mode === id}
                     disabled={disabled}
                     onClick={() => setMode(id)}
                     className={`flex flex-col items-center gap-1 rounded-lg py-1.5 text-[11px] transition disabled:opacity-35 ${
@@ -472,19 +486,19 @@ export const CollageModal: React.FC<Props> = ({
                 className="accent-sky-400"
               />
             </label>
-          </div>
+          </fieldset>
         </div>
 
-        {errMsg && (
-          <div className="mx-4 mb-2 rounded-lg border border-rose-400/30 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-200">
-            {errMsg}
+        {(layoutError || errMsg) && (
+          <div role="alert" className="mx-4 mb-2 max-h-20 overflow-y-auto break-all rounded-lg border border-rose-400/30 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-200">
+            {layoutError || errMsg}
           </div>
         )}
 
-        <div className="flex items-center justify-end gap-2 border-t border-white/10 bg-slate-950/30 px-4 py-3 text-xs">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-white/10 bg-slate-950/30 px-4 py-3 text-xs">
           <button
             type="button"
-            disabled={!!busy}
+            disabled={!!busy || !!layoutError}
             onClick={() => void execute("saveAs")}
             className="glass-btn flex h-9 items-center gap-1.5 rounded-xl px-3.5"
           >
@@ -493,7 +507,7 @@ export const CollageModal: React.FC<Props> = ({
           </button>
           <button
             type="button"
-            disabled={!!busy}
+            disabled={!!busy || !!layoutError}
             onClick={() => void execute("save")}
             className="glass-btn flex h-9 items-center gap-1.5 rounded-xl px-3.5"
           >
@@ -502,7 +516,7 @@ export const CollageModal: React.FC<Props> = ({
           </button>
           <button
             type="button"
-            disabled={!!busy}
+            disabled={!!busy || !!layoutError}
             onClick={() => void execute("copy")}
             className="glass-btn-sky flex h-9 items-center gap-1.5 rounded-xl px-4 font-medium"
           >
@@ -515,6 +529,6 @@ export const CollageModal: React.FC<Props> = ({
           </button>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 };

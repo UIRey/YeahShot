@@ -73,19 +73,15 @@ fn compute_cursor_priority_roi(
     // If the foreground window is already moderately sized, scan the whole window directly!
     let rw = bw.min(MAX_ROI_W).max(320).min(fw);
     let rh = bh.min(MAX_ROI_H).max(240).min(fh);
-    let min_x = bx.max(0);
-    let max_x = (bx + bw - rw).max(min_x).min((fw - rw).max(0));
-    let min_y = by.max(0);
-    let max_y = (by + bh - rh).max(min_y).min((fh - rh).max(0));
-
-    let rx = (cursor_x - rw / 2).clamp(min_x, max_x);
-    let ry = (cursor_y - rh / 2).clamp(min_y, max_y);
-    (
-        rx as u32,
-        ry as u32,
-        (rw as u32).min(frame_w.saturating_sub(rx as u32)),
-        (rh as u32).min(frame_h.saturating_sub(ry as u32)),
-    )
+    // A taskbar or small popup can be thinner than the minimum scan area.
+    // Slide the whole ROI inward before clamping the cursor to its valid range.
+    let origin = |cursor: i32, start: i32, size: i32, scan: i32, frame: i32| {
+        let last = frame - scan;
+        let low = start.clamp(0, last);
+        let high = start.saturating_add(size).saturating_sub(scan).clamp(low, last);
+        cursor.saturating_sub(scan / 2).clamp(low, high) as u32
+    };
+    (origin(cursor_x, bx, bw, rw, fw), origin(cursor_y, by, bh, rh, fh), rw as u32, rh as u32)
 }
 
 fn rect_contains(outer: (u32, u32, u32, u32), inner: (u32, u32, u32, u32)) -> bool {
@@ -315,6 +311,23 @@ fn run(app: &AppHandle, frame: &CapturedFrame, plan: Plan, generation: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_priority_roi_handles_taskbars_and_corner_popups() {
+        for (fw, fh, x, y, width, height, cx, cy, expected) in [
+            (3840, 1080, 0, 1032, 1920, 48, 150, 1060, (0, 840, 1560, 240)),
+            (3840, 1080, 1920, 1032, 1920, 48, 3839, 1079, (2280, 840, 1560, 240)),
+            (3840, 1080, 3792, 0, 48, 1080, 3820, 300, (3520, 0, 320, 1080)),
+            (1920, 1080, 1880, 1040, 40, 40, 1919, 1079, (1600, 840, 320, 240)),
+            (160, 100, 140, 80, 20, 20, 159, 99, (0, 0, 160, 100)),
+        ] {
+            let window = DetectedWindow {
+                x, y, width, height, title: String::new(), kind: "taskbar".into(),
+                z_order: 0, source: "win32".into(),
+            };
+            assert_eq!(compute_cursor_priority_roi(cx, cy, fw, fh, &[], &[window]), expected);
+        }
+    }
 
     #[test]
     fn cursor_priority_roi_focuses_on_hovered_window_and_clamps_bounds() {

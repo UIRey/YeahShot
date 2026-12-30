@@ -204,7 +204,6 @@ pub fn bounds(out: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "inspyrenet-preview")]
     #[test]
     fn preserves_thin_lines_at_native_resolution() {
         let src = RgbaImage::from_pixel(48, 32, image::Rgba([120, 120, 120, 255]));

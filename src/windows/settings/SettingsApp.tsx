@@ -4,7 +4,7 @@ import React, { Suspense, lazy, startTransition, useCallback, useEffect, useRef,
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  Blend, Copy, Minus, MousePointer2, Square, X,
+  ChevronDown, LayoutGrid, Blend, Copy, Minus, MousePointer2, Square, X,
   ClipboardList,
   History,
   Languages,
@@ -32,6 +32,7 @@ import { StagedTrayApp, type BoardHandle } from "@/windows/staged/StagedTrayApp"
 import { useBoardStore, type BoardHistorySnapshot } from "@/windows/staged/boardStore";
 import type { BoardStateDto, MonitorInfo, SettingsDto } from "@/lib/types";
 
+const BoardLibrary=lazy(()=>import("../staged/BoardLibrary").then(m=>({default:m.BoardLibrary})))
 const LazyAssetSidebar = lazy(() => import("@/components/workspace/AssetSidebar"));
 const LazySettingsModal = lazy(() => import("@/components/settings/SettingsModal"));
 const LazyQuickTranslateModal = lazy(() => import("@/components/workspace/QuickTranslateModal"));
@@ -53,6 +54,7 @@ type IdleDraft = {
   sidebarOpen?: boolean;
   sidebarTab?: SidebarTab;
   boardUndo?: {
+    boardId?:string;
     past: BoardHistorySnapshot[];
     future: BoardHistorySnapshot[];
   };
@@ -364,7 +366,7 @@ export const SettingsApp: React.FC = () => {
         if (saved.boardUndo && !s.incognitoMode) {
           useBoardStore
             .getState()
-            .restoreUndoState(saved.boardUndo.past, saved.boardUndo.future);
+            .restoreUndoState(saved.boardUndo.past, saved.boardUndo.future, saved.boardUndo.boardId ?? "default");
         }
       }
       restorePromiseRef.current = Promise.resolve(null);
@@ -497,7 +499,7 @@ export const SettingsApp: React.FC = () => {
 
     // Unified Idle Release Check (Board + Sidebar + QuickTranslate + Settings)
     const idleCheckP = listen<number>("settings-idle-check", async ({ payload: ticket }) => {
-      if (settingsDirtyRef.current || recordingHotkey) return;
+      if (settingsDirtyRef.current || recordingHotkey || document.querySelector(".boardLibrary form,.boardLibrary[aria-busy=true],.boardCutout")) return;
       if (boardRef.current?.isBusy()) return;
       if (quickTranslateOpen && !workbenchIdleRef.current) return;
       if (sidebarStateRef.current.open && !panelIdleRef.current) return;
@@ -524,7 +526,7 @@ export const SettingsApp: React.FC = () => {
         boardUndo:
           !boardState.incognito && (boardState.past.length > 0 || boardState.future.length > 0)
             ? {
-                past: boardState.past.slice(-20),
+                boardId: boardState.boardId, past: boardState.past.slice(-20),
                 future: boardState.future.slice(0, 10),
               }
             : undefined,
@@ -595,8 +597,10 @@ export const SettingsApp: React.FC = () => {
         });
         useBoardStore.getState().hydrate(dto, true);
         boardRef.current?.flashMessage("已加入画板");
+        return true;
       } catch (err) {
         boardRef.current?.flashMessage(String(err), 3200);
+        return false;
       }
     },
     [],
@@ -612,7 +616,7 @@ export const SettingsApp: React.FC = () => {
 
   const handleClickAddHistory = useCallback(
     (id: string) => {
-      void addAssetToBoard("history", id, null);
+      return addAssetToBoard("history", id, null);
     },
     [addAssetToBoard],
   );
@@ -624,7 +628,22 @@ export const SettingsApp: React.FC = () => {
     [addAssetToBoard],
   );
 
+  const [library,setLibrary]=useState<"side"|"popup"|null>(null)
+  const privateBoard=useBoardStore(s=>s.incognito)
+  const closeLibrary=useCallback(()=>setLibrary(null),[])
+  useEffect(()=>{if(privateBoard||settingsSection||quickTranslateOpen||immersion)setLibrary(null)},[privateBoard,settingsSection,quickTranslateOpen,immersion])
+  useEffect(()=>{
+    const key=(e:KeyboardEvent)=>{
+      if(!e.ctrlKey||e.defaultPrevented||e.key.toLowerCase()!=="k"||e.repeat||privateBoard||settingsSection||quickTranslateOpen||recordingHotkey||boardRef.current?.isBusy())return
+      if((e.target as HTMLElement)?.closest?.("input,textarea,[contenteditable=true]"))return
+      e.preventDefault();e.stopImmediatePropagation()
+      setLibrary(v=>v==="popup"?null:"popup")
+    }
+    window.addEventListener("keydown",key,true)
+    return ()=>window.removeEventListener("keydown",key,true)
+  },[privateBoard,settingsSection,quickTranslateOpen,recordingHotkey])
   const handleRailClick = (tab: SidebarTab) => {
+    closeLibrary()
     setAutoFocusSearch(false);
     if (sidebarOpen && sidebarTab === tab) {
       setSidebarOpenAnchored(false);
@@ -652,7 +671,7 @@ export const SettingsApp: React.FC = () => {
     );
   }
 
-  const modalActive = Boolean(settingsSection) || quickTranslateOpen;
+  const modalActive = Boolean(settingsSection) || quickTranslateOpen || library==="popup";
 
   return (
     <AssetDragProvider
@@ -673,6 +692,7 @@ export const SettingsApp: React.FC = () => {
             </div>}
           </div>
         )}
+        {!privateBoard&&library==="popup"&&<Suspense fallback={null}><BoardLibrary board={boardRef} side={false} close={closeLibrary}/></Suspense>}
         {/* Unified Top Bar (hidden in Tab immersion mode) */}
         {!immersion && (
           <div
@@ -732,15 +752,16 @@ export const SettingsApp: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
+                    if(!privateBoard){setLibrary("popup");return}
                     boardNameSkipBlurRef.current = false;
                     setBoardNameDraft(boardName || "临时收集");
                     setRenamingBoard(true);
                   }}
-                  title="点击重命名画板"
+                  title={privateBoard?"点击重命名画板":"切换画板 (Ctrl+K)"}
                   className="group flex min-w-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[11.5px] font-medium text-slate-100 transition hover:border-sky-400/40 hover:bg-white/[0.09]"
                 >
                   <span className="max-w-[160px] truncate">{boardName || "临时收集"}</span>
-                  <Pencil className="h-2.5 w-2.5 opacity-45 transition group-hover:opacity-90" />
+                  {privateBoard?<Pencil size={12}/>:<ChevronDown size={13}/>}
                 </button>
               )}
               <span className="rounded-md bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] text-slate-300">
@@ -931,6 +952,7 @@ export const SettingsApp: React.FC = () => {
               aria-label="素材侧栏切换"
               className="z-30 flex w-11 shrink-0 flex-col items-center gap-1.5 border-r border-white/10 bg-slate-900/95 py-2.5"
             >
+              {!privateBoard&&<button title="整理画板" aria-label="整理画板" aria-pressed={library==="side"} className="grid h-9 w-9 place-items-center rounded-xl text-slate-300 hover:bg-white/10 aria-pressed:bg-sky-500/20 aria-pressed:text-sky-200" onClick={()=>{setSidebarOpenAnchored(false);setLibrary(v=>v==="side"?null:"side")}}><LayoutGrid size={16}/></button>}
               {(
                 [
                   ["clipboard", "剪贴板", ClipboardList],
@@ -961,7 +983,8 @@ export const SettingsApp: React.FC = () => {
           )}
 
           {/* Collapsible Asset Sidebar (unmounted when collapsed for zero background DOM/RAM) */}
-          {!immersion && sidebarOpen && (
+          {!immersion&&!privateBoard&&library==="side"&&<Suspense fallback={null}><BoardLibrary board={boardRef} side close={closeLibrary}/></Suspense>}
+          {!immersion && library!=="side" && sidebarOpen && (
             <Suspense
               fallback={
                 <aside

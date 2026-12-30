@@ -363,6 +363,13 @@ pub fn delete_downloaded_tier(tier: OcrTier) -> Result<(), String> {
     Ok(())
 }
 
+const OCR_SOURCES: [&str;4] = [
+            "https://www.modelscope.cn/api/v1/models/ReyneX/YeahShot-PP-OCRv6/repo?Revision=master&FilePath=",
+            "https://huggingface.co/ReyneX/YeahShot-Models/resolve/main/",
+            "https://github.com/UIRey/YeahShot/releases/download/v2.13.1/",
+            MODELSCOPE_BASE_URL,
+        ];
+
 pub async fn download_tier_models(
     tier: OcrTier,
     proxy_url: &str,
@@ -381,12 +388,12 @@ pub async fn download_tier_models(
 
     let (eff_proxy, no_proxy) = crate::translate::resolve_effective_proxy(proxy_url);
     let mut client_builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
         .user_agent("YeahShot-OCR-Downloader/1.0");
     if !eff_proxy.is_empty() {
-        let mut proxy = reqwest::Proxy::all(&eff_proxy)
-            .map_err(|e| format!("代理配置无效：{e}"))?;
+        let mut proxy =
+            reqwest::Proxy::all(&eff_proxy).map_err(|e| format!("代理配置无效：{e}"))?;
         if !no_proxy.is_empty() {
             proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&no_proxy));
         }
@@ -422,96 +429,104 @@ pub async fn download_tier_models(
         let part_path = dir.join(format!("{}.part", spec.name));
         let _ = fs::remove_file(&part_path);
 
-        let url = format!("{MODELSCOPE_BASE_URL}{}", spec.name);
-        let resp = tokio::select! {
-            _ = cancel.cancelled() => return Err("已取消下载".into()),
-            r = client.get(&url).send() => r.map_err(|e| format!("连接 ModelScope 下载 {} 失败：{e}", spec.name))?,
-        };
-        if !resp.status().is_success() {
-            return Err(format!(
-                "下载 {} 失败（HTTP {}）",
-                spec.name,
-                resp.status().as_u16()
-            ));
-        }
-
-        let mut file = File::create(&part_path)
-            .map_err(|e| format!("无法写入临时文件 {}：{e}", part_path.display()))?;
-        let mut hasher = Sha256::new();
-        let mut file_downloaded: u64 = 0;
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let mut stream = resp.bytes_stream();
-
-        while let Some(chunk_res) = tokio::select! {
-            _ = cancel.cancelled() => {
-                drop(file);
-                let _ = fs::remove_file(&part_path);
-                return Err("已取消下载".into());
+        let mut verified = false;
+        'mirror: for base in OCR_SOURCES {
+            let url = format!("{base}{}", spec.name);
+            let resp = tokio::select! {
+                _ = cancel.cancelled() => return Err("已取消下载".into()),
+                r = client.get(&url).send() => match r {
+                    Ok(response) => response,
+                    Err(_) => continue,
+                },
+            };
+            if resp.status() != reqwest::StatusCode::OK
+                || resp.content_length().is_some_and(|n| n != spec.size)
+            {
+                continue;
             }
-            next = stream.next() => next,
-        } {
-            let chunk = match chunk_res {
-                Ok(b) => b,
-                Err(e) => {
+
+            let mut file = File::create(&part_path)
+                .map_err(|e| format!("无法写入临时文件 {}：{e}", part_path.display()))?;
+            let mut hasher = Sha256::new();
+            let mut file_downloaded: u64 = 0;
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut stream = resp.bytes_stream();
+
+            while let Some(chunk_res) = tokio::select! {
+                _ = cancel.cancelled() => {
                     drop(file);
                     let _ = fs::remove_file(&part_path);
-                    return Err(format!("下载 {} 中断：{e}", spec.name));
+                    return Err("已取消下载".into());
                 }
-            };
-            if let Err(e) = file.write_all(&chunk) {
-                drop(file);
+                next = stream.next() => next,
+            } {
+                let chunk = match chunk_res {
+                    Ok(b) if b.len() as u64 <= spec.size - file_downloaded => b,
+                    _ => {
+                        drop(file);
+                        let _ = fs::remove_file(&part_path);
+                        continue 'mirror;
+                    }
+                };
+                if let Err(e) = file.write_all(&chunk) {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err(format!("写入 {} 失败：{e}", spec.name));
+                }
+                hasher.update(&chunk);
+                file_downloaded += chunk.len() as u64;
+
+                if last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = Instant::now();
+                    let current_total = (completed_before + file_downloaded).min(total_bytes);
+                    on_progress(OcrModelDownloadProgress {
+                        tier: tier.as_str().to_string(),
+                        file_name: spec.name.to_string(),
+                        file_index: idx + 1,
+                        file_count: specs.len(),
+                        downloaded_bytes: current_total,
+                        total_bytes,
+                        percent: ((current_total * 100) / total_bytes.max(1)).min(99) as u8,
+                        phase: "downloading".into(),
+                        message: None,
+                    });
+                }
+            }
+
+            file.flush()
+                .map_err(|e| format!("刷新文件 {} 失败：{e}", spec.name))?;
+            drop(file);
+
+            on_progress(OcrModelDownloadProgress {
+                tier: tier.as_str().to_string(),
+                file_name: spec.name.to_string(),
+                file_index: idx + 1,
+                file_count: specs.len(),
+                downloaded_bytes: (completed_before + file_downloaded).min(total_bytes),
+                total_bytes,
+                percent: (((completed_before + file_downloaded) * 100) / total_bytes.max(1)).min(99)
+                    as u8,
+                phase: "verifying".into(),
+                message: None,
+            });
+
+            let digest = hasher.finalize_hex();
+            if file_downloaded != spec.size || !digest.eq_ignore_ascii_case(spec.sha256) {
                 let _ = fs::remove_file(&part_path);
-                return Err(format!("写入 {} 失败：{e}", spec.name));
+                continue;
             }
-            hasher.update(&chunk);
-            file_downloaded += chunk.len() as u64;
-
-            if last_emit.elapsed() >= Duration::from_millis(120) {
-                last_emit = Instant::now();
-                let current_total = (completed_before + file_downloaded).min(total_bytes);
-                on_progress(OcrModelDownloadProgress {
-                    tier: tier.as_str().to_string(),
-                    file_name: spec.name.to_string(),
-                    file_index: idx + 1,
-                    file_count: specs.len(),
-                    downloaded_bytes: current_total,
-                    total_bytes,
-                    percent: ((current_total * 100) / total_bytes.max(1)).min(99) as u8,
-                    phase: "downloading".into(),
-                    message: None,
-                });
-            }
+            verified = true;
+            break;
+        }
+        if !verified {
+            return Err(format!("无法下载完整的 {}，请检查网络后重试", spec.name));
         }
 
-        file.flush()
-            .map_err(|e| format!("刷新文件 {} 失败：{e}", spec.name))?;
-        drop(file);
-
-        on_progress(OcrModelDownloadProgress {
-            tier: tier.as_str().to_string(),
-            file_name: spec.name.to_string(),
-            file_index: idx + 1,
-            file_count: specs.len(),
-            downloaded_bytes: (completed_before + file_downloaded).min(total_bytes),
-            total_bytes,
-            percent: (((completed_before + file_downloaded) * 100) / total_bytes.max(1)).min(99)
-                as u8,
-            phase: "verifying".into(),
-            message: None,
-        });
-
-        let digest = hasher.finalize_hex();
-        if file_downloaded != spec.size || !digest.eq_ignore_ascii_case(spec.sha256) {
+        if cancel.is_cancelled() {
             let _ = fs::remove_file(&part_path);
-            return Err(format!(
-                "模型 {} 完整性校验失败（期望 {} 字节，实际 {} 字节），已清理损坏文件，请重试",
-                spec.name, spec.size, file_downloaded
-            ));
+            return Err("已取消下载".into());
         }
-
-        let _ = fs::remove_file(&target);
-        fs::rename(&part_path, &target)
-            .map_err(|e| format!("保存模型 {} 失败：{e}", spec.name))?;
+        fs::rename(&part_path, &target).map_err(|e| format!("保存模型 {} 失败：{e}", spec.name))?;
         if let Some(sc) = sidecar_path(&target) {
             let _ = fs::write(sc, spec.sha256);
         }

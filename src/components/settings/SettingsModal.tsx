@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  Copy,
   Cpu,
   Download,
   EyeOff,
@@ -19,6 +20,8 @@ import {
   Languages,
   Layers,
   Loader2,
+  Mail,
+  MessagesSquare,
   Palette,
   Plus,
   ScanEye,
@@ -53,6 +56,11 @@ import type {
 } from "@/lib/types";
 
 export type SettingsSection = "model" | "general";
+
+const feedbackContacts = [
+  { label: "反馈邮箱", text: "nexrey777@gmail.com", icon: Mail },
+  { label: "QQ群", text: "1108882660", icon: MessagesSquare },
+];
 
 function SettingGroup({
   icon: Icon,
@@ -1869,12 +1877,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <SettingGroup
                   icon={Activity}
-                  title="关于与诊断"
-                  value={"v" + (settings.appVersion || "2.12.0")}
+                  title="关于与反馈"
+                  value={settings.appVersion ? "v" + settings.appVersion : "YeahShot"}
                 >
+                  <div className="grid gap-2">
+                    {feedbackContacts.map(({ label, text, icon: Icon }) => (
+                      <button
+                        key={label}
+                        type="button"
+                        title={`复制${label}`}
+                        aria-label={`复制${label} ${text}`}
+                        onClick={() => void invoke("copy_text", { text }).then(
+                          () => flashStatus(`${label}已复制`),
+                          () => flashStatus("复制失败，请重试"),
+                        )}
+                        className="flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-slate-100 hover:bg-white/[0.09] focus-visible:outline-sky-400"
+                      >
+                        <Icon className="h-4 w-4" />
+                        <span>{label}</span>
+                        <span className="ml-auto break-all">{text}</span>
+                        <Copy className="h-3.5 w-3.5 text-slate-400" />
+                      </button>
+                    ))}
+                  </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
                     <div className="text-[11px] text-slate-400">
-                      YeahShot v{settings.appVersion || "2.12.0"} ·{" "}
+                      YeahShot ·{" "}
                       {settings.isPortable ? "便携版" : "安装版"}
                     </div>
                     <div className="flex items-center gap-2">

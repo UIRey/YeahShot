@@ -276,7 +276,7 @@ const SmartSnapHighlightLayer = React.memo<SmartSnapHighlightLayerProps>(
             height: snappedLogical.height,
           }}
         >
-          <div className="absolute left-2 top-2 flex max-w-[92%] items-center gap-2 whitespace-nowrap rounded-lg border border-white/25 bg-slate-950/86 px-2.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
+          <div className="ys-capture-badge absolute left-2 top-2 flex max-w-[92%] items-center gap-2 whitespace-nowrap rounded-lg border border-white/25 bg-slate-950/86 px-2.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md">
             <span
               className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${kindMeta.tagBg}`}
             >
@@ -3116,7 +3116,7 @@ export const OverlayApp: React.FC = () => {
                 height: exportInfo.rect.height,
               }}
             >
-              <div className="absolute -top-6 left-0 whitespace-nowrap rounded-md bg-slate-950/85 px-2 py-0.5 font-mono text-[10px] text-sky-300 shadow backdrop-blur-md">
+              <div className="ys-capture-badge absolute -top-6 left-0 whitespace-nowrap rounded-md bg-slate-950/85 px-2 py-0.5 font-mono text-[10px] text-sky-300 shadow backdrop-blur-md">
                 扩展导出 {selectionToPhysical(exportInfo.rect).width} ×{" "}
                 {selectionToPhysical(exportInfo.rect).height} px（
                 {backdropMode === "auto"
@@ -3171,7 +3171,7 @@ export const OverlayApp: React.FC = () => {
             {/* Single-line HUD badge */}
             {physSel && (
               <div
-                className="pointer-events-none absolute left-0 z-30 flex w-max items-center gap-2 whitespace-nowrap rounded-lg border border-white/15 bg-slate-950/88 px-2.5 py-1 font-mono text-[11px] text-slate-100 shadow-lg backdrop-blur-md"
+                className="ys-capture-badge pointer-events-none absolute left-0 z-30 flex w-max items-center gap-2 whitespace-nowrap rounded-lg border border-white/15 bg-slate-950/88 px-2.5 py-1 font-mono text-[11px] text-slate-100 shadow-lg backdrop-blur-md"
                 style={{
                   left:clamp(badgeAbove?selection.x:selection.width>=250?selection.x+selection.width/2-85:
                     selection.x+selection.width+190<=selectionMonitorRect.x+selectionMonitorRect.width?selection.x+selection.width+10:selection.x-184,
@@ -3414,7 +3414,7 @@ export const OverlayApp: React.FC = () => {
       {/* Nested Clipboard Staging Strip (resolves clipboard conflict when returning from L2/L3 to L1) */}
       {session && stagedClips.length > 0 && !preparingNested && (
         <div
-          className="fixed z-50 flex items-center gap-2 rounded-2xl border border-violet-300/35 bg-slate-950/85 p-2 text-xs text-slate-100 shadow-2xl backdrop-blur-md"
+          className="ys-capture-badge fixed z-50 flex items-center gap-2 rounded-2xl border border-violet-300/35 bg-slate-950/85 p-2 text-xs text-slate-100 shadow-2xl backdrop-blur-md"
           style={{
             left: cursorMonitorRect.x + 16,
             top: cursorMonitorRect.y + 16,
@@ -3512,6 +3512,7 @@ export const OverlayApp: React.FC = () => {
           const ready = inPlaceBlocks.length > 0 && inPlacePhase === "done";
           return (
             <div
+              data-ys-tools
               className="fixed z-40"
               style={{ left, top }}
               onMouseDown={(e) => e.stopPropagation()}
@@ -3525,14 +3526,15 @@ export const OverlayApp: React.FC = () => {
                 rect={{ x: left, y: top, width: barW, height: barH }}
                 viewportWidth={viewportW}
                 viewportHeight={viewportH}
-                className="rounded-2xl border border-white/20 shadow-2xl"
+                className="ys-inplace-tools rounded-2xl border border-white/20 shadow-2xl"
               >
-                <div className="flex h-[44px] items-center gap-1 whitespace-nowrap px-2.5 text-xs text-slate-100">
+                <div data-ys-actions className="flex h-[44px] items-center gap-1 whitespace-nowrap px-2.5 text-xs text-slate-100">
                   <button
                     type="button"
                     onClick={() => setInPlaceShowOriginal((v) => !v)}
                     disabled={inPlaceBlocks.length === 0}
                     title="切换原图/译文（按住空格可瞬时透视原图）"
+                    aria-pressed={showingOrig}
                     className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 transition disabled:opacity-40 ${
                       showingOrig
                         ? "bg-amber-500/25 text-amber-100"
@@ -3613,9 +3615,10 @@ export const OverlayApp: React.FC = () => {
                     type="button"
                     onClick={() => void closeOverlay()}
                     title="关闭 (Esc)"
-                    className="flex h-7 w-7 items-center justify-center rounded-xl text-rose-300 transition hover:bg-rose-500/20"
+                    data-ys-terminal
+                    className="flex h-7 w-7 items-center justify-center rounded-xl text-rose-400 transition hover:bg-rose-500/20"
                   >
-                    <X size={15} />
+                    <X size={15} strokeWidth={2.6} />
                   </button>
                 </div>
               </LiquidGlassSurface>

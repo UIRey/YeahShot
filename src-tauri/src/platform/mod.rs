@@ -37,23 +37,32 @@ impl fmt::Display for PlatformError {
 
 impl std::error::Error for PlatformError {}
 
-/// Links `src` to `dst` using a filesystem hard link (zero extra disk blocks on NTFS/APFS,
-/// OS-managed reference count so deleting the source never breaks the copy), falling back
-/// to a full byte copy across volumes or filesystems that forbid hard links.
-pub fn link_or_copy_file(src: &Path, dst: &Path) -> Result<(), PlatformError> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| PlatformError::Runtime(format!("创建目标目录失败: {e}")))?;
-    }
-    if dst.exists() {
-        let _ = fs::remove_file(dst);
-    }
-    if fs::hard_link(src, dst).is_ok() {
-        return Ok(());
-    }
-    fs::copy(src, dst)
-        .map(|_| ())
-        .map_err(|e| PlatformError::Runtime(format!("复制素材文件失败: {e}")))
+/// Board assets must survive both deletion and in-place edits of external files.
+/// Stream the encoded bytes without decoding pixels or copying source permissions.
+pub fn snapshot_file(src: &Path, dst: &Path) -> Result<(), PlatformError> {
+    let copy = || -> std::io::Result<()> {
+        let mut source = fs::File::open(src)?;
+        let before = source.metadata()?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut output = fs::File::create_new(dst)?;
+        let result = std::io::copy(&mut source, &mut output).and_then(|bytes| {
+            let after = source.metadata()?;
+            if bytes != before.len() || bytes != after.len()
+                || before.modified().ok() != after.modified().ok()
+            {
+                return Err(std::io::Error::other("图片正在修改，请重试"));
+            }
+            Ok(())
+        });
+        drop(output);
+        if result.is_err() {
+            let _ = fs::remove_file(dst);
+        }
+        result
+    };
+    copy().map_err(|e| PlatformError::Runtime(format!("复制素材文件失败: {e}")))
 }
 
 /// Immediately hides a window without animation delay (used for anti-self-capture).
@@ -122,7 +131,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn link_or_copy_keeps_destination_intact_after_source_delete() {
+    fn snapshot_survives_source_edits_and_deletion() {
         let dir = std::env::temp_dir().join(format!(
             "ys-platform-link-test-{}",
             std::process::id()
@@ -133,7 +142,11 @@ mod tests {
         let payload = b"\x89PNG\r\n\x1a\ntest-payload";
         fs::write(&src, payload).unwrap();
 
-        link_or_copy_file(&src, &dst).unwrap();
+        let _ = fs::remove_file(&dst);
+        snapshot_file(&src, &dst).unwrap();
+        fs::write(&src, b"edited").unwrap();
+        assert!(snapshot_file(&src, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), payload);
         // Removing source must never break the board's independent asset copy
         fs::remove_file(&src).unwrap();
         let read_back = fs::read(&dst).unwrap();

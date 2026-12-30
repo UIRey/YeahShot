@@ -19,7 +19,8 @@ interface ImageLightboxProps {
   framelessWindow?: boolean;
   onClose: () => void;
   onCopy?: () => Promise<void> | void;
-  onSave?: () => Promise<void> | void;
+  onSave?: () => Promise<void | false> | void;
+  fallbackSrc?: string;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -34,12 +35,17 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
   onClose,
   onCopy,
   onSave,
+  fallbackSrc,
 }) => {
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
   const [scale, setScale] = useState<number>(1);
   const [fitMode, setFitMode] = useState<boolean>(true);
   const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [copied, setCopied] = useState(false);
+  const [source, setSource] = useState<"original" | "thumbnail" | "missing">("original");
+  const [retry, setRetry] = useState(0);
+  const [actionError, setActionError] = useState("");
+  const [busy, setBusy] = useState(false);
   const [savedTip, setSavedTip] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -147,18 +153,26 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
     dragRef.current = null;
   };
 
-  const handleCopyClick = async () => {
-    if (!onCopy) return;
-    await onCopy();
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1200);
-  };
-
-  const handleSaveClick = async () => {
-    if (!onSave) return;
-    await onSave();
-    setSavedTip(true);
-    window.setTimeout(() => setSavedTip(false), 1400);
+  const runAction = async (action: "copy" | "save") => {
+    if (busy || source !== "original") return;
+    setBusy(true);
+    setActionError("");
+    setCopied(false);
+    setSavedTip(false);
+    try {
+      if (action === "copy" && onCopy) {
+        await onCopy();
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1200);
+      } else if (action === "save" && onSave && (await onSave()) !== false) {
+        setSavedTip(true);
+        window.setTimeout(() => setSavedTip(false), 1400);
+      }
+    } catch (error) {
+      setActionError(String(error));
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -256,8 +270,9 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           {onCopy && (
             <button
               type="button"
-              onClick={() => void handleCopyClick()}
-              className="glass-btn-sky flex h-7 shrink-0 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium"
+              disabled={busy || source !== "original"}
+              onClick={() => void runAction("copy")}
+              className="glass-btn-sky disabled:opacity-40 flex h-7 shrink-0 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium"
               title="复制原图到剪贴板"
             >
               {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -268,8 +283,9 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           {onSave && (
             <button
               type="button"
-              onClick={() => void handleSaveClick()}
-              className="glass-btn flex h-7 shrink-0 items-center gap-1 rounded-lg px-2.5 text-[11px]"
+              disabled={busy || source !== "original"}
+              onClick={() => void runAction("save")}
+              className="glass-btn disabled:opacity-40 flex h-7 shrink-0 items-center gap-1 rounded-lg px-2.5 text-[11px]"
               title="另存为文件"
             >
               {savedTip ? (
@@ -303,8 +319,29 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
         onMouseLeave={onStageMouseUp}
         onDoubleClick={toggleFitOrActual}
       >
+        {(source !== "original" || actionError) && (
+          <div role="alert" className="absolute inset-x-4 top-3 z-10 mx-auto w-fit rounded-lg bg-black/80 px-3 py-2 text-xs text-white">
+            {source === "missing" ? "无法加载图片，请检查原文件" :
+              source === "thumbnail" ? "原图不可用，当前仅显示缩略图" : actionError}
+            {source !== "original" && (
+              <button
+                type="button"
+                className="ml-3 underline"
+                onClick={() => {
+                  setNaturalSize(null);
+                  setActionError("");
+                  setRetry(n => n + 1);
+                  setSource("original");
+                }}
+              >重试</button>
+            )}
+          </div>
+        )}
         <img
-          src={src}
+          key={retry}
+          hidden={source === "missing"}
+          src={source === "original" ? src : fallbackSrc}
+          onError={() => setSource(source === "original" && fallbackSrc ? "thumbnail" : "missing")}
           alt={title}
           onLoad={handleImgLoad}
           draggable={false}

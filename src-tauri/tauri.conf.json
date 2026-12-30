@@ -36,7 +36,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "resources": ["resources/models/*", "resources/ECDICT-LICENSE.txt"],
+    "resources": ["resources/models/*", "resources/ECDICT-LICENSE.txt", "resources/MATTING-NOTICES.txt"],
     "windows": {
       "nsis": {
         "template": "installer/installer.nsi",

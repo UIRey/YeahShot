@@ -49,7 +49,7 @@ setTimeout(()=>void (async()=>{
  const alpha=(x,y)=>ctx.getImageData(x,y,1,1).data[3]
  document.title=JSON.stringify([innerWidth,innerHeight,box.toJSON(),style.borderRadius,alpha(0,0),alpha(280,150)])
  const buttons=['关闭贴图','开启鼠标穿透'].map(title=>document.querySelector('[title^="'+title+'"]'))
- if(location.hash==="#light" && getComputedStyle(buttons[0]).color!=="rgb(35, 64, 89)")throw Error("pin toolbar contrast")
+ if(location.hash==="#light" && getComputedStyle(buttons[0]).color!=="rgb(16, 27, 41)")throw Error("pin toolbar contrast")
  const reachable=()=>buttons.every(b=>{
    const a=b.getBoundingClientRect()
    return b.contains(document.elementFromPoint(a.x+a.width/2,a.y+a.height/2))
@@ -61,7 +61,8 @@ setTimeout(()=>void (async()=>{
    if(!reachable()||buttons[0].getBoundingClientRect().top<box.bottom+10)throw Error("lower dock blocked")
  }
  const edge=document.querySelector(".ys-mat clipPath rect")
- if(+edge.getAttribute("rx")!==33.5||!document.querySelector(".ys-mat image"))throw Error("missing rounded glass")
+ if(+edge.getAttribute("rx")!==33.5)throw Error("frame radius "+edge.getAttribute("rx")+" image "+initialRadius+" dpr "+devicePixelRatio)
+ if(!document.querySelector(".ys-mat image"))throw Error("missing glass texture")
  if(location.hash!=="#preview"){
    document.elementFromPoint(box.left+140,box.top-10).dispatchEvent(new MouseEvent("mousedown",{bubbles:true,button:0}))
    if(dragCount!==1)throw Error("header drag")

@@ -1,13 +1,8 @@
 use image::{imageops, GrayImage, RgbaImage};
 use std::io::{Read, Write};
-pub const SIDE: u32 = if cfg!(feature = "inspyrenet-preview") {
-    768
-} else {
-    1024
-};
+pub const SIDE: u32 = 768;
 
 pub fn model_input(src: &RgbaImage) -> RgbaImage {
-    #[cfg(feature = "inspyrenet-preview")]
     {
         use fast_image_resize::{
             images::{Image, ImageRef},

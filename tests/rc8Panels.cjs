@@ -11,8 +11,14 @@ const probe=async()=>{
  const root=createRoot(document.querySelector("#root"));
  const check=(ok,why)=>{if(!ok)throw Error(why)};
  const btn=text=>[...document.querySelectorAll("button")].find(b=>b.textContent===text);
+ window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>cmd==="get_settings"
+   ? {hotkeys:{screenshotCapture:"F1"}} : invoke(cmd,args)};
  root.render(React.createElement(TrayMenuApp));
  await tick();await tick();
+ const button=document.querySelector("main button");
+ button.focus();
+ button.dispatchEvent(new KeyboardEvent("keydown",{key:"F1",bubbles:true,cancelable:true}));
+ check(calls.filter(c=>c.cmd==="capture_hotkey"&&c.mode==="screenshot").length===1,"tray capture");
  check(document.querySelectorAll("main .grid:first-of-type svg").length===6,"cards");
  for(const k of ["历史记录","工作台","剪贴板"])check(btn(k),k);
  const initial=document.querySelector("main").offsetHeight;check(!!document.querySelector("header img")&&initial<400,"compact");check(!btn("恢复交互"),"conditional");

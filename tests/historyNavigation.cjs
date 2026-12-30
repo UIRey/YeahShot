@@ -9,6 +9,7 @@ const src = fs
   .replace(/import .*?WorkbenchPanel.*$/m, "const WorkbenchPanel=()=>null");
 const harness = `
 import {createRoot} from 'react-dom/client'
+const getCurrentWindow=()=>({isMaximized:async()=>false,onResized:async()=>()=>{}})
 let tab='history',events={},queries=[]
 const listen=async(key,handler)=>{events[key]=handler;return ()=>{}}
 async function invoke(cmd,a){
@@ -18,12 +19,12 @@ async function invoke(cmd,a){
  if(cmd==="get_hotkey_warnings"||cmd==="get_monitors_info")return []
  return null
 }
-window.__TAURI_INTERNALS__={invoke}
+window.__TAURI_INTERNALS__={invoke,metadata:{currentWindow:{label:"settings"},currentWebview:{label:"settings",windowLabel:"settings"}},transformCallback:()=>0}
 let exception='';window.onerror=m=>exception=m
 const tick=()=>new Promise(r=>setTimeout(r,80))
 ;(async()=>{
  createRoot(document.querySelector('main')).render(<SettingsApp/>)
- await tick();await tick()
+ for(let i=0;i<10&&!queries.length;i++)await tick()
  const cold=queries.length===1
  const input=document.querySelector("input"); if(!input)throw Error(exception+" queries "+queries.length+" "+document.body.innerText.slice(0,100))
  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,'old')

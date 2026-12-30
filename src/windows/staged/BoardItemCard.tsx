@@ -422,8 +422,8 @@ export const BoardItemCard: React.FC<BoardItemCardProps> = memo(
           zIndex: item.zIndex,
           borderRadius: isText ? 12 : 4,
           boxShadow: isSelected
-            ? "0 14px 36px rgba(2, 6, 23, 0.55)"
-            : "0 8px 24px rgba(2, 6, 23, 0.38)",
+            ? "var(--ys-card-active-shadow, 0 14px 36px rgba(2, 6, 23, 0.55))"
+            : "var(--ys-card-shadow, 0 8px 24px rgba(2, 6, 23, 0.38))",
         }}
       >
         {isText ? (

@@ -1,4 +1,5 @@
 import "@/lib/appearance";
+import { useCaptureHotkeys } from "@/lib/useCaptureHotkeys";
 import { FloatingGlass } from "@/components/glass/FloatingGlass";
 import { useEffect, useState, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -35,6 +36,7 @@ function TrayMenuApp() {
   const body=useRef<HTMLElement>(null);
   const [n, tick] = useState(3);
   const countdown = getCurrentWebviewWindow().label === "countdown";
+  useCaptureHotkeys(countdown);
   const run = async (action: string) => {
     const value = await invoke<Snapshot>("panel_action", { action });
     if (value) set(value);

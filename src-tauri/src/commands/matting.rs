@@ -13,9 +13,13 @@ mod edge;
 pub mod worker;
 
 #[tauri::command]
-pub async fn install_matting(window: tauri::WebviewWindow) -> Result<(), String> {
-    source(&window)?;
-    worker::install(&window).await
+pub async fn install_matting(
+    path: Option<String>,
+    window: tauri::WebviewWindow,
+    session: Option<String>,
+) -> Result<(), String> {
+    source(&window, session.as_deref())?;
+    worker::install(&window, session.as_deref(), path).await
 }
 #[path = "../matting/refine.rs"]
 #[allow(dead_code)]
@@ -25,19 +29,39 @@ struct Source {
     image: RgbaImage,
     origin: (i32, i32),
     private: bool,
+    board: Option<(String, String)>,
 }
 static SOURCES: LazyLock<RwLock<HashMap<String, Arc<Source>>>> = LazyLock::new(Default::default);
-fn source(w: &tauri::WebviewWindow) -> Result<Arc<Source>, String> {
+fn source_key(label: &str, session: Option<&str>) -> String {
+    session.map_or_else(|| label.to_owned(), |id| format!("{label}:{id}"))
+}
+#[test]
+fn isolated_matting_sessions() {
+    assert_eq!(source_key("matting-1", None), "matting-1");
+    assert_eq!(source_key("settings", Some("a")), "settings:a");
+    assert_ne!(
+        source_key("settings", Some("b")),
+        source_key("settings", Some("a"))
+    );
+}
+fn source(w: &tauri::WebviewWindow, session: Option<&str>) -> Result<Arc<Source>, String> {
     SOURCES
         .read()
-        .get(w.label())
+        .get(&source_key(w.label(), session))
         .cloned()
         .ok_or_else(|| "请重新截图".into())
 }
 pub fn release(label: &str) {
-    if label.starts_with("matting-") {
-        SOURCES.write().remove(label);
-    }
+    let prefix = format!("{label}:");
+    SOURCES
+        .write()
+        .retain(|key, _| key != label && !key.starts_with(&prefix));
+}
+#[tauri::command]
+pub fn matting_close(window: tauri::WebviewWindow, session: String) {
+    SOURCES
+        .write()
+        .remove(&source_key(window.label(), Some(&session)));
 }
 
 #[tauri::command]
@@ -81,12 +105,13 @@ pub async fn matting_board_item(
     app: AppHandle,
     window: tauri::WebviewWindow,
     id: String,
-) -> Result<(), String> {
+    board_id: String,
+) -> Result<String, String> {
     if !matches!(window.label(), "settings" | "staged-tray") {
         return Err("请从画板打开图片".into());
     }
     let private = app.state::<AppState>().settings.read().incognito_mode;
-    let top = window.is_always_on_top().unwrap_or(false);
+    let original = id.clone();
     let origin = capture::get_cursor_physical_pos();
     let handle = app.clone();
     let image = tauri::async_runtime::spawn_blocking(move || -> Result<RgbaImage, String> {
@@ -104,7 +129,12 @@ pub async fn matting_board_item(
     })
     .await
     .map_err(|e| e.to_string())??;
-    if private != app.state::<AppState>().settings.read().incognito_mode {
+    if private != app.state::<AppState>().settings.read().incognito_mode
+        || !app
+            .state::<AppState>()
+            .board_for(private)
+            .is_active_board(&board_id)
+    {
         return Err("画板已切换，请重新选择图片".into());
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -112,7 +142,21 @@ pub async fn matting_board_item(
         "matting-board-{}",
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    open_editor(app, image, origin, label, private, None, top)
+    let key = source_key(window.label(), Some(&label));
+    if app.get_webview_window(window.label()).is_none() {
+        return Err("画板已关闭".into());
+    }
+    let mut map = SOURCES.write();
+    map.insert(
+        key,
+        Arc::new(Source {
+            image,
+            origin,
+            private,
+            board: Some((board_id, original)),
+        }),
+    );
+    Ok(label)
 }
 
 fn open_editor(
@@ -152,6 +196,7 @@ fn open_editor(
                 image,
                 origin,
                 private,
+                board: None,
             }),
         );
     }
@@ -160,6 +205,7 @@ fn open_editor(
         .always_on_top(top)
         .decorations(false)
         .transparent(true)
+        .shadow(false)
         .visible(false)
         .inner_size(640., 530.)
         .min_inner_size(460., 340.)
@@ -188,8 +234,11 @@ fn open_editor(
 }
 
 #[tauri::command]
-pub async fn matting_source(window: tauri::WebviewWindow) -> Result<Response, String> {
-    let s = source(&window)?;
+pub async fn matting_source(
+    window: tauri::WebviewWindow,
+    session: Option<String>,
+) -> Result<Response, String> {
+    let s = source(&window, session.as_deref())?;
     let mut buf = Vec::with_capacity(9 + s.image.len());
     buf.extend(s.image.width().to_le_bytes());
     buf.extend(s.image.height().to_le_bytes());
@@ -201,8 +250,7 @@ pub async fn matting_source(window: tauri::WebviewWindow) -> Result<Response, St
     buf.push(
         solid as u8
             | ((window.is_always_on_top().unwrap_or(false) as u8) << 3)
-            | ((installed as u8) << 1)
-            | ((cfg!(feature = "inspyrenet-preview") as u8) << 2),
+            | ((installed as u8) << 1),
     );
     buf.extend_from_slice(s.image.as_raw());
     Ok(Response::new(buf))
@@ -211,6 +259,7 @@ pub async fn matting_source(window: tauri::WebviewWindow) -> Result<Response, St
 #[tauri::command]
 pub async fn matting_preview(
     window: tauri::WebviewWindow,
+    session: Option<String>,
     smart: Option<bool>,
     retry: Option<bool>,
     border: bool,
@@ -218,12 +267,12 @@ pub async fn matting_preview(
     tolerance: u8,
     connected: bool,
 ) -> Result<Response, String> {
-    let s = source(&window)?;
+    let s = source(&window, session.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
         let src = &s.image;
         let mut rgb = src.clone();
         let mut mask = if smart.unwrap_or(false) {
-            let alpha = worker::infer(&window, src, retry.unwrap_or(false))?;
+            let alpha = worker::infer(&window, session.as_deref(), src, retry.unwrap_or(false))?;
             if !border && points.is_empty() {
                 edge::clean(src, &alpha, &mut rgb);
                 return Ok(Response::new(rgb.into_raw()));
@@ -232,30 +281,26 @@ pub async fn matting_preview(
         } else {
             vec![255; src.len() / 4]
         };
-        if border {
-            let bg = color::detect(src).ok_or("请点击背景取色")?;
-            color::remove(
-                src,
-                &mut rgb,
-                &mut mask,
-                color::Seed::Border(bg.rgb),
-                tolerance,
-                connected,
-            )?;
-        }
-        for (x, y) in points {
-            if !SOURCES.read().values().any(|v| Arc::ptr_eq(v, &s)) {
-                return Err("窗口已关闭".to_string());
-            }
-            color::remove(
-                src,
-                &mut rgb,
-                &mut mask,
-                color::Seed::Point(x, y),
-                tolerance,
-                connected,
-            )?;
-        }
+        let border_seed = if border {
+            Some(color::Seed::Border(
+                color::detect(src).ok_or("请点击背景取色")?.rgb,
+            ))
+        } else {
+            None
+        };
+        let key = source_key(window.label(), session.as_deref());
+        let seeds = border_seed
+            .into_iter()
+            .chain(points.into_iter().map(|(x, y)| color::Seed::Point(x, y)));
+        color::remove_many(
+            src,
+            &mut rgb,
+            &mut mask,
+            seeds,
+            tolerance,
+            connected,
+            || SOURCES.read().get(&key).is_some_and(|v| Arc::ptr_eq(v, &s)),
+        )?;
         for (pixel, a) in rgb.pixels_mut().zip(mask) {
             pixel[3] = a;
         }
@@ -265,13 +310,52 @@ pub async fn matting_preview(
     .map_err(|e| e.to_string())?
 }
 
+fn prepare_output(img: RgbaImage, crop: bool) -> Result<(RgbaImage, u32, u32), String> {
+    const EMPTY: &str = "图片已全透明，请恢复部分内容";
+    if !crop {
+        if !img.pixels().any(|p| p[3] > 2) {
+            return Err(EMPTY.into());
+        }
+        return Ok((img, 0, 0));
+    }
+    let (x, y, w, h) = refine::bounds(&img).ok_or(EMPTY)?;
+    if (w, h) == img.dimensions() {
+        return Ok((img, 0, 0));
+    }
+    Ok((image::imageops::crop_imm(&img, x, y, w, h).to_image(), x, y))
+}
+
+#[test]
+fn export_preserves_alpha_and_reuses_full_frame() {
+    let mut img = RgbaImage::new(15, 12);
+    for crop in [true, false] {
+        assert!(prepare_output(img.clone(), crop).is_err());
+    }
+    img[(6, 5)] = image::Rgba([28, 128, 92, 127]);
+    let (part, x, y) = prepare_output(img.clone(), true).unwrap();
+    assert_eq!((x, y, part.dimensions()), (4, 3, (5, 5)));
+    assert_eq!(part[(2, 2)], img[(6, 5)]);
+    for crop in [false, true] {
+        if crop {
+            img[(0, 0)][3] = 255;
+            img[(14, 11)][3] = 255;
+        }
+        let input = img.clone();
+        let ptr = input.as_ptr();
+        let (out, x, y) = prepare_output(input, crop).unwrap();
+        assert_eq!((x, y), (0, 0));
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out, img);
+    }
+}
+
 #[tauri::command]
 pub async fn matting_output(
     app: AppHandle,
     window: tauri::WebviewWindow,
     request: Request<'_>,
-) -> Result<(), String> {
-    let s = source(&window)?;
+) -> Result<Option<String>, String> {
+    let s = source(&window, header_str(&request, "x-session"))?;
     let action = header_str(&request, "x-action").unwrap_or("").to_owned();
     let path = header_str(&request, "x-path")
         .and_then(|v| BASE64.decode(v).ok())
@@ -280,19 +364,14 @@ pub async fn matting_output(
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("图片无效".into());
     };
+    if bytes.len() != s.image.len() {
+        return Err("图片尺寸不符".into());
+    }
     let img = RgbaImage::from_raw(s.image.width(), s.image.height(), bytes.clone())
-        .filter(|_| bytes.len() == s.image.len())
         .ok_or("图片尺寸不符")?;
-    let (img, x, y) = tauri::async_runtime::spawn_blocking(move || {
-        let (x, y, w, h) = refine::bounds(&img).ok_or("图片已全透明，请恢复部分内容")?;
-        Ok::<_, String>(if crop {
-            (image::imageops::crop_imm(&img, x, y, w, h).to_image(), x, y)
-        } else {
-            (img, 0, 0)
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let (img, x, y) = tauri::async_runtime::spawn_blocking(move || prepare_output(img, crop))
+        .await
+        .map_err(|e| e.to_string())??;
     let (width, height) = img.dimensions();
     let state = app.state::<AppState>();
     if action == "pin" {
@@ -315,7 +394,7 @@ pub async fn matting_output(
             s.origin.0 + x as i32,
             s.origin.1 + y as i32,
         )?;
-        return Ok(());
+        return Ok(None);
     }
     tauri::async_runtime::spawn_blocking(move || {
         if action == "copy" {
@@ -336,10 +415,14 @@ pub async fn matting_output(
                     .map_err(|e| e.to_string())?;
             }
             crate::clipboard::watcher::mark_own();
-            return Ok(());
+            return Ok(None);
         }
         let png = encode_rgba_to_png_bytes(img.as_raw(), width, height).ok_or("无法生成图片")?;
         match action.as_str() {
+            "insert" | "replace" => {
+                return commit_cutout(&app, &s, action == "replace", (x, y, width, height), png)
+                    .map(Some);
+            }
             "board" => {
                 let state = app.state::<AppState>();
                 let private = state.settings.read().incognito_mode;
@@ -359,7 +442,101 @@ pub async fn matting_output(
             }
             _ => return Err("未知操作".into()),
         }
-        Ok(())
+        Ok(None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn commit_cutout(
+    app: &AppHandle,
+    s: &Arc<Source>,
+    replace: bool,
+    (x, y, width, height): (u32, u32, u32, u32),
+    png: Vec<u8>,
+) -> Result<String, String> {
+    let (board, id) = s.board.as_ref().ok_or("请从画板打开图片")?;
+    let state = app.state::<AppState>();
+    let settings = state.settings.read();
+    if settings.incognito_mode != s.private || !SOURCES.read().values().any(|v| Arc::ptr_eq(v, &s))
+    {
+        return Err("画板已切换".into());
+    }
+    return state.board_for(s.private).finish_cutout(
+        s.private,
+        board,
+        id,
+        replace,
+        (x, y, width, height),
+        png,
+    );
+}
+
+#[tauri::command]
+pub async fn matting_batch_item(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    session: String,
+) -> Result<String, String> {
+    let s = source(&window, Some(&session))?;
+    if app
+        .state::<AppState>()
+        .board_for(s.private)
+        .count(s.private)
+        >= crate::board::MAX_BOARD_ITEMS
+    {
+        return Err("画板已满，请先移出部分素材".into());
+    }
+    if s.board.is_none() {
+        return Err("请选择画板图片".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = &s.image;
+        let mut colored = None;
+        if let Some(bg) = color::detect(src).filter(|b| b.confident) {
+            let mut out = src.clone();
+            let mut mask = vec![255; src.len() / 4];
+            let key = source_key(window.label(), Some(&session));
+            color::remove_many(
+                src,
+                &mut out,
+                &mut mask,
+                [color::Seed::Border(bg.rgb)],
+                30,
+                true,
+                || SOURCES.read().contains_key(&key),
+            )?;
+            if mask.iter().any(|&a| a < 128) && mask.iter().any(|&a| a >= 128) {
+                for (pixel, a) in out.pixels_mut().zip(mask) {
+                    pixel[3] = a;
+                }
+                colored = Some(out);
+            }
+        }
+        let mut out = if let Some(out) = colored {
+            out
+        } else {
+            if !worker::installed() {
+                return Err("请先打开单张图片，下载或导入抠图模型".to_string());
+            }
+            let mask = worker::infer(&window, Some(&session), src, false)?;
+            if !mask.iter().any(|&a| a < 128) || !mask.iter().any(|&a| a >= 128) {
+                return Err("未找到主体".to_string());
+            }
+            source(&window, Some(&session))?;
+            let mut out = src.clone();
+            edge::clean(src, &mask, &mut out);
+            out
+        };
+        for (pixel, original) in out.pixels_mut().zip(src.pixels()) {
+            pixel[3] = ((pixel[3] as u16 * original[3] as u16 + 127) / 255) as u8;
+        }
+        source(&window, Some(&session))?;
+        let (crop, x, y) = prepare_output(out, true).map_err(|_| "未找到主体")?;
+        let (w, h) = crop.dimensions();
+        let bounds = (x, y, w, h);
+        let png = encode_rgba_to_png_bytes(crop.as_raw(), w, h).ok_or("无法生成图片")?;
+        commit_cutout(&app, &s, false, bounds, png)
     })
     .await
     .map_err(|e| e.to_string())?

@@ -37,7 +37,7 @@ function getClipboardThumbUrl(id: string): string {
 
 const FavoritesPanel: React.FC<{
   autoFocusSearch: boolean;
-  onAddHistoryToBoard: (id: string) => void;
+  onAddHistoryToBoard: (id: string) => void | Promise<boolean>;
   onAddClipboardToBoard: (id: string) => void;
   canRelease: React.MutableRefObject<boolean>;
 }> = ({ autoFocusSearch, onAddHistoryToBoard, onAddClipboardToBoard, canRelease }) => {
@@ -46,6 +46,7 @@ const FavoritesPanel: React.FC<{
   const [search, setSearch] = useState("");
   const [histFavs, setHistFavs] = useState<HistoryItem[]>([]);
   const [clipFavs, setClipFavs] = useState<ClipboardFavEntry[]>([]);
+  const [copyError, setCopyError] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
@@ -99,6 +100,7 @@ const FavoritesPanel: React.FC<{
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2.5 text-xs text-slate-100">
+      {copyError && <p role="alert" className="text-rose-500">{copyError}</p>}
       <div className="relative">
         <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
         <input
@@ -185,7 +187,13 @@ const FavoritesPanel: React.FC<{
                       className="block w-full"
                       onClick={async () => {
                         if (consumeDragClickSuppression()) return;
-                        await invoke("copy_history_thumbnail", { id: item.id });
+                        setCopyError("");
+                        try {
+                          await invoke("copy_history_thumbnail", { id: item.id });
+                        } catch (error) {
+                          setCopyError(String(error));
+                          return;
+                        }
                         mark(`h-${item.id}`);
                       }}
                     >
@@ -344,7 +352,7 @@ export interface AssetSidebarProps {
   onChangeTab: (tab: SidebarTab) => void;
   onCollapse: () => void;
   onResizeWidth: (nextWidth: number) => void;
-  onAddHistoryToBoard: (id: string) => void;
+  onAddHistoryToBoard: (id: string) => void | Promise<boolean>;
   onAddClipboardToBoard: (id: string) => void;
 }
 

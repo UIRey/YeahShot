@@ -20,6 +20,10 @@ const MAX_UNDO = 40;
 
 interface BoardStoreState {
   boardId: string;
+  hydrated: boolean;
+  generation:number;
+  revisionOwners: Record<string,string>;
+  pendingHistory?: {boardId:string; past:Snapshot[]; future:Snapshot[]};
   boardName: string;
   items: BoardItem[];
   groups: BoardGroup[];
@@ -54,6 +58,7 @@ interface BoardStoreState {
   setFocusedReturn: (itemId: string | null, savedVp: BoardViewport | null) => void;
   clearRecent: (ids: string[]) => void;
 
+  applyTranslation: (origin: {boardId:string; incognito:boolean}, item:BoardItem, source:string, translation:string, engine?:string) => "saved" | "changed" | "gone";
   pushUndoSnapshot: () => void;
   updateItemsLive: (updater: (items: BoardItem[]) => BoardItem[], enterFree?: boolean) => void;
   bringToFront: (ids: string[]) => void;
@@ -66,7 +71,7 @@ interface BoardStoreState {
   ungroupSelected: () => boolean;
   undo: () => boolean;
   redo: () => boolean;
-  restoreUndoState: (past: Snapshot[], future: Snapshot[]) => void;
+  restoreUndoState: (past: Snapshot[], future: Snapshot[], boardId?: string) => void;
 }
 
 function cloneSnap(s: { items: BoardItem[]; groups: BoardGroup[]; arrangeMode: "auto" | "free" }): Snapshot {
@@ -77,8 +82,56 @@ function cloneSnap(s: { items: BoardItem[]; groups: BoardGroup[]; arrangeMode: "
   };
 }
 
+// History describes layout, not ownership. Only the backend can add/remove
+// assets. An older version of a replaced card occupies the same logical slot.
+function reconcile(stack: Snapshot[], live: Snapshot, owners: Record<string,string>) {
+  if (!live.items.length || !stack.length) return [];
+  const valid = new Set(live.items.map(i=>i.id));
+  return stack.map(snap=>{
+    const covered = new Set<string>();
+    const items = snap.items.filter(item=>{
+      const id = owners[item.id] ?? item.id;
+      if (!valid.has(id) || covered.has(id)) return false;
+      covered.add(id);
+      return true;
+    });
+    for (const item of live.items) if (!covered.has(item.id)) items.push({...item});
+    const used = new Set(items.map(i=>i.groupId).filter(Boolean));
+    const groups = [...snap.groups,...live.groups].filter(group=>used.delete(group.id));
+    return {...snap,items,groups};
+  });
+}
+
+function restoreSelection(s: BoardStoreState, snapshot: Snapshot) {
+  const owner = (id:string) => s.revisionOwners[id] ?? id;
+  const targets = new Map(snapshot.items.map(item=>[owner(item.id),item.id]));
+  return s.selectedIds.flatMap(id=>targets.get(owner(id)) ?? []);
+}
+
+// Preserve the visible order inside both groups. Keep array order intact
+// because the board also uses it for collection and export order.
+function moveLayers(state: BoardStoreState, ids: string[], front: boolean) {
+  if (!ids.length) return;
+  const selected = new Set(ids);
+  const current = [...state.items].sort((a, b) => a.zIndex - b.zIndex);
+  const moving = current.filter(item => selected.has(item.id));
+  const fixed = current.filter(item => !selected.has(item.id));
+  const next = front ? [...fixed, ...moving] : [...moving, ...fixed];
+  if (next.every((item, i) => current[i] === item)) return;
+
+  const ranks = new Map(next.map((item, i) => [item.id, i + 1]));
+  state.pushUndoSnapshot();
+  state.updateItemsLive(items => items.map(item => {
+    const zIndex = ranks.get(item.id) ?? item.zIndex;
+    return zIndex === item.zIndex ? item : { ...item, zIndex };
+  }));
+}
+
 export const useBoardStore = create<BoardStoreState>((set, get) => ({
   boardId: "default",
+  hydrated: false,
+  generation:0,
+  revisionOwners: {},
   boardName: "临时收集",
   items: [],
   groups: [],
@@ -100,29 +153,39 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
   future: [],
 
   hydrate: (dto, highlightNew = false) => {
-    const switched = get().incognito !== dto.incognito;
+    const state = get();
+    const boardId = dto.boardId || "default";
+    const switched = state.incognito !== dto.incognito || state.boardId !== boardId;
+    const revisionOwners = dto.revisionOwners ?? {};
+    const pending = state.pendingHistory;
+    const history = !dto.incognito && pending?.boardId === boardId ? pending : switched ? {past:[],future:[]} : state;
     if (switched) highlightNew = false;
     const prevIds = new Set(get().items.map((i) => i.id));
     const newlyAdded = highlightNew
       ? dto.items.filter((i) => !prevIds.has(i.id)).map((i) => i.id)
       : [];
     const valid = new Set(dto.items.map((i) => i.id));
+    const changed = !!pending || switched || valid.size !== prevIds.size || dto.items.some(i=>!prevIds.has(i.id));
+    const focused = !switched && !!state.focusedItemId && valid.has(state.focusedItemId);
     set((s) => ({
-      boardId: dto.boardId || s.boardId || "default",
+      generation: s.generation + Number(switched || (s.items.length>0 && dto.items.length===0)),
+      boardId, hydrated:true, pendingHistory:undefined, revisionOwners,
+      past: changed ? reconcile(history.past,dto,revisionOwners) : history.past,
+      future: changed ? reconcile(history.future,dto,revisionOwners) : history.future,
       boardName: dto.boardName || s.boardName || "临时收集",
       items: dto.items,
       groups: dto.groups,
       // Keep user's current live viewport if already hydrated and just receiving new items
-      viewport: s.items.length > 0 && highlightNew ? s.viewport : dto.viewport,
+      viewport: s.items.length > 0 && dto.items.length > 0 && highlightNew ? s.viewport : dto.viewport,
       arrangeMode: dto.arrangeMode === "free" ? "free" : "auto",
       showGrid: dto.showGrid,
       alwaysOnTop: dto.alwaysOnTop,
       hideOnCapture: dto.hideOnCapture,
       incognito: dto.incognito,
       maxItems: dto.maxItems || 150,
-      selectedIds: s.selectedIds.filter((id) => valid.has(id)),
-      ...(switched ? {past: [], future: [], focusedItemId: null, preFocusViewport: null} : {}),
-      recentIds: switched ? [] : newlyAdded.length ? [...s.recentIds, ...newlyAdded] : s.recentIds,
+      selectedIds: switched ? [] : s.selectedIds.filter((id) => valid.has(id)),
+      ...(!focused ? {focusedItemId:null, preFocusViewport:null} : {}),
+      recentIds: switched ? [] : [...s.recentIds.filter(id=>valid.has(id)), ...newlyAdded],
     }));
   },
 
@@ -171,6 +234,26 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
       return { recentIds: s.recentIds.filter((id) => !rem.has(id)) };
     }),
 
+  applyTranslation: (origin, item, source, translation, engine) => {
+    const s = get();
+    if (s.boardId !== origin.boardId || s.incognito !== origin.incognito) return "gone";
+    const live = s.items.find(i=>i.id===item.id);
+    if (!live || live.kind !== "text") return "gone";
+    if (live.textContent !== item.textContent || live.textSecondary !== item.textSecondary ||
+        live.textStyle !== item.textStyle) return "changed";
+    // Keep layout edits made while the translation request was in flight.
+    const updated: BoardItem = {
+      ...live, textStyle:"translate", textSecondary:source, textContent:translation,
+      sourceLabel:engine ? "翻译 · "+engine : "双语", displayH:Math.max(live.displayH,160),
+    };
+    set({
+      items: s.items.map(i=>i===live ? updated : i),
+      past: [...s.past.slice(-(MAX_UNDO-1)),cloneSnap(s)],
+      future: [],
+    });
+    return "saved";
+  },
+
   pushUndoSnapshot: () => {
     const s = get();
     const snap = cloneSnap(s);
@@ -184,29 +267,8 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
       arrangeMode: enterFree ? "free" : s.arrangeMode,
     })),
 
-  bringToFront: (ids) => {
-    if (!ids.length) return;
-    get().pushUndoSnapshot();
-    const setIds = new Set(ids);
-    set((s) => {
-      let maxZ = s.items.reduce((m, i) => Math.max(m, i.zIndex), 0);
-      return {
-        items: s.items.map((i) => (setIds.has(i.id) ? { ...i, zIndex: ++maxZ } : i)),
-      };
-    });
-  },
-
-  sendToBack: (ids) => {
-    if (!ids.length) return;
-    get().pushUndoSnapshot();
-    const setIds = new Set(ids);
-    set((s) => {
-      let minZ = s.items.reduce((m, i) => Math.min(m, i.zIndex), 1);
-      return {
-        items: s.items.map((i) => (setIds.has(i.id) ? { ...i, zIndex: --minZ } : i)),
-      };
-    });
-  },
+  bringToFront: (ids) => moveLayers(get(), ids, true),
+  sendToBack: (ids) => moveLayers(get(), ids, false),
 
   resetOriginalSize: (id) => {
     get().pushUndoSnapshot();
@@ -287,6 +349,8 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
     const current = cloneSnap(s);
     set({
       items: prev.items,
+      selectedIds: restoreSelection(s, prev),
+      focusedItemId: null, preFocusViewport: null,
       groups: prev.groups,
       arrangeMode: prev.arrangeMode,
       past: s.past.slice(0, -1),
@@ -302,6 +366,8 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
     const current = cloneSnap(s);
     set({
       items: next.items,
+      selectedIds: restoreSelection(s, next),
+      focusedItemId: null, preFocusViewport: null,
       groups: next.groups,
       arrangeMode: next.arrangeMode,
       past: [...s.past.slice(-(MAX_UNDO - 1)), current],
@@ -310,11 +376,20 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
     return true;
   },
 
-  restoreUndoState: (past, future) => {
-    if (!Array.isArray(past) && !Array.isArray(future)) return;
-    set({
+  restoreUndoState: (past, future, boardId) => {
+    const state = get();
+    const history = {
       past: Array.isArray(past) ? past.slice(-MAX_UNDO) : [],
       future: Array.isArray(future) ? future.slice(0, MAX_UNDO) : [],
+    };
+    if (boardId && !state.hydrated) {
+      set({pendingHistory:{boardId,...history}});
+      return;
+    }
+    if (boardId && (boardId !== state.boardId || state.incognito || state.past.length || state.future.length)) return;
+    set({
+      past: reconcile(history.past, state, state.revisionOwners),
+      future: reconcile(history.future, state, state.revisionOwners),
     });
   },
 }));

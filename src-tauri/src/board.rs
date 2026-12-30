@@ -1,6 +1,6 @@
 //! Lightweight PureRef-style Infinite Canvas Board ("画板")
 //!
-//! - Stores up to 30 images with disk persistence (`board/layout.json` + `board/img_{id}.png`)
+//! - Stores up to 150 items with disk persistence (`board/layout.json` + `board/img_{id}.png`)
 //!   when not in incognito mode, so closing the board releases all in-memory image caches.
 //! - Serves full-res PNGs at `/staged/{id}` and lazy 1440px previews at `/staged/{id}?preview=1`.
 //! - Composes horizontal, vertical, grid, and freeform collages purely in Rust from original PNGs.
@@ -102,6 +102,13 @@ pub struct BoardItem {
 }
 
 impl BoardItem {
+    fn valid_geometry(&self) -> bool {
+        self.width > 0 && self.height > 0
+            && self.x.is_finite() && self.y.is_finite()
+            && self.display_w.is_finite() && self.display_w > 0.0
+            && self.display_h.is_finite() && self.display_h > 0.0
+    }
+
     pub fn to_staged_dto(&self) -> StagedClipDto {
         StagedClipDto {
             id: self.id.clone(),
@@ -117,13 +124,19 @@ impl BoardItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardLayoutFile {
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    others: Vec<BoardLayoutFile>,
+    #[serde(default, skip_serializing_if="std::collections::BTreeMap::is_empty")]
+    revisions: std::collections::BTreeMap<String, Vec<BoardItem>>,
+    #[serde(default)]
+    last_opened: i64,
     #[serde(default = "default_layout_version")]
     pub version: u32,
     #[serde(default = "default_board_id")]
     pub board_id: String,
     #[serde(default = "default_board_name")]
     pub board_name: String,
-    #[serde(default)]
+    // A missing list is not an intentional empty board.
     pub items: Vec<BoardItem>,
     #[serde(default)]
     pub groups: Vec<BoardGroup>,
@@ -150,7 +163,7 @@ fn default_true() -> bool { true }
 impl Default for BoardLayoutFile {
     fn default() -> Self {
         Self {
-            version: BOARD_LAYOUT_VERSION,
+            others: Vec::new(), revisions: Default::default(), last_opened: 0, version: BOARD_LAYOUT_VERSION,
             board_id: default_board_id(),
             board_name: default_board_name(),
             items: Vec::new(),
@@ -168,6 +181,11 @@ impl Default for BoardLayoutFile {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardStateDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_report: Option<ImportReport>,
+    // Older cutouts belong to the same live card, not to separate board items.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub revision_owners: std::collections::BTreeMap<String, String>,
     pub version: u32,
     pub board_id: String,
     pub board_name: String,
@@ -181,11 +199,13 @@ pub struct BoardStateDto {
     pub incognito: bool,
     pub max_items: usize,
     pub save_failed: bool,
+    pub load_failed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardLayoutPatch {
+    pub board_id: String,
     pub incognito: bool,
     pub items: Vec<BoardItem>,
     pub groups: Vec<BoardGroup>,
@@ -210,6 +230,7 @@ pub struct FreeCollageItem {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollageRequest {
+    pub origin: ExportOrigin,
     pub mode: String, // "horizontal" | "vertical" | "grid" | "free"
     pub item_ids: Vec<String>,
     #[serde(default)]
@@ -277,8 +298,12 @@ impl PreviewCache {
 }
 
 pub struct BoardStore {
+    // Never held while awaiting network, filesystem or decode work.
+    import_epoch: parking_lot::Mutex<u64>,
     layout_writer: parking_lot::Mutex<()>,
+    asset_commit: Arc<parking_lot::Mutex<()>>,
     pending_removals: parking_lot::Mutex<Vec<String>>,
+    load_failed: std::sync::atomic::AtomicBool,
     save_failed: std::sync::atomic::AtomicBool,
     root_override: Option<PathBuf>,
     layout: RwLock<BoardLayoutFile>,
@@ -293,8 +318,11 @@ pub struct BoardStore {
 impl BoardStore {
     pub fn new() -> Self {
         Self {
+            import_epoch: Default::default(),
             layout_writer: parking_lot::Mutex::new(()),
+            asset_commit: Default::default(),
             pending_removals: parking_lot::Mutex::new(Vec::new()),
+            load_failed: Default::default(),
             save_failed: std::sync::atomic::AtomicBool::new(false),
             root_override: None,
             layout: RwLock::new(BoardLayoutFile::default()),
@@ -308,8 +336,11 @@ impl BoardStore {
     #[cfg(test)]
     pub(crate) fn open_at(root: PathBuf) -> Self {
         Self {
+            import_epoch: Default::default(),
             layout_writer: parking_lot::Mutex::new(()),
+            asset_commit: Default::default(),
             pending_removals: parking_lot::Mutex::new(Vec::new()),
+            load_failed: Default::default(),
             save_failed: std::sync::atomic::AtomicBool::new(false),
             root_override: Some(root),
             layout: RwLock::new(BoardLayoutFile::default()),
@@ -356,6 +387,81 @@ impl BoardStore {
             && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }
 
+    fn check_layout_writable(&self) -> Result<(), String> {
+        if self.load_failed.load(Ordering::Acquire) {
+            return Err("无法读取原画板，已暂停保存。请检查文件后重启".into());
+        }
+        Ok(())
+    }
+
+    fn valid_layout(file: &BoardLayoutFile) -> bool {
+        let mut boards = std::collections::HashSet::new();
+        let mut assets = std::collections::HashSet::new();
+        for board in std::iter::once(file).chain(&file.others) {
+            if !boards.insert(&board.board_id)
+                || (board.version >= 2 && board.board_id.trim().is_empty())
+                || board.viewport.zoom <= 0.0
+                || board.revisions.keys().any(|id| !board.items.iter().any(|item| &item.id == id))
+            {
+                return false;
+            }
+        }
+        file.others.iter().all(|board| board.others.is_empty())
+            && file.all_assets().all(|item| {
+                Self::is_safe_id(&item.id) && assets.insert(item.id.as_str())
+                    && matches!(item.kind.as_str(), "image" | "gif" | "text")
+                    && item.valid_geometry()
+            })
+    }
+
+    // An unreadable or newer layout must never be mistaken for an empty board.
+    // Only trust the temporary snapshot when neither committed file exists.
+    fn read_layout(&self) -> Result<Option<(BoardLayoutFile, String, bool)>, String> {
+        let dir = self.root_dir();
+        let mut damaged = false;
+        for name in ["layout.json", "layout.backup.json", "layout.json.tmp"] {
+            if damaged && name == "layout.json.tmp" {
+                break;
+            }
+            let raw = match fs::read(dir.join(name)) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("读取画板失败：{e}")),
+            };
+            let file = match serde_json::from_slice::<BoardLayoutFile>(&raw) {
+                Ok(file) => file,
+                Err(_) => {
+                    // The next schema may not deserialize as a BoardLayoutFile.
+                    // Never let a compatible older mirror replace such a file.
+                    #[derive(Deserialize)]
+                    struct VersionOnly { version: u64 }
+                    if serde_json::from_slice::<VersionOnly>(&raw)
+                        .is_ok_and(|v| v.version > u64::from(BOARD_LAYOUT_VERSION))
+                    {
+                        return Err("画板由更高版本创建".into());
+                    }
+                    damaged = true;
+                    continue;
+                }
+            };
+            if file.version > BOARD_LAYOUT_VERSION
+                || file.others.iter().any(|b| b.version > BOARD_LAYOUT_VERSION)
+            {
+                return Err("画板由更高版本创建".into());
+            }
+            if !Self::valid_layout(&file) {
+                damaged = true;
+                continue;
+            }
+            if name == "layout.json.tmp" {
+                fs::rename(dir.join(name), self.layout_path()).map_err(|e| e.to_string())?;
+            }
+            let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
+            return Ok(Some((file, text, name != "layout.json")));
+        }
+        if damaged { Err("画板文件损坏".into()) } else { Ok(None) }
+    }
+
     /// Lazily loads persisted board layout from disk once (skipped if already loaded).
     /// Safely backs up v1 `layout.json` to `layout.v1.bak.json` before upgrading to v2.
     pub fn ensure_loaded(&self, incognito: bool) {
@@ -370,12 +476,15 @@ impl BoardStore {
         if incognito {
             return;
         }
-        let path = self.layout_path();
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(mut file) = serde_json::from_str::<BoardLayoutFile>(&raw) else {
-            return;
+        let (mut file, raw, recovered) = match self.read_layout() {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return,
+            Err(error) => {
+                self.load_failed.store(true, Ordering::Release);
+                self.save_failed.store(true, Ordering::Release);
+                crate::diagnostics::append_log("ERROR", &error);
+                return;
+            }
         };
         let needs_migration = file.version < BOARD_LAYOUT_VERSION;
         if needs_migration {
@@ -393,37 +502,32 @@ impl BoardStore {
             // Unified main window defaults to non-always-on-top; user can toggle pin-on-top anytime.
             file.always_on_top = false;
         }
-        // Keep text blocks directly, and image/gif items whose backing file exists on disk
-        file.items.retain(|it| {
-            if !Self::is_safe_id(&it.id) {
-                return false;
-            }
-            match it.kind.as_str() {
-                "text" => true,
-                "gif" => self.gif_path(&it.id).is_file() || self.img_path(&it.id).is_file(),
-                _ => self.img_path(&it.id).is_file(),
-            }
-        });
+        // The active layout and the shelf share one namespace for media files.
+        // A temporarily missing original should not erase its placement,
+        // group or undo history on the next viewport autosave.
+        let validate = |board: &mut BoardLayoutFile| {
+            board.viewport.zoom = board.viewport.zoom.clamp(0.1, 8.0);
+            board.revisions.retain(|_, history| !history.is_empty());
+            let used: std::collections::HashSet<_> = board.items.iter()
+                .filter_map(|i| i.group_id.as_deref()).collect();
+            board.groups.retain(|g| used.contains(g.id.as_str()));
+        };
+        validate(&mut file);
+        for other in &mut file.others { validate(other); }
         // Advance monotonic id counter past any persisted numeric suffix
         let mut max_seq = 0u64;
-        for it in &file.items {
+        for it in file.all_assets() {
             if let Some(n) = it.id.strip_prefix("bd-").or_else(|| it.id.strip_prefix("st-")).and_then(|s| s.parse::<u64>().ok()) {
-                max_seq = max_seq.max(n);
+                if n < u64::MAX / 2 { max_seq = max_seq.max(n); }
             }
         }
         if max_seq > 0 {
             NEXT_BOARD_ID.fetch_max(max_seq + 1, Ordering::Relaxed);
         }
-        // Clean dangling group references
-        let used_groups: std::collections::HashSet<&str> = file
-            .items
-            .iter()
-            .filter_map(|i| i.group_id.as_deref())
-            .collect();
-        file.groups.retain(|g| used_groups.contains(g.id.as_str()));
+        legacy_assets::schedule(self, &file);
         *self.layout.write() = file;
         drop(loaded_guard);
-        if needs_migration {
+        if needs_migration || recovered {
             self.persist_layout(false);
         }
     }
@@ -446,23 +550,27 @@ impl BoardStore {
         if incognito { return Ok(()); }
         // Serialize snapshot + replacement so an older snapshot cannot overwrite a newer one.
         let _writer = self.layout_writer.lock();
-        let result = self.write_layout_snapshot();
+        let result = self.write_layout_snapshot(&self.layout.read());
         self.save_failed.store(result.is_err(), Ordering::Release);
         result
     }
 
-    fn write_layout_snapshot(&self) -> Result<(), String> {
+    fn write_layout_snapshot(&self, snap: &BoardLayoutFile) -> Result<(), String> {
+        self.check_layout_writable()?;
+        if !Self::valid_layout(snap) {
+            return Err("画板数据异常，已保留上次保存的内容".into());
+        }
         let dir = self.root_dir();
         let failure = |_| "画板未保存，请检查存储空间和目录权限".to_string();
         fs::create_dir_all(&dir).map_err(failure)?;
-        let snap = self.layout.read().clone();
+
         // Retain failed asset writes in memory until retry succeeds.
         let mut pending = self.mem_pngs.write();
         if !pending.is_empty() {
-            for item in &snap.items {
+            for item in snap.all_assets() {
                 if let Some(bytes) = pending.get(&item.id) {
                     let path = if item.kind == "gif" { self.gif_path(&item.id) } else { self.img_path(&item.id) };
-                    fs::write(path, bytes.as_slice()).map_err(failure)?;
+                    commands::write_export_bytes(path, false, bytes.as_slice())?;
                     pending.remove(&item.id);
                 }
             }
@@ -470,10 +578,17 @@ impl BoardStore {
         drop(pending);
         let json = serde_json::to_vec(&snap).map_err(|_| "画板未保存".to_string())?;
         let tmp = dir.join("layout.json.tmp");
-        fs::write(&tmp, json).map_err(failure)?;
+        fs::write(&tmp, &json).map_err(failure)?;
         fs::rename(&tmp, self.layout_path()).map_err(failure)?;
+        // Mirror the committed state, not the previous one: restoring an old
+        // index after a clear could bring back deleted notes.
+        let backup = dir.join("layout.backup.json");
+        if let Err(e) = commands::write_export_bytes(backup.clone(), false, &json) {
+            let _ = fs::remove_file(backup);
+            crate::diagnostics::append_log("WARN", &format!("画板备份失败：{e}"));
+        }
         self.pending_removals.lock().retain(|id| {
-            if snap.items.iter().any(|item| item.id == *id) { return true; }
+            if snap.all_assets().any(|item| item.id == *id) { return true; }
             self.delete_backing_files(id, false);
             false
         });
@@ -507,6 +622,10 @@ impl BoardStore {
         self.ensure_loaded(incognito);
         let l = self.layout.read();
         BoardStateDto {
+            import_report: None,
+            revision_owners: l.revisions.iter().flat_map(|(current, versions)| {
+                versions.iter().map(move |v| (v.id.clone(), current.clone()))
+            }).collect(),
             version: l.version,
             board_id: l.board_id.clone(),
             board_name: l.board_name.clone(),
@@ -519,6 +638,7 @@ impl BoardStore {
             hide_on_capture: l.hide_on_capture,
             incognito,
             max_items: MAX_BOARD_ITEMS,
+            load_failed: self.load_failed.load(Ordering::Acquire),
             save_failed: self.save_failed.load(Ordering::Acquire),
         }
     }
@@ -533,6 +653,8 @@ impl BoardStore {
             .map(BoardItem::to_staged_dto)
             .collect()
     }
+
+    pub(crate) fn is_active_board(&self,id:&str)->bool{self.layout.read().board_id==id}
 
     pub fn get_item(&self, id: &str, incognito: bool) -> Option<BoardItem> {
         self.ensure_loaded(incognito);
@@ -549,31 +671,32 @@ impl BoardStore {
     pub(crate) fn shared_media(&self, id: &str, lod: BoardLod, incognito: bool) -> Option<Media> {
         if !Self::is_safe_id(id) { return None; }
         self.ensure_loaded(incognito);
-        if lod != BoardLod::Full {
-            if let Some(hit) = self.previews.lock().get(id, lod) { return Some(hit); }
-        }
-        let lane = id.bytes().fold(0usize, |n, b| n.wrapping_mul(31).wrapping_add(b as usize)) % self.decode_lanes.len();
-        let _permit = (lod != BoardLod::Full).then(|| self.decode_lanes[lane].lock());
         let (gif, edge) = {
             let layout = self.layout.read();
-            let item = layout.items.iter().find(|item| item.id == id)?;
+            let item = layout.items.iter()
+                .chain(layout.revisions.values().flatten())
+                .chain(layout.others.iter().filter(|_| lod == BoardLod::Low).flat_map(|b| b.items.iter()))
+                .find(|item| item.id == id)?;
             if item.kind == "text" { return None; }
             (item.kind == "gif", item.width.max(item.height))
         };
         let lod = if gif && lod != BoardLod::Full { BoardLod::Low } else { lod };
         let original = || {
             if let Some(bytes) = self.mem_pngs.read().get(id) { return Some(bytes.clone()); }
-            if incognito { return None; }
+            if incognito || self.load_failed.load(Ordering::Acquire) { return None; }
             let path = if gif { self.gif_path(id) } else { self.img_path(id) };
             fs::read(path).ok().map(Arc::new)
         };
         let mime = if gif { "image/gif" } else { "image/png" };
         if lod == BoardLod::Full { return Some((original()?, mime)); }
         if let Some(hit) = self.previews.lock().get(id, lod) { return Some(hit); }
+        let lane = id.bytes().fold(0usize, |n, b| n.wrapping_mul(31).wrapping_add(b as usize)) % self.decode_lanes.len();
+        let _permit = self.decode_lanes[lane].lock();
+        if let Some(hit) = self.previews.lock().get(id, lod) { return Some(hit); }
         let low = lod == BoardLod::Low;
         let target = if low { THUMB_MAX_EDGE } else { PREVIEW_MAX_EDGE };
         let path = if low { self.thumb_path(id) } else { self.preview_path(id) };
-        let disk = if incognito { None } else {
+        let disk = if incognito || self.load_failed.load(Ordering::Acquire) { None } else {
             low.then(|| fs::read(self.thumb_jpg_path(id)).ok()).flatten()
                 .map(|v| (Arc::new(v), "image/jpeg"))
                 .or_else(|| fs::read(&path).ok().map(|v| (Arc::new(v), "image/png")))
@@ -592,7 +715,7 @@ impl BoardStore {
                 make_preview_png(&bytes, target).map(|v| (v, "image/png"))
             };
             if let Some((preview, kind)) = generated {
-                if !incognito {
+                if !incognito && !self.load_failed.load(Ordering::Acquire) {
                     let path = if kind == "image/jpeg" { self.thumb_jpg_path(id) } else { path };
                     let _ = fs::write(path, &preview);
                 }
@@ -600,7 +723,7 @@ impl BoardStore {
             } else { (bytes, mime) }
         };
         let layout = self.layout.read();
-        if !layout.items.iter().any(|i| i.id == id) { return None; }
+        if !layout.all_assets().any(|i| i.id == id) { return None; }
         self.previews.lock().put(id, lod, media.clone());
         Some(media)
     }
@@ -620,7 +743,7 @@ impl BoardStore {
         }
         let img = image::load_from_memory(&bytes)
             .map_err(|e| format!("解码图片失败: {e}"))?
-            .to_rgba8();
+            .into_rgba8();
         let (w, h) = img.dimensions();
         Ok((w, h, img.into_raw()))
     }
@@ -640,12 +763,12 @@ impl BoardStore {
         let seq = NEXT_BOARD_ID.fetch_add(1, Ordering::Relaxed);
         let id = if incognito { format!("private-{seq}") } else { format!("bd-{seq}") };
 
-        if incognito {
+        if incognito || self.load_failed.load(Ordering::Acquire) {
             self.mem_pngs.write().insert(id.clone(), Arc::new(png_bytes));
         } else {
             let dir = self.root_dir();
             let _ = fs::create_dir_all(&dir);
-            if fs::write(self.img_path(&id), &png_bytes).is_err() {
+            if commands::write_export_bytes(self.img_path(&id), false, &png_bytes).is_err() {
                 self.mem_pngs.write().insert(id.clone(), Arc::new(png_bytes));
             }
         }
@@ -681,12 +804,12 @@ impl BoardStore {
         let seq = NEXT_BOARD_ID.fetch_add(1, Ordering::Relaxed);
         let id = if incognito { format!("private-{seq}") } else { format!("bd-{seq}") };
 
-        if incognito {
+        if incognito || self.load_failed.load(Ordering::Acquire) {
             self.mem_pngs.write().insert(id.clone(), Arc::new(gif_bytes));
         } else {
             let dir = self.root_dir();
             let _ = fs::create_dir_all(&dir);
-            if fs::write(self.gif_path(&id), &gif_bytes).is_err() {
+            if commands::write_export_bytes(self.gif_path(&id), false, &gif_bytes).is_err() {
                 self.mem_pngs.write().insert(id.clone(), Arc::new(gif_bytes));
             }
         }
@@ -708,7 +831,7 @@ impl BoardStore {
         )
     }
 
-    /// Hard-links or copies an existing on-disk animated `.gif` into the board without re-encoding.
+    /// Copies an existing on-disk animated `.gif` into the board without re-encoding.
     pub fn push_linked_gif(
         &self,
         src_path: &Path,
@@ -722,11 +845,11 @@ impl BoardStore {
         let seq = NEXT_BOARD_ID.fetch_add(1, Ordering::Relaxed);
         let id = if incognito { format!("private-{seq}") } else { format!("bd-{seq}") };
 
-        if incognito {
+        if incognito || self.load_failed.load(Ordering::Acquire) {
             self.mem_pngs.write().insert(id.clone(), Arc::new(bytes));
         } else {
             let dst = self.gif_path(&id);
-            crate::platform::link_or_copy_file(src_path, &dst).map_err(|e| e.to_string())?;
+            crate::platform::snapshot_file(src_path, &dst).map_err(|e| e.to_string())?;
         }
 
         Ok(self.insert_item_record(
@@ -785,8 +908,7 @@ impl BoardStore {
         )
     }
 
-    /// Links an existing on-disk PNG into the board via OS hard-link (zero extra disk blocks on
-    /// NTFS/APFS, independent survival if the source record is later deleted), falling back to copy.
+    /// Import an independent copy without re-encoding the PNG.
     pub fn push_linked_png(
         &self,
         src_path: &Path,
@@ -801,12 +923,12 @@ impl BoardStore {
         let seq = NEXT_BOARD_ID.fetch_add(1, Ordering::Relaxed);
         let id = if incognito { format!("private-{seq}") } else { format!("bd-{seq}") };
 
-        if incognito {
+        if incognito || self.load_failed.load(Ordering::Acquire) {
             let bytes = fs::read(src_path).map_err(|e| format!("读取图片失败: {e}"))?;
             self.mem_pngs.write().insert(id.clone(), Arc::new(bytes));
         } else {
             let dst = self.img_path(&id);
-            crate::platform::link_or_copy_file(src_path, &dst).map_err(|e| e.to_string())?;
+            crate::platform::snapshot_file(src_path, &dst).map_err(|e| e.to_string())?;
         }
 
         Ok(self.insert_item_record(
@@ -857,6 +979,7 @@ impl BoardStore {
                 {
                     let old = l.items.remove(pos);
                     evicted_ids.push(old.id);
+                    l.forget_versions(&mut evicted_ids);
                 } else {
                     break;
                 }
@@ -878,7 +1001,7 @@ impl BoardStore {
                 y,
                 display_w: dw,
                 display_h: dh,
-                z_index: max_z + 1,
+                z_index: max_z.saturating_add(1),
                 depth,
                 is_collage,
                 created_label: Local::now().format("%H:%M:%S").to_string(),
@@ -913,6 +1036,7 @@ impl BoardStore {
                 removed.push(i.id.clone());
                 false
             });
+            l.forget_versions(&mut removed);
             let used_groups: std::collections::HashSet<String> = l
                 .items
                 .iter()
@@ -927,11 +1051,20 @@ impl BoardStore {
         self.state_dto(incognito)
     }
 
+    fn import_guard(&self, expected: u64) -> Result<parking_lot::MutexGuard<'_,u64>,String> {
+        let epoch=self.import_epoch.lock();
+        if *epoch != expected { return Err("画板已切换或清空，请重新添加".into()); }
+        Ok(epoch)
+    }
+
     pub fn clear_all(&self, incognito: bool) {
+        let mut epoch=self.import_epoch.lock();
+        *epoch=epoch.wrapping_add(1);
         self.ensure_loaded(incognito);
         let old_ids: Vec<String> = {
             let mut l = self.layout.write();
-            let ids = l.items.iter().map(|i| i.id.clone()).collect();
+            let ids = l.items.iter().chain(l.revisions.values().flatten()).map(|i| i.id.clone()).collect();
+            l.revisions.clear();
             l.items.clear();
             l.groups.clear();
             l.viewport = BoardViewport::default();
@@ -939,7 +1072,7 @@ impl BoardStore {
             ids
         };
         self.persist_removals(old_ids, incognito);
-        self.mem_pngs.write().clear();
+        // persist_removals already releases exactly the removed private assets.
         *self.previews.lock() = PreviewCache::default();
     }
 
@@ -948,12 +1081,32 @@ impl BoardStore {
         self.ensure_loaded(incognito);
         {
             let mut l = self.layout.write();
-            let valid_ids: std::collections::HashSet<String> =
-                l.items.iter().map(|i| i.id.clone()).collect();
+            if patch.board_id != l.board_id { return Err("画板已切换".into()); }
+            // Validate before swapping revisions: an invalid patch must not
+            // change even the in-memory undo state.
+            let mut seen = std::collections::HashSet::new();
+            if !patch.viewport.pan_x.is_finite() || !patch.viewport.pan_y.is_finite()
+                || !patch.viewport.zoom.is_finite() || patch.viewport.zoom <= 0.0
+                || patch.items.iter().any(|item| !seen.insert(&item.id) || !item.valid_geometry())
+            {
+                return Err("画板布局异常，请重新调整后保存".into());
+            }
+            l.restore_versions(&patch.items);
+            let originals: HashMap<_, _> =
+                l.items.iter().map(|item| (item.id.as_str(), item)).collect();
             let mut next_items: Vec<BoardItem> = patch
                 .items
                 .into_iter()
-                .filter(|i| valid_ids.contains(&i.id))
+                .filter_map(|mut item| {
+                    let original = originals.get(item.id.as_str())?;
+                    // Layout edits can resize the card, never its backing image.
+                    item.kind.clone_from(&original.kind);
+                    item.width = original.width;
+                    item.height = original.height;
+                    item.is_collage = original.is_collage;
+                    item.depth = original.depth;
+                    Some(item)
+                })
                 .collect();
             // Keep any item that arrived concurrently while frontend was saving
             let patched_ids: std::collections::HashSet<String> =
@@ -1011,7 +1164,8 @@ impl BoardStore {
     fn delete_backing_files(&self, id: &str, incognito: bool) {
         self.mem_pngs.write().remove(id);
         self.previews.lock().remove(id);
-        if !incognito && Self::is_safe_id(id) {
+        if !incognito && !self.load_failed.load(Ordering::Acquire) && Self::is_safe_id(id) {
+            let _commit = self.asset_commit.lock();
             let _ = fs::remove_file(self.img_path(id));
             let _ = fs::remove_file(self.gif_path(id));
             let _ = fs::remove_file(self.preview_path(id));
@@ -1020,6 +1174,12 @@ impl BoardStore {
         }
     }
 }
+
+#[path = "board_legacy_assets.rs"]
+mod legacy_assets;
+
+#[path = "board_library.rs"]
+pub mod library;
 
 fn gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut opts = gif::DecodeOptions::new();
@@ -1126,7 +1286,7 @@ fn read_clipboard_file_paths() -> Vec<String> {
         if let Ok(handle) = GetClipboardData(CF_HDROP) {
             let hdrop = HDROP(handle.0 as *mut core::ffi::c_void);
             let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
-            for idx in 0..count.min(MAX_DIR_IMPORT_FILES as u32) {
+            for idx in 0..count.min(MAX_DIR_IMPORT_FILES as u32 + 1) {
                 let len = DragQueryFileW(hdrop, idx, None);
                 if len == 0 {
                     continue;
@@ -1169,14 +1329,14 @@ fn is_text_import_ext(path: &Path) -> bool {
 
 fn collect_importable_paths(paths: Vec<String>) -> Vec<PathBuf> {
     fn walk(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-        if depth > 2 || out.len() >= MAX_DIR_IMPORT_FILES {
+        if depth > 2 || out.len() > MAX_DIR_IMPORT_FILES {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else { return };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
-            if out.len() >= MAX_DIR_IMPORT_FILES {
+            if out.len() > MAX_DIR_IMPORT_FILES {
                 break;
             }
             if p.is_dir() {
@@ -1188,7 +1348,7 @@ fn collect_importable_paths(paths: Vec<String>) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     for raw in paths {
-        if out.len() >= MAX_DIR_IMPORT_FILES {
+        if out.len() > MAX_DIR_IMPORT_FILES {
             break;
         }
         let p = PathBuf::from(raw);
@@ -1202,14 +1362,86 @@ fn collect_importable_paths(paths: Vec<String>) -> Vec<PathBuf> {
 }
 
 enum DecodedImport {
-    Image { width: u32, height: u32, png: Vec<u8> },
-    Gif { width: u32, height: u32, bytes: Vec<u8>, label: Option<String> },
-    Text { content: String, label: Option<String> },
+    Linked {
+        path: PathBuf,
+        gif: bool,
+        label: Option<String>,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        png: Vec<u8>,
+    },
+    Gif {
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        label: Option<String>,
+    },
+    Text {
+        content: String,
+        secondary: Option<String>,
+        style: Option<String>,
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    added: usize,
+    skipped: usize,
+    truncated: bool,
+}
+
+const IMPORT_MEMORY_BUDGET: usize = 192 * 1024 * 1024;
+impl DecodedImport {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Linked { .. } => 0,
+            Self::Image { png, .. } => png.len(),
+            Self::Gif { bytes, .. } => bytes.len(),
+            Self::Text { content, .. } => content.len(),
+        }
+    }
+}
+
+fn decode_batch(mut paths: Vec<PathBuf>) -> Result<(Vec<DecodedImport>, ImportReport), String> {
+    let mut report = ImportReport {
+        truncated: paths.len() > MAX_DIR_IMPORT_FILES,
+        ..Default::default()
+    };
+    paths.truncate(MAX_DIR_IMPORT_FILES);
+    let mut out = Vec::new();
+    let mut retained = 0usize;
+    let mut first_err = None;
+    for path in paths {
+        match decode_import_path(&path) {
+            Ok(item) => {
+                retained += item.retained_bytes();
+                if retained > IMPORT_MEMORY_BUDGET {
+                    return Err("所选素材过大，请分批导入".into());
+                }
+                out.push(item);
+            }
+            Err(e) => {
+                report.skipped += 1;
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(first_err.unwrap_or_else(|| "未找到可导入的图片、动图或文本文件".into()));
+    }
+    Ok((out, report))
 }
 
 fn decode_import_path(path: &Path) -> Result<DecodedImport, String> {
     let meta = fs::metadata(path).map_err(|e| format!("无法读取文件: {e}"))?;
-    let label = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string());
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string());
     if is_text_import_ext(path) {
         if meta.len() > MAX_TEXT_FILE_BYTES {
             return Err(format!("文本文件过大（超过 512KB）：{}", path.display()));
@@ -1218,7 +1450,12 @@ fn decode_import_path(path: &Path) -> Result<DecodedImport, String> {
         if raw.trim().is_empty() {
             return Err("文本文件为空".to_string());
         }
-        return Ok(DecodedImport::Text { content: raw, label });
+        return Ok(DecodedImport::Text {
+            secondary: None,
+            style: None,
+            content: raw,
+            label,
+        });
     }
     if meta.len() > MAX_EXTERNAL_FILE_BYTES {
         return Err(format!("文件过大（超过 40MB）：{}", path.display()));
@@ -1227,18 +1464,47 @@ fn decode_import_path(path: &Path) -> Result<DecodedImport, String> {
     decode_media_bytes_inner(bytes, label)
 }
 
-fn decode_media_bytes_inner(bytes: Vec<u8>, label: Option<String>) -> Result<DecodedImport, String> {
+fn decode_media_bytes_inner(
+    bytes: Vec<u8>,
+    label: Option<String>,
+) -> Result<DecodedImport, String> {
     if bytes.starts_with(b"GIF8") {
         let (w, h) = gif_dimensions(&bytes).ok_or_else(|| "无法解析 GIF 动图".to_string())?;
-        return Ok(DecodedImport::Gif { width: w, height: h, bytes, label });
+        return Ok(DecodedImport::Gif {
+            width: w,
+            height: h,
+            bytes,
+            label,
+        });
     }
-    let img = image::load_from_memory(&bytes)
-        .map_err(|e| format!("不支持的图片格式: {e}"))?
-        .to_rgba8();
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| "无法读取图片格式")?;
+    let format = reader.format();
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|_| "图片损坏或格式不支持")?;
+    if u64::from(width) * u64::from(height) > MAX_COLLAGE_PIXELS {
+        return Err("图片尺寸过大，请先缩小图片".into());
+    }
+    let decoded = image::load_from_memory(&bytes).map_err(|_| "图片损坏或格式不支持")?;
+    // Keep validated 8-bit RGBA PNGs without another full encode.
+    if format == Some(image::ImageFormat::Png) && decoded.color() == image::ColorType::Rgba8 {
+        return Ok(DecodedImport::Image {
+            width,
+            height,
+            png: bytes,
+        });
+    }
+    let img = decoded.into_rgba8();
     let (w, h) = img.dimensions();
     let png = commands::encode_rgba_to_png_bytes(&img.into_raw(), w, h)
         .ok_or_else(|| "图片编码失败".to_string())?;
-    Ok(DecodedImport::Image { width: w, height: h, png })
+    Ok(DecodedImport::Image {
+        width: w,
+        height: h,
+        png,
+    })
 }
 
 /// Scales initial canvas display size cleanly so huge 4K captures remain ergonomic alongside small snippets.
@@ -1441,27 +1707,53 @@ fn blit_alpha(dst: &mut RgbaImage, src: &RgbaImage, ox: i32, oy: i32) {
                 *dp = Rgba(sp);
                 continue;
             }
-            let da = dp.0[3] as u32;
-            let inv_sa = 255 - sa;
-            let out_a = sa + (da * inv_sa + 127) / 255;
-            if out_a == 0 {
-                *dp = Rgba([0, 0, 0, 0]);
-                continue;
-            }
+            // Keep exact coverage until both straight RGB and alpha are stored.
+            // Rounding alpha first biases even two layers of identical color.
+            let top = sa * 255;
+            let bottom = u32::from(dp.0[3]) * (255 - sa);
+            let coverage = top + bottom;
             let blend = |sc: u8, dc: u8| -> u8 {
-                let num = sc as u32 * sa * 255 + dc as u32 * da * inv_sa;
-                ((num + out_a * 127) / (out_a * 255)).min(255) as u8
+                let num = u32::from(sc) * top + u32::from(dc) * bottom;
+                ((num + coverage / 2) / coverage) as u8
             };
             *dp = Rgba([
                 blend(sp[0], dp.0[0]),
                 blend(sp[1], dp.0[1]),
                 blend(sp[2], dp.0[2]),
-                out_a.min(255) as u8,
+                ((coverage + 127) / 255) as u8,
             ]);
         }
     }
 }
 
+// Filter associated colors so RGB hidden under zero alpha cannot bleed
+// into visible edges. Keep opaque inputs on the borrowed-buffer path.
+fn resize_collage_tile(mut src: RgbaImage, w: u32, h: u32) -> RgbaImage {
+    let transparent = src.pixels().any(|p| p[3] != 255);
+    if transparent {
+        for p in src.pixels_mut() {
+            let alpha = p[3] as u16;
+            for c in &mut p.0[..3] {
+                *c = ((*c as u16 * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+    let view = ImageBuffer::from_raw(src.width(), src.height(), src.as_raw().as_slice()).unwrap();
+    let mut bytes = crate::image_util::resize_rgba(&view, w, h, FilterType::Lanczos3);
+    if transparent {
+        for p in bytes.chunks_exact_mut(4) {
+            let alpha = p[3] as u16;
+            for c in &mut p[..3] {
+                *c = if alpha == 0 { 0 } else {
+                    ((*c as u16 * 255 + alpha / 2) / alpha).min(255) as u8
+                };
+            }
+        }
+    }
+    RgbaImage::from_raw(w, h, bytes).unwrap()
+}
+
+#[cfg(test)]
 pub fn compose_board_collage_rgba(
     mode: &str,
     sources: &[(String, RgbaImage)],
@@ -1472,13 +1764,33 @@ pub fn compose_board_collage_rgba(
     corner_radius: u32,
     background: &str,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    let dims: Vec<_> = sources.iter().map(|(id, im)| (id.clone(), im.dimensions())).collect();
+    compose_streamed(mode, &dims, free_items, align_max, gap, padding, corner_radius,
+        background, |idx| Ok(sources[idx].1.clone()))
+}
+
+// Plan from metadata and decode only a bounded batch at a time.
+fn compose_streamed(
+    mode: &str,
+    sources: &[(String, (u32, u32))],
+    free_items: &[FreeCollageItem],
+    align_max: bool,
+    gap: u32,
+    padding: u32,
+    corner_radius: u32,
+    background: &str,
+    load: impl Fn(usize) -> Result<RgbaImage, String> + Sync,
+) -> Result<(u32, u32, Vec<u8>), String> {
     if sources.is_empty() {
         return Err("没有可用于拼图的图片".to_string());
+    }
+    if padding > 4095 || gap > MAX_COLLAGE_DIM {
+        return Err("拼图留白或间距过大".into());
     }
     let bg = background_rgba(background);
 
     // Compute placement list: (source_index, dst_x, dst_y, dst_w, dst_h)
-    let mut placements: Vec<(usize, u32, u32, u32, u32)> = Vec::with_capacity(sources.len());
+    let mut placements: Vec<Placement> = Vec::with_capacity(sources.len());
     let (out_w, out_h): (u32, u32);
 
     match mode {
@@ -1492,8 +1804,12 @@ pub fn compose_board_collage_rgba(
                 .iter()
                 .filter_map(|fi| idx_by_id.get(fi.id.as_str()).map(|&idx| (fi, idx)))
                 .collect();
-            if active.is_empty() {
-                return Err("自由拼图未找到有效图片".to_string());
+            if active.len() != sources.len() || active.len() != free_items.len()
+                || active.iter().map(|(_, idx)| idx).collect::<std::collections::HashSet<_>>().len() != active.len()
+                || active.iter().any(|(f, _)| !f.x.is_finite() || !f.y.is_finite()
+                    || !f.width.is_finite() || !f.height.is_finite() || f.width <= 0.0 || f.height <= 0.0)
+            {
+                return Err("拼图素材或位置已变化，请重新选择".into());
             }
             active.sort_by_key(|(fi, _)| fi.z_index);
 
@@ -1513,155 +1829,223 @@ pub fn compose_board_collage_rgba(
             // Pick highest native pixel density across participating images so full-res detail is preserved!
             let mut density = 1.0f64;
             for (fi, idx) in &active {
-                let (sw, sh) = sources[*idx].1.dimensions();
+                let (sw, sh) = sources[*idx].1;
                 let dx = sw as f64 / fi.width.max(1.0);
                 let dy = sh as f64 / fi.height.max(1.0);
                 density = density.max(dx.max(dy));
             }
-            // Clamp density to safe memory bounds (<= 8192px & <= 48MP)
-            let pad2 = (padding * 2) as f64;
-            let max_scale_w = ((MAX_COLLAGE_DIM as f64 - pad2).max(256.0)) / span_w;
-            let max_scale_h = ((MAX_COLLAGE_DIM as f64 - pad2).max(256.0)) / span_h;
-            let max_scale_px = (MAX_COLLAGE_PIXELS as f64 / (span_w * span_h)).sqrt();
-            let scale = density.min(max_scale_w).min(max_scale_h).min(max_scale_px).max(0.25);
-
-            out_w = ((span_w * scale).round() as u32 + padding * 2).clamp(1, MAX_COLLAGE_DIM);
-            out_h = ((span_h * scale).round() as u32 + padding * 2).clamp(1, MAX_COLLAGE_DIM);
-
+            // Fit the entire selection including output-pixel padding. The
+            // preview uses the same calculation in CollageModal.
+            if !span_w.is_finite() || !span_h.is_finite() {
+                return Err("素材相距过远，请移近后再拼图".into());
+            }
+            let pad2 = padding * 2;
+            let mut scale = density.min(f64::from(MAX_COLLAGE_DIM - pad2) / span_w.max(span_h));
+            let size = |s: f64| {
+                let side = |v: f64| ((v * s).round() as u32).max(1) + pad2;
+                (side(span_w), side(span_h))
+            };
+            let fits = |s| {
+                let (w, h) = size(s);
+                u64::from(w) * u64::from(h) <= MAX_COLLAGE_PIXELS
+            };
+            if !fits(0.0) {
+                return Err("拼图留白过大".into());
+            }
+            if !fits(scale) {
+                let (mut low, mut high) = (0.0, scale);
+                for _ in 0..32 {
+                    let mid = (low + high) / 2.0;
+                    if fits(mid) { low = mid; } else { high = mid; }
+                }
+                scale = low;
+            }
+            (out_w, out_h) = size(scale);
+            // Round shared edges once, rather than independently rounding
+            // position and size (which leaves 1px seams or clips the last tile).
+            let axis = |start: f64, length: f64, limit: u32| {
+                let left = ((start * scale).round() as u32).min(limit - 1);
+                let right = (((start + length) * scale).round() as u32).clamp(left + 1, limit);
+                (left + padding, right - left)
+            };
             for (fi, idx) in active {
-                let rx = ((fi.x - min_x) * scale).round() as u32 + padding;
-                let ry = ((fi.y - min_y) * scale).round() as u32 + padding;
-                let rw = ((fi.width * scale).round() as u32).max(1);
-                let rh = ((fi.height * scale).round() as u32).max(1);
-                placements.push((idx, rx, ry, rw, rh));
+                let (x, w) = axis(fi.x - min_x, fi.width, out_w - pad2);
+                let (y, h) = axis(fi.y - min_y, fi.height, out_h - pad2);
+                placements.push((idx, x, y, w, h));
             }
         }
-        "grid" => {
-            let n = sources.len();
-            let cols = (n as f64).sqrt().ceil() as usize;
-            let rows = (n + cols - 1) / cols;
-            let max_w = sources.iter().map(|(_, im)| im.width()).max().unwrap_or(1);
-            let max_h = sources.iter().map(|(_, im)| im.height()).max().unwrap_or(1);
-            // Compute uniform cell size while capping final output safely
-            let raw_w = padding * 2 + max_w * cols as u32 + gap * (cols.saturating_sub(1) as u32);
-            let raw_h = padding * 2 + max_h * rows as u32 + gap * (rows.saturating_sub(1) as u32);
-            let down = compute_downscale(raw_w, raw_h);
-            let cell_w = ((max_w as f64 * down).round() as u32).max(1);
-            let cell_h = ((max_h as f64 * down).round() as u32).max(1);
-            let g = ((gap as f64 * down).round() as u32).max(if gap > 0 { 1 } else { 0 });
-            let p = ((padding as f64 * down).round() as u32).max(if padding > 0 { 1 } else { 0 });
-
-            out_w = p * 2 + cell_w * cols as u32 + g * (cols.saturating_sub(1) as u32);
-            out_h = p * 2 + cell_h * rows as u32 + g * (rows.saturating_sub(1) as u32);
-
-            for (i, (_, im)) in sources.iter().enumerate() {
-                let c = (i % cols) as u32;
-                let r = (i / cols) as u32;
-                let cx = p + c * (cell_w + g);
-                let cy = p + r * (cell_h + g);
-                let (iw, ih) = im.dimensions();
-                let (dw, dh) = if align_max {
-                    let s = (cell_w as f64 / iw as f64).min(cell_h as f64 / ih as f64);
-                    (((iw as f64 * s).round() as u32).max(1), ((ih as f64 * s).round() as u32).max(1))
-                } else {
-                    (((iw as f64 * down).round() as u32).max(1).min(cell_w), ((ih as f64 * down).round() as u32).max(1).min(cell_h))
-                };
-                placements.push((i, cx + (cell_w - dw) / 2, cy + (cell_h - dh) / 2, dw, dh));
-            }
+        "grid" | "horizontal" | "vertical" => {
+            (out_w, out_h) = plan_regular_collage(mode, sources, align_max, gap, padding, &mut placements)?;
         }
-        "horizontal" => {
-            let max_h = sources.iter().map(|(_, im)| im.height()).max().unwrap_or(1);
-            let sized: Vec<(u32, u32)> = sources
-                .iter()
-                .map(|(_, im)| {
-                    let (w, h) = im.dimensions();
-                    if align_max && h != max_h {
-                        (((w as f64 * max_h as f64 / h as f64).round() as u32).max(1), max_h)
-                    } else {
-                        (w, h)
-                    }
-                })
-                .collect();
-            let total_w: u32 = sized.iter().map(|(w, _)| *w).sum::<u32>()
-                + padding * 2
-                + gap * (sources.len().saturating_sub(1) as u32);
-            let total_h = max_h + padding * 2;
-            let down = compute_downscale(total_w, total_h);
-            let g = ((gap as f64 * down).round() as u32).max(if gap > 0 { 1 } else { 0 });
-            let p = ((padding as f64 * down).round() as u32).max(if padding > 0 { 1 } else { 0 });
-            let eff_max_h = ((max_h as f64 * down).round() as u32).max(1);
-            let mut x = p;
-            for (i, (w, h)) in sized.into_iter().enumerate() {
-                let dw = ((w as f64 * down).round() as u32).max(1);
-                let dh = ((h as f64 * down).round() as u32).max(1);
-                placements.push((i, x, p + (eff_max_h.saturating_sub(dh)) / 2, dw, dh));
-                x += dw + g;
-            }
-            out_w = x.saturating_sub(g) + p;
-            out_h = eff_max_h + p * 2;
-        }
-        _ => {
-            // "vertical"
-            let max_w = sources.iter().map(|(_, im)| im.width()).max().unwrap_or(1);
-            let sized: Vec<(u32, u32)> = sources
-                .iter()
-                .map(|(_, im)| {
-                    let (w, h) = im.dimensions();
-                    if align_max && w != max_w {
-                        (max_w, ((h as f64 * max_w as f64 / w as f64).round() as u32).max(1))
-                    } else {
-                        (w, h)
-                    }
-                })
-                .collect();
-            let total_w = max_w + padding * 2;
-            let total_h: u32 = sized.iter().map(|(_, h)| *h).sum::<u32>()
-                + padding * 2
-                + gap * (sources.len().saturating_sub(1) as u32);
-            let down = compute_downscale(total_w, total_h);
-            let g = ((gap as f64 * down).round() as u32).max(if gap > 0 { 1 } else { 0 });
-            let p = ((padding as f64 * down).round() as u32).max(if padding > 0 { 1 } else { 0 });
-            let eff_max_w = ((max_w as f64 * down).round() as u32).max(1);
-            let mut y = p;
-            for (i, (w, h)) in sized.into_iter().enumerate() {
-                let dw = ((w as f64 * down).round() as u32).max(1);
-                let dh = ((h as f64 * down).round() as u32).max(1);
-                placements.push((i, p + (eff_max_w.saturating_sub(dw)) / 2, y, dw, dh));
-                y += dh + g;
-            }
-            out_w = eff_max_w + p * 2;
-            out_h = y.saturating_sub(g) + p;
-        }
+        _ => return Err("请选择拼图方式".into()),
     }
 
-    if (out_w as u64) * (out_h as u64) > MAX_COLLAGE_PIXELS + 2_000_000 {
+    if out_w > MAX_COLLAGE_DIM || out_h > MAX_COLLAGE_DIM
+        || u64::from(out_w) * u64::from(out_h) > MAX_COLLAGE_PIXELS
+    {
         return Err(format!("导出画布尺寸过大 ({out_w}×{out_h})，请减少图片或缩小间距"));
     }
 
     let mut canvas: RgbaImage = ImageBuffer::from_pixel(out_w, out_h, Rgba(bg));
-    for (idx, dx, dy, dw, dh) in placements {
-        let src = &sources[idx].1;
-        let mut tile = if src.width() == dw && src.height() == dh {
-            src.clone()
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(3))
+        .unwrap_or(1);
+    render_tiles(&mut canvas, sources, &placements, corner_radius, workers, load)?;
+    Ok((out_w, out_h, canvas.into_raw()))
+}
+
+type Placement = (usize, u32, u32, u32, u32);
+
+// Decode and scale independent tiles concurrently, but always blend them in
+// painter's order. Oversized inputs and outputs stay on the serial path.
+fn render_tiles(
+    canvas: &mut RgbaImage,
+    sources: &[(String, (u32, u32))],
+    placements: &[Placement],
+    corner_radius: u32,
+    workers: usize,
+    load: impl Fn(usize) -> Result<RgbaImage, String> + Sync,
+) -> Result<(), String> {
+    let prepare = |(idx, _, _, dw, dh): Placement| -> Result<RgbaImage, String> {
+        let src = load(idx)?;
+        if src.dimensions() != sources[idx].1 {
+            return Err("原图尺寸已变化，请重新拼图".into());
+        }
+        let mut tile = if src.dimensions() == (dw, dh) {
+            src
         } else {
-            image::imageops::resize(src, dw, dh, FilterType::Lanczos3)
+            resize_collage_tile(src, dw, dh)
         };
         if corner_radius > 0 {
             apply_rounded_corners(&mut tile, corner_radius);
         }
-        blit_alpha(&mut canvas, &tile, dx as i32, dy as i32);
+        Ok(tile)
+    };
+    let eligible = |&(idx, _, _, dw, dh): &Placement| {
+        let (sw, sh) = sources[idx].1;
+        let pixels = u64::from(sw) * u64::from(sh);
+        // Keep tiny icons serial, and bound intermediate RGBA32F resampling
+        // buffers for extreme aspect ratios on non-SIMD paths.
+        (128 * 1024..=4_194_304).contains(&pixels)
+            && u64::from(dw) * u64::from(dh) <= 4_194_304
+            && u64::from(sw) * u64::from(dh) <= 4_194_304
+    };
+    let mut remaining = placements;
+    while let Some(&first) = remaining.first() {
+        let count = remaining.iter().take(workers).take_while(|p| eligible(p)).count();
+        if count < 2 {
+            let tile = prepare(first)?;
+            blit_alpha(canvas, &tile, first.1 as i32, first.2 as i32);
+            remaining = &remaining[1..];
+            continue;
+        }
+        let batch = &remaining[..count];
+        std::thread::scope(|scope| -> Result<(), String> {
+            let handles: Vec<_> = batch[1..].iter().map(|&placement| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || prepare(placement))
+                    .ok()
+            }).collect();
+            let tile = prepare(first)?;
+            blit_alpha(canvas, &tile, first.1 as i32, first.2 as i32);
+            drop(tile);
+            for (&placement, handle) in batch[1..].iter().zip(handles) {
+                let tile = match handle {
+                    Some(h) => h.join().map_err(|_| "拼图任务中断")??,
+                    None => prepare(placement)?,
+                };
+                blit_alpha(canvas, &tile, placement.1 as i32, placement.2 as i32);
+            }
+            Ok(())
+        })?;
+        remaining = &remaining[count..];
     }
-
-    Ok((out_w, out_h, canvas.into_raw()))
+    Ok(())
 }
 
-fn compute_downscale(w: u32, h: u32) -> f64 {
-    let wf = w.max(1) as f64;
-    let hf = h.max(1) as f64;
-    let s_w = (MAX_COLLAGE_DIM as f64 / wf).min(1.0);
-    let s_h = (MAX_COLLAGE_DIM as f64 / hf).min(1.0);
-    let s_px = (MAX_COLLAGE_PIXELS as f64 / (wf * hf)).sqrt().min(1.0);
-    s_w.min(s_h).min(s_px)
+// Measure rounded rows, columns and gutters at each scale. Scaling the
+// unrounded total alone can exceed the limit by one pixel per tile.
+fn plan_regular_collage(
+    mode: &str,
+    sources: &[(String, (u32, u32))],
+    align: bool,
+    gap: u32,
+    padding: u32,
+    placements: &mut Vec<(usize, u32, u32, u32, u32)>,
+) -> Result<(u32, u32), String> {
+    let n = sources.len();
+    if n == 0 || sources.iter().any(|(_, (w, h))| *w == 0 || *h == 0) {
+        return Err("图片尺寸无效".into());
+    }
+    let cols = match mode {
+        "grid" => (n as f64).sqrt().ceil() as usize,
+        "horizontal" => n,
+        _ => 1,
+    };
+    let rows = n.div_ceil(cols);
+    let max_w = sources.iter().map(|s| s.1.0).max().unwrap();
+    let max_h = sources.iter().map(|s| s.1.1).max().unwrap();
+    let mut widths = vec![max_w; cols];
+    let mut heights = vec![max_h; rows];
+    for (i, &(_, (w, h))) in sources.iter().enumerate() {
+        let scaled = |v: u32, target: u32, base: u32| -> Result<u32, String> {
+            if !align { return Ok(v); }
+            let value = (v as f64 * target as f64 / base as f64).round();
+            if value > u32::MAX as f64 {
+                return Err("素材比例差异过大，请关闭等比齐边".into());
+            }
+            Ok(value as u32)
+        };
+        match mode {
+            "horizontal" => widths[i] = scaled(w, max_h, h)?,
+            "vertical" => heights[i] = scaled(h, max_w, w)?,
+            _ => {}
+        }
+    }
+    let px = |v: u32, s: f64| ((v as f64 * s).round() as u32).max(u32::from(v > 0));
+    let extent = |tracks: &[u32], s: f64| {
+        let tiles: u64 = tracks.iter().map(|&v| u64::from(px(v, s))).sum();
+        tiles + 2 * u64::from(px(padding, s)) + (tracks.len()-1) as u64 * u64::from(px(gap, s))
+    };
+    let fits = |s| {
+        let (w, h) = (extent(&widths, s), extent(&heights, s));
+        w <= u64::from(MAX_COLLAGE_DIM) && h <= u64::from(MAX_COLLAGE_DIM) && w * h <= MAX_COLLAGE_PIXELS
+    };
+    let mut scale = 1.0;
+    if !fits(scale) {
+        if !fits(0.0) { return Err("素材过多，请分批拼图".into()); }
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..48 {
+            let mid = (lo + hi) / 2.0;
+            if fits(mid) { lo = mid; } else { hi = mid; }
+        }
+        scale = lo;
+    }
+    let tracks = |sizes: &[u32]| {
+        let mut pos = px(padding, scale);
+        sizes.iter().map(|&size| {
+            let length = px(size, scale);
+            let start = pos;
+            pos += length + px(gap, scale);
+            (start, length)
+        }).collect::<Vec<_>>()
+    };
+    let xs = tracks(&widths);
+    let ys = tracks(&heights);
+    for (i, &(_, (w, h))) in sources.iter().enumerate() {
+        let (x, cw) = xs[i % cols];
+        let (y, ch) = ys[i / cols];
+        let (dw, dh) = if !align {
+            (px(w, scale).min(cw), px(h, scale).min(ch))
+        } else if mode == "grid" {
+            let factor = (cw as f64 / w as f64).min(ch as f64 / h as f64);
+            (px(w, factor).min(cw), px(h, factor).min(ch))
+        } else {
+            (cw, ch)
+        };
+        placements.push((i, x + (cw - dw)/2, y + (ch - dh)/2, dw, dh));
+    }
+    Ok((extent(&widths, scale) as u32, extent(&heights, scale) as u32))
 }
 
 // ============================================================================
@@ -1953,65 +2337,54 @@ pub fn set_board_hide_on_capture(state: State<'_, AppState>, hide: bool) -> Resu
     Ok(())
 }
 
-#[tauri::command]
-pub fn remove_board_items(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) -> BoardStateDto {
-    let incognito = state.settings.read().incognito_mode;
-    let dto = state.board_for(incognito).remove_items(&ids, incognito);
-    let _ = app.emit_to("tray-menu", "tray-menu-state", ());
-    dto
+fn remove_from_board(
+    app: AppHandle, state: State<'_, AppState>, board_id: String,
+    incognito: bool, ids: Vec<String>, clear: bool,
+) -> Result<BoardStateDto,String> {
+    let settings=state.settings.read();
+    if incognito != settings.incognito_mode {return Err("画板已切换，请重新确认".into());}
+    let store = state.board_for(incognito);
+    store.remove_checked(incognito,&board_id,&ids,clear)?;
+    let dto=store.state_dto(incognito);
+    drop(settings);
+    emit_board_updated(&app,&state);
+    Ok(dto)
 }
 
 #[tauri::command]
-pub fn clear_board(app: AppHandle, state: State<'_, AppState>) -> BoardStateDto {
-    let incognito = state.settings.read().incognito_mode;
-    state.board_for(incognito).clear_all(incognito);
-    let dto = state.board_for(incognito).state_dto(incognito);
-    emit_board_updated(&app, &state);
-    dto
+pub async fn remove_board_items(app: AppHandle, state: State<'_, AppState>, board_id: String, incognito: bool, ids: Vec<String>) -> Result<BoardStateDto,String> {
+    remove_from_board(app,state,board_id,incognito,ids,false)
 }
 
-fn apply_decoded_imports(
-    store: &BoardStore,
-    decoded: Vec<DecodedImport>,
-    anchor_x: Option<f64>,
-    anchor_y: Option<f64>,
+#[tauri::command]
+pub async fn clear_board(app: AppHandle, state: State<'_, AppState>, board_id: String, incognito: bool, ids: Vec<String>) -> Result<BoardStateDto,String> {
+    remove_from_board(app,state,board_id,incognito,ids,true)
+}
+
+// Decode without locks. Only the final commit must be serialized with board switches.
+fn commit_import(
+    app: &AppHandle,
+    state: &AppState,
     incognito: bool,
-) -> usize {
-    let mut added = 0usize;
-    let cols = if decoded.len() > 3 {
-        (decoded.len() as f64).sqrt().ceil() as usize
-    } else {
-        decoded.len().max(1)
-    };
-    for (idx, item) in decoded.into_iter().enumerate() {
-        let anchor = match (anchor_x, anchor_y) {
-            (Some(ax), Some(ay)) => {
-                if idx == 0 {
-                    Some((ax, ay))
-                } else {
-                    let c = (idx % cols) as f64;
-                    let r = (idx / cols) as f64;
-                    Some((ax + c * 320.0, ay + r * 240.0))
-                }
-            }
-            _ => None,
-        };
-        match item {
-            DecodedImport::Image { width, height, png } => {
-                store.push_image(width, height, png, 1, false, anchor, incognito);
-                added += 1;
-            }
-            DecodedImport::Gif { width, height, bytes, label } => {
-                store.push_gif(width, height, bytes, anchor, label, incognito);
-                added += 1;
-            }
-            DecodedImport::Text { content, label } => {
-                store.push_text(content, None, None, label, anchor, incognito);
-                added += 1;
-            }
+    epoch: u64,
+    anchor: Option<(f64, f64)>,
+    decoded: Vec<DecodedImport>,
+    mut report: ImportReport,
+) -> Result<BoardStateDto, String> {
+    report.added = decoded.len();
+    let mut dto = {
+        let settings = state.settings.read();
+        if settings.incognito_mode != incognito {
+            return Err("画板已切换，请重新添加".into());
         }
-    }
-    added
+        let store = state.board_for(incognito);
+        let _guard = store.import_guard(epoch)?;
+        store.import_batch(incognito, decoded, anchor)?;
+        store.state_dto(incognito)
+    };
+    emit_board_updated(app, state);
+    dto.import_report = Some(report);
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -2023,38 +2396,24 @@ pub async fn add_external_images_to_board(
     anchor_y: Option<f64>,
 ) -> Result<BoardStateDto, String> {
     let incognito = state.settings.read().incognito_mode;
+    let store = state.board_for(incognito);
+    let epoch = *store.import_epoch.lock();
     if paths.is_empty() {
         return Ok(get_board_state(state));
     }
-    let decoded = tokio::task::spawn_blocking(move || -> Result<Vec<DecodedImport>, String> {
-        let expanded = collect_importable_paths(paths);
-        if expanded.is_empty() {
-            return Err("未找到可导入的图片、动图或文本文件".to_string());
-        }
-        let mut out = Vec::new();
-        let mut first_err: Option<String> = None;
-        for p in expanded {
-            match decode_import_path(&p) {
-                Ok(item) => out.push(item),
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        if out.is_empty() {
-            return Err(first_err.unwrap_or_else(|| "导入文件失败".to_string()));
-        }
-        Ok(out)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    if state.settings.read().incognito_mode != incognito { return Err("画板已切换，请重新添加".into()); }
-    apply_decoded_imports(state.board_for(incognito), decoded, anchor_x, anchor_y, incognito);
-    emit_board_updated(&app, &state);
-    Ok(state.board_for(incognito).state_dto(incognito))
+    let (decoded, report) =
+        tokio::task::spawn_blocking(move || decode_batch(collect_importable_paths(paths)))
+            .await
+            .map_err(|e| e.to_string())??;
+    commit_import(
+        &app,
+        &state,
+        incognito,
+        epoch,
+        anchor_x.zip(anchor_y),
+        decoded,
+        report,
+    )
 }
 
 #[tauri::command]
@@ -2068,6 +2427,8 @@ pub async fn add_media_bytes_to_board(
     anchor_y: Option<f64>,
 ) -> Result<BoardStateDto, String> {
     let incognito = state.settings.read().incognito_mode;
+    let store = state.board_for(incognito);
+    let epoch = *store.import_epoch.lock();
     if base64_data.len() as u64 > (MAX_EXTERNAL_FILE_BYTES * 4 / 3) + 1024 {
         return Err("文件过大（超过 40MB）".to_string());
     }
@@ -2092,17 +2453,27 @@ pub async fn add_media_bytes_to_board(
             if text.trim().is_empty() {
                 return Err("文本内容为空".to_string());
             }
-            return Ok(DecodedImport::Text { content: text, label: name });
+            return Ok(DecodedImport::Text {
+                secondary: None,
+                style: None,
+                content: text,
+                label: name,
+            });
         }
         decode_media_bytes_inner(bytes, name)
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    if state.settings.read().incognito_mode != incognito { return Err("画板已切换，请重新添加".into()); }
-    apply_decoded_imports(state.board_for(incognito), vec![decoded], anchor_x, anchor_y, incognito);
-    emit_board_updated(&app, &state);
-    Ok(state.board_for(incognito).state_dto(incognito))
+    commit_import(
+        &app,
+        &state,
+        incognito,
+        epoch,
+        anchor_x.zip(anchor_y),
+        vec![decoded],
+        ImportReport::default(),
+    )
 }
 
 #[tauri::command]
@@ -2121,10 +2492,22 @@ pub fn add_text_to_board(
     }
     let incognito = state.settings.read().incognito_mode;
     let anchor = anchor_x.zip(anchor_y);
-    state.board_for(incognito)
-        .push_text(text, secondary, style, source_label, anchor, incognito);
-    emit_board_updated(&app, &state);
-    Ok(state.board_for(incognito).state_dto(incognito))
+    let epoch = *state.board_for(incognito).import_epoch.lock();
+    let entry = DecodedImport::Text {
+        content: text,
+        secondary,
+        style,
+        label: source_label,
+    };
+    commit_import(
+        &app,
+        &state,
+        incognito,
+        epoch,
+        anchor,
+        vec![entry],
+        ImportReport::default(),
+    )
 }
 
 #[tauri::command]
@@ -2138,6 +2521,8 @@ pub async fn add_url_to_board(
     anchor_y: Option<f64>,
 ) -> Result<BoardStateDto, String> {
     let incognito = state.settings.read().incognito_mode;
+    let store = state.board_for(incognito);
+    let epoch = *store.import_epoch.lock();
     let trimmed = url.trim().to_string();
     let lower = trimmed.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
@@ -2170,7 +2555,7 @@ pub async fn add_url_to_board(
     }
 
     let fetched = match req.send().await {
-        Ok(resp) if resp.status().is_success() => {
+        Ok(mut resp) if resp.status().is_success() => {
             let ct = resp
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
@@ -2182,10 +2567,15 @@ pub async fn add_url_to_board(
                 return Err("远程图片过大（超过 40MB）".to_string());
             }
             if ct.starts_with("image/") || ct == "application/octet-stream" || ct.is_empty() {
-                match resp.bytes().await {
-                    Ok(b) if !b.is_empty() && (b.len() as u64) <= MAX_EXTERNAL_FILE_BYTES => Some(b.to_vec()),
-                    _ => None,
+                let mut bytes = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|_| "图片下载中断，请重试")? {
+                    if *store.import_epoch.lock()!=epoch {return Err("画板已切换或清空".into());}
+                    if (bytes.len() + chunk.len()) as u64 > MAX_EXTERNAL_FILE_BYTES {
+                        return Err("远程图片过大（超过 40MB）".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
                 }
+                (!bytes.is_empty()).then_some(bytes)
             } else {
                 None
             }
@@ -2193,7 +2583,6 @@ pub async fn add_url_to_board(
         _ => None,
     };
 
-    if state.settings.read().incognito_mode != incognito { return Err("画板已切换，请重新添加".into()); }
     let anchor = anchor_x.zip(anchor_y);
 
     if let Some(bytes) = fetched {
@@ -2202,9 +2591,7 @@ pub async fn add_url_to_board(
             .await
             .map_err(|e| e.to_string())?;
         if let Ok(item) = decoded {
-            apply_decoded_imports(state.board_for(incognito), vec![item], anchor_x, anchor_y, incognito);
-            emit_board_updated(&app, &state);
-            return Ok(state.board_for(incognito).state_dto(incognito));
+            return commit_import(&app,&state,incognito,epoch,anchor,vec![item],ImportReport::default());
         }
     }
 
@@ -2218,16 +2605,7 @@ pub async fn add_url_to_board(
                 .and_then(|rest| rest.split('/').next())
                 .map(|host| host.to_string())
         });
-    state.board_for(incognito).push_text(
-        trimmed,
-        None,
-        Some("link".to_string()),
-        label,
-        anchor,
-        incognito,
-    );
-    emit_board_updated(&app, &state);
-    Ok(state.board_for(incognito).state_dto(incognito))
+    commit_import(&app,&state,incognito,epoch,anchor,vec![DecodedImport::Text{content:trimmed,secondary:None,style:Some("link".into()),label}],ImportReport::default())
 }
 
 #[tauri::command]
@@ -2238,48 +2616,64 @@ pub async fn paste_clipboard_to_board(
     anchor_y: Option<f64>,
 ) -> Result<BoardStateDto, String> {
     let incognito = state.settings.read().incognito_mode;
-    let decoded = tokio::task::spawn_blocking(|| -> Result<Vec<DecodedImport>, String> {
-        // 1) Windows CF_HDROP file list (e.g. copied GIFs/images/texts from Explorer or History)
-        let files = read_clipboard_file_paths();
-        if !files.is_empty() {
-            let expanded = collect_importable_paths(files);
-            let mut out = Vec::new();
-            for p in expanded {
-                if let Ok(item) = decode_import_path(&p) {
-                    out.push(item);
+    let store = state.board_for(incognito);
+    let epoch = *store.import_epoch.lock();
+    let (decoded, report) =
+        tokio::task::spawn_blocking(|| -> Result<(Vec<DecodedImport>, ImportReport), String> {
+            let files = read_clipboard_file_paths();
+            if !files.is_empty() {
+                let expanded = collect_importable_paths(files);
+                if !expanded.is_empty() {
+                    return decode_batch(expanded);
                 }
             }
-            if !out.is_empty() {
-                return Ok(out);
+
+            // 2) Clipboard bitmap image
+            let mut cb = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
+            if let Ok(img) = cb.get_image() {
+                let w = img.width as u32;
+                let h = img.height as u32;
+                if let Some(png) = commands::encode_rgba_to_png_bytes(img.bytes.as_ref(), w, h) {
+                    return Ok((
+                        vec![DecodedImport::Image {
+                            width: w,
+                            height: h,
+                            png,
+                        }],
+                        ImportReport::default(),
+                    ));
+                }
             }
-        }
 
-        // 2) Clipboard bitmap image
-        let mut cb = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
-        if let Ok(img) = cb.get_image() {
-            let w = img.width as u32;
-            let h = img.height as u32;
-            if let Some(png) = commands::encode_rgba_to_png_bytes(img.bytes.as_ref(), w, h) {
-                return Ok(vec![DecodedImport::Image { width: w, height: h, png }]);
+            // 3) Clipboard text -> creates a text/code/link/color block directly on canvas!
+            if let Ok(txt) = cb.get_text() {
+                if !txt.trim().is_empty() {
+                    return Ok((
+                        vec![DecodedImport::Text {
+                            secondary: None,
+                            style: None,
+                            content: txt,
+                            label: None,
+                        }],
+                        ImportReport::default(),
+                    ));
+                }
             }
-        }
 
-        // 3) Clipboard text -> creates a text/code/link/color block directly on canvas!
-        if let Ok(txt) = cb.get_text() {
-            if !txt.trim().is_empty() {
-                return Ok(vec![DecodedImport::Text { content: txt, label: None }]);
-            }
-        }
+            Err("剪贴板中没有可粘贴的图片、动图或文字".to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
 
-        Err("剪贴板中没有可粘贴的图片、动图或文字".to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    if state.settings.read().incognito_mode != incognito { return Err("画板已切换，请重新添加".into()); }
-    apply_decoded_imports(state.board_for(incognito), decoded, anchor_x, anchor_y, incognito);
-    emit_board_updated(&app, &state);
-    Ok(state.board_for(incognito).state_dto(incognito))
+    commit_import(
+        &app,
+        &state,
+        incognito,
+        epoch,
+        anchor_x.zip(anchor_y),
+        decoded,
+        report,
+    )
 }
 
 #[tauri::command]
@@ -2292,35 +2686,41 @@ pub async fn add_history_item_to_board(
     anchor_y: Option<f64>,
 ) -> Result<BoardStateDto, String> {
     let incognito = state.settings.read().incognito_mode;
+    let store = state.board_for(incognito);
+    let epoch = *store.import_epoch.lock();
     let anchor = anchor_x.zip(anchor_y);
+    let add = |item| {
+        commit_import(
+            &app,
+            &state,
+            incognito,
+            epoch,
+            anchor,
+            vec![item],
+            ImportReport::default(),
+        )
+    };
     let item = state.history.get_item(&id);
 
     if let Some(ref hist) = item {
         match hist.kind {
             HistoryKind::Gif => {
                 if let Some(gif_path) = state.history.resolve_gif_path(&id) {
-                    state.board_for(incognito).push_linked_gif(
-                        &gif_path,
-                        anchor,
-                        Some(format!("GIF · {}", hist.created_label)),
-                        incognito,
-                    )?;
-                    emit_board_updated(&app, &state);
-                    return Ok(state.board_for(incognito).state_dto(incognito));
+                    return add(DecodedImport::Linked {
+                        path: gif_path,
+                        gif: true,
+                        label: Some(format!("GIF · {}", hist.created_label)),
+                    });
                 }
                 if let Some(bytes) = state.history.read_full_image_bytes(&id) {
                     if bytes.starts_with(b"GIF8") {
                         if let Some((w, h)) = gif_dimensions(&bytes) {
-                            state.board_for(incognito).push_gif(
-                                w,
-                                h,
+                            return add(DecodedImport::Gif {
+                                width: w,
+                                height: h,
                                 bytes,
-                                anchor,
-                                Some(format!("GIF · {}", hist.created_label)),
-                                incognito,
-                            );
-                            emit_board_updated(&app, &state);
-                            return Ok(state.board_for(incognito).state_dto(incognito));
+                                label: Some(format!("GIF · {}", hist.created_label)),
+                            });
                         }
                     }
                 }
@@ -2336,16 +2736,12 @@ pub async fn add_history_item_to_board(
                 if !hist.color_oklch.is_empty() {
                     lines.push(hist.color_oklch.clone());
                 }
-                state.board_for(incognito).push_text(
-                    hist.color_hex.clone(),
-                    Some(lines.join("\n")),
-                    Some("color".to_string()),
-                    Some("色板取色".to_string()),
-                    anchor,
-                    incognito,
-                );
-                emit_board_updated(&app, &state);
-                return Ok(state.board_for(incognito).state_dto(incognito));
+                return add(DecodedImport::Text {
+                    content: hist.color_hex.clone(),
+                    secondary: Some(lines.join("\n")),
+                    style: Some("color".into()),
+                    label: Some("色板取色".into()),
+                });
             }
             HistoryKind::Translate if !prefer_image.unwrap_or(false) => {
                 let primary = if !hist.translated_text.trim().is_empty() {
@@ -2353,7 +2749,9 @@ pub async fn add_history_item_to_board(
                 } else {
                     hist.source_text.clone()
                 };
-                let secondary = if !hist.translated_text.trim().is_empty() && !hist.source_text.trim().is_empty() {
+                let secondary = if !hist.translated_text.trim().is_empty()
+                    && !hist.source_text.trim().is_empty()
+                {
                     Some(hist.source_text.clone())
                 } else {
                     None
@@ -2364,16 +2762,12 @@ pub async fn add_history_item_to_board(
                     } else {
                         Some("翻译文字块".to_string())
                     };
-                    state.board_for(incognito).push_text(
-                        primary,
+                    return add(DecodedImport::Text {
+                        content: primary,
                         secondary,
-                        Some("translate".to_string()),
+                        style: Some("translate".into()),
                         label,
-                        anchor,
-                        incognito,
-                    );
-                    emit_board_updated(&app, &state);
-                    return Ok(state.board_for(incognito).state_dto(incognito));
+                    });
                 }
             }
             _ => {}
@@ -2381,31 +2775,21 @@ pub async fn add_history_item_to_board(
     }
 
     if let Some(png_path) = state.history.resolve_png_path(&id) {
-        state.board_for(incognito)
-            .push_linked_png(&png_path, 1, false, anchor, incognito)?;
-        emit_board_updated(&app, &state);
-        return Ok(state.board_for(incognito).state_dto(incognito));
+        return add(DecodedImport::Linked {
+            path: png_path,
+            gif: false,
+            label: None,
+        });
     }
 
     let bytes = state
         .history
         .read_full_image_bytes(&id)
-        .ok_or_else(|| "该历史记录不包含可用内容".to_string())?;
-    let (w, h, png) = tokio::task::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>), String> {
-        let rgba = image::load_from_memory(&bytes)
-            .map_err(|e| format!("解码历史图片失败: {e}"))?
-            .to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let png = commands::encode_rgba_to_png_bytes(&rgba.into_raw(), w, h)
-            .ok_or_else(|| "图片编码失败".to_string())?;
-        Ok((w, h, png))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    state.board_for(incognito).push_image(w, h, png, 1, false, anchor, incognito);
-    emit_board_updated(&app, &state);
-    Ok(state.board_for(incognito).state_dto(incognito))
+        .ok_or_else(|| "原图不可用，请检查文件是否已移动或删除".to_string())?;
+    let decoded = tokio::task::spawn_blocking(move || decode_media_bytes_inner(bytes, None))
+        .await
+        .map_err(|e| e.to_string())??;
+    add(decoded)
 }
 
 #[tauri::command]
@@ -2417,7 +2801,10 @@ pub async fn add_clipboard_item_to_board(
     anchor_x: Option<f64>,
     anchor_y: Option<f64>,
 ) -> Result<BoardStateDto, String> {
-    if !matches!(window.label(), "settings" | "clipboard-popup" | "staged-tray") {
+    if !matches!(
+        window.label(),
+        "settings" | "clipboard-popup" | "staged-tray"
+    ) {
         return Err("不支持此窗口".into());
     }
     if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2426,14 +2813,15 @@ pub async fn add_clipboard_item_to_board(
     let incognito = state.settings.read().incognito_mode;
     let anchor = anchor_x.zip(anchor_y);
 
+    let epoch = *state.board_for(incognito).import_epoch.lock();
     let entry = crate::clipboard::store::find(&id)?;
-    if entry.kind == "Image" {
-        let src_path = crate::clipboard::store::root().join(format!("images/{id}.png"));
-        if !src_path.is_file() {
-            return Err("该剪贴板图片文件不存在或已清理".into());
+    let item = if entry.kind == "Image" {
+        let path = crate::clipboard::store::root().join(format!("images/{id}.png"));
+        DecodedImport::Linked {
+            path,
+            gif: false,
+            label: None,
         }
-        state.board_for(incognito)
-            .push_linked_png(&src_path, 1, false, anchor, incognito)?;
     } else {
         let style = match entry.kind.as_str() {
             "Code" => "code",
@@ -2441,17 +2829,22 @@ pub async fn add_clipboard_item_to_board(
             "Color" => "color",
             _ => "note",
         };
-        state.board_for(incognito).push_text(
-            entry.text,
-            None,
-            Some(style.to_string()),
-            Some("剪贴板".to_string()),
-            anchor,
-            incognito,
-        );
-    }
-    emit_board_updated(&app, &state);
-    Ok(state.board_for(incognito).state_dto(incognito))
+        DecodedImport::Text {
+            content: entry.text,
+            secondary: None,
+            style: Some(style.into()),
+            label: Some("剪贴板".into()),
+        }
+    };
+    commit_import(
+        &app,
+        &state,
+        incognito,
+        epoch,
+        anchor,
+        vec![item],
+        ImportReport::default(),
+    )
 }
 
 #[tauri::command]
@@ -2464,33 +2857,25 @@ pub async fn send_history_to_board(
         return Ok(0);
     }
     let incognito = state.settings.read().incognito_mode;
-    let mut count = 0usize;
+    let store=state.board_for(incognito);
+    let epoch=*store.import_epoch.lock();
+    let mut entries=Vec::new();
+    let mut retained=0usize;
     for id in ids {
-        if let Some(png_path) = state.history.resolve_png_path(&id) {
-            if state.board_for(incognito)
-                .push_linked_png(&png_path, 1, false, None, incognito)
-                .is_ok()
-            {
-                count += 1;
-                continue;
-            }
-        }
-        if let Some(bytes) = state.history.read_full_image_bytes(&id) {
-            if let Ok(img) = image::load_from_memory(&bytes) {
-                let rgba = img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                if let Some(png) = commands::encode_rgba_to_png_bytes(&rgba.into_raw(), w, h) {
-                    state.board_for(incognito).push_image(w, h, png, 1, false, None, incognito);
-                    count += 1;
-                }
+        if let Some(path)=state.history.resolve_png_path(&id) {
+            entries.push(DecodedImport::Linked{path,gif:false,label:None});
+        } else if let Some(bytes)=state.history.read_full_image_bytes(&id) {
+            if let Ok(item)=decode_media_bytes_inner(bytes,None) {
+                retained+=item.retained_bytes();
+                if retained>IMPORT_MEMORY_BUDGET {return Err("所选素材过大，请分批导入".into());}
+                entries.push(item);
             }
         }
     }
-    if count == 0 {
-        return Err("所选历史记录中没有可用图片".to_string());
-    }
-    open_board_window(&app, true);
-    emit_board_updated(&app, &state);
+    let count=entries.len();
+    if count==0 {return Err("所选历史记录中没有可用图片".into());}
+    commit_import(&app,&state,incognito,epoch,None,entries,ImportReport::default())?;
+    open_board_window(&app,true);
     Ok(count)
 }
 
@@ -2533,93 +2918,185 @@ pub fn copy_board_item(state: State<'_, AppState>, id: String) -> Result<String,
     Ok(format!("已复制图片 ({w}×{h})"))
 }
 
-#[tauri::command]
-pub fn save_board_item(
-    state: State<'_, AppState>,
-    id: String,
-    custom_path: Option<String>,
-) -> Result<String, String> {
-    let incognito = state.settings.read().incognito_mode;
-    let (img_format, img_quality, dir_str, hist_mb, hist_days) = {
-        let s = state.settings.read();
-        (
-            s.image_format.clone(),
-            s.image_quality,
-            s.screenshot_dir.clone(),
-            s.history_max_mb,
-            s.history_retention_days,
-        )
-    };
+pub(crate) fn board_image_ext(format: &str, rgba: &[u8]) -> &'static str {
+    let ext = commands::default_ext_for_format_pub(format);
+    if ext == "jpg" && rgba.chunks_exact(4).any(|px| px[3] != 255) {
+        "png"
+    } else {
+        ext
+    }
+}
 
-    if let Some(item) = state.board_for(incognito).get_item(&id, incognito) {
-        if item.kind == "text" {
-            let target_path = if let Some(p) = custom_path {
-                PathBuf::from(p)
+#[derive(Debug, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOrigin {
+    board_id: String,
+    incognito: bool,
+}
+
+impl ExportOrigin {
+    fn matches(&self, board: &BoardStore, private: bool) -> bool {
+        self.incognito == private && board.is_active_board(&self.board_id)
+    }
+
+    fn check(&self, state: &AppState) -> Result<(), String> {
+        let private = state.settings.read().incognito_mode;
+        if !self.matches(state.board_for(private), private) {
+            return Err("画板或无痕模式已切换，保存已停止".into());
+        }
+        Ok(())
+    }
+}
+
+// Only the exact name confirmed in the dialog may replace an existing file.
+fn reserve_unique_name(custom: Option<&str>) -> bool {
+    custom.is_none_or(|p| std::path::Path::new(p).extension().is_none())
+}
+
+struct BoardExport {
+    history: crate::storage::history::BoardHistoryBatch,
+    origin: ExportOrigin,
+    dir: PathBuf,
+    stamp: String,
+    format: String,
+    quality: u8,
+    incognito: bool,
+    hist_mb: u32,
+    hist_days: u32,
+}
+impl BoardExport {
+    fn new(state: &AppState, origin: ExportOrigin) -> Result<Self, String> {
+        state.board_for(origin.incognito).ensure_loaded(origin.incognito);
+        origin.check(state)?;
+        let s = state.settings.read();
+        Ok(Self {
+            history: state.history.board_batch(),
+            dir: PathBuf::from(&s.screenshot_dir),
+            stamp: Local::now().format("%Y%m%d_%H%M%S").to_string(),
+            format: s.image_format.clone(),
+            quality: s.image_quality,
+            incognito: origin.incognito,
+            hist_mb: s.history_max_mb,
+            hist_days: s.history_retention_days,
+            origin,
+        })
+    }
+
+    // The boolean indicates eligibility, not a successful history commit.
+    fn save(
+        &mut self,
+        state: &AppState,
+        id: &str,
+        custom: Option<String>,
+        number: Option<usize>,
+    ) -> Result<(PathBuf, bool), String> {
+        self.origin.check(state)?;
+        let board = state.board_for(self.incognito);
+        let item = board
+            .get_item(id, self.incognito)
+            .ok_or("素材已移除或画板已切换")?;
+        let automatic = reserve_unique_name(custom.as_deref());
+        let target = |prefix: &str, ext: &str| -> Result<PathBuf, String> {
+            self.origin.check(state)?;
+            if let Some(path) = &custom {
+                let mut path = PathBuf::from(path);
+                if path.extension().is_none() {
+                    path.set_extension(ext);
+                }
+                let actual = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if actual != ext && !(ext == "txt" && actual == "md") {
+                    return Err(format!("请选择 .{ext} 文件"));
+                }
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+                }
+                Ok(path)
             } else {
-                let dir = PathBuf::from(&dir_str);
-                fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
-                let ts = Local::now().format("%Y%m%d_%H%M%S");
-                dir.join(format!("YeahShot_Note_{ts}.txt"))
-            };
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+                let suffix = number.map(|n| format!("_{n:02}")).unwrap_or_default();
+                Ok(self
+                    .dir
+                    .join(format!("YeahShot_{prefix}_{}{suffix}.{ext}", self.stamp)))
             }
-            let body = match (&item.text_secondary, &item.text_content) {
+        };
+        if item.kind == "text" {
+            let body = match (item.text_secondary, item.text_content) {
                 (Some(sec), Some(main)) if !sec.is_empty() => format!("{sec}\n\n{main}"),
-                (_, Some(main)) => main.clone(),
-                _ => String::new(),
+                (_, Some(main)) => main,
+                (sec, None) => sec.unwrap_or_default(),
             };
-            fs::write(&target_path, body).map_err(|e| format!("保存文本失败: {e}"))?;
-            return Ok(target_path.to_string_lossy().into_owned());
+            return Ok((
+                commands::write_export_bytes(target("Note", "txt")?, automatic, body.as_bytes())?,
+                false,
+            ));
         }
         if item.kind == "gif" {
-            let (bytes, _) = state.board_for(incognito)
-                .read_media_bytes(&id, BoardLod::Full, incognito)
-                .ok_or_else(|| "画板中未找到该 GIF".to_string())?;
-            let target_path = if let Some(p) = custom_path {
-                PathBuf::from(p)
-            } else {
-                let dir = PathBuf::from(&dir_str);
-                fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
-                let ts = Local::now().format("%Y%m%d_%H%M%S");
-                dir.join(format!("YeahShot_Board_{ts}.gif"))
-            };
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
-            }
-            fs::write(&target_path, &bytes).map_err(|e| format!("保存 GIF 失败: {e}"))?;
-            return Ok(target_path.to_string_lossy().into_owned());
+            let (bytes, _) = board
+                .shared_media(id, BoardLod::Full, self.incognito)
+                .ok_or("未找到动图")?;
+            return Ok((
+                commands::write_export_bytes(target("Board", "gif")?, automatic, &bytes)?,
+                false,
+            ));
         }
+        let (w, h, rgba) = board.decode_rgba(id, self.incognito)?;
+        let ext = if custom.is_none() {
+            board_image_ext(&self.format, &rgba)
+        } else {
+            "png"
+        };
+        let path = commands::write_rgba_by_settings_pub(
+            target("Board", ext)?,
+            &rgba,
+            w,
+            h,
+            ext,
+            self.quality,
+            automatic,
+        )?;
+        let index = !self.incognito && !state.settings.read().incognito_mode;
+        if index {
+            self.history.stage(
+                &rgba,
+                w,
+                h,
+                path.to_string_lossy().into_owned(),
+            );
+        }
+        Ok((path, index))
     }
+}
 
-    let (w, h, rgba) = state.board_for(incognito).decode_rgba(&id, incognito)?;
-    let automatic = custom_path.is_none();
-    let target_path = if let Some(p) = custom_path {
-        PathBuf::from(p)
-    } else {
-        let dir = PathBuf::from(&dir_str);
-        fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
-        let ts = Local::now().format("%Y%m%d_%H%M%S");
-        let ext = commands::default_ext_for_format_pub(&img_format);
-        dir.join(format!("YeahShot_Board_{ts}.{ext}"))
-    };
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
-    }
-    let final_path = commands::write_rgba_by_settings_pub(
-        target_path,
-        &rgba,
-        w,
-        h,
-        &img_format,
-        img_quality,
-        automatic,
-    )?;
-    let path_str = final_path.to_string_lossy().into_owned();
-    if !incognito {
-        state.history.add_screenshot(&rgba, w, h, path_str.clone(), hist_mb, hist_days);
-    }
-    Ok(path_str)
+#[tauri::command]
+pub async fn save_board_item(
+    app: AppHandle,
+    id: String,
+    custom_path: Option<String>,
+    origin: ExportOrigin,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut export = BoardExport::new(&state, origin)?;
+        if custom_path.is_none() {
+            fs::create_dir_all(&export.dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
+        let (path, _) = export.save(&state, &id, custom_path, None)?;
+        if !state.settings.read().incognito_mode {
+            export.history.finish(export.hist_mb, export.hist_days);
+        }
+        Ok(path.to_string_lossy().into_owned())
+    }).await.map_err(|e| format!("保存任务中断：{e}"))?
+}
+
+pub(crate) fn current_export_origin(state: &AppState) -> ExportOrigin {
+    let incognito = state.settings.read().incognito_mode;
+    let board = state.board_for(incognito);
+    board.ensure_loaded(incognito);
+    let board_id = board.layout.read().board_id.clone();
+    ExportOrigin { board_id, incognito }
 }
 
 #[tauri::command]
@@ -2670,171 +3147,130 @@ pub async fn save_board_items(
     state: State<'_, AppState>,
     ids: Vec<String>,
     view: bool,
+    origin: ExportOrigin,
 ) -> Result<serde_json::Value, String> {
-    let incognito = state.settings.read().incognito_mode;
-    state.board_for(incognito).ensure_loaded(incognito);
-    let target_ids: Vec<String> = if ids.is_empty() {
-        state.board_for(incognito).layout.read().items.iter().map(|i| i.id.clone()).collect()
-    } else {
-        ids
-    };
+    let mut export = BoardExport::new(&state, origin.clone())?;
+    let incognito = export.incognito;
+    // An empty or stale selection must never expand to the entire active board.
+    let mut target_ids = ids;
+    let mut seen = std::collections::HashSet::new();
+    target_ids.retain(|id| seen.insert(id.clone()));
     if target_ids.is_empty() {
-        return Err("画板中还没有可保存的图片".to_string());
+        return Err("画板为空".into());
     }
 
-    let (img_format, img_quality, dir_str, hist_mb, hist_days) = {
-        let s = state.settings.read();
-        (
-            s.image_format.clone(),
-            s.image_quality,
-            s.screenshot_dir.clone(),
-            s.history_max_mb,
-            s.history_retention_days,
-        )
-    };
-    let dir = PathBuf::from(&dir_str);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
-
-    let mut saved = 0usize;
-    let mut indexed = 0usize;
-    let mut failed: Vec<String> = Vec::new();
-    let ts = Local::now().format("%Y%m%d_%H%M%S");
-
-    for (idx, id) in target_ids.iter().enumerate() {
-        if let Some(item) = state.board_for(incognito).get_item(id, incognito) {
-            if item.kind == "text" {
-                let out_path = dir.join(format!("YeahShot_Note_{ts}_{:02}.txt", idx + 1));
-                let body = match (&item.text_secondary, &item.text_content) {
-                    (Some(sec), Some(main)) if !sec.is_empty() => format!("{sec}\n\n{main}"),
-                    (_, Some(main)) => main.clone(),
-                    _ => String::new(),
-                };
-                match fs::write(&out_path, body) {
-                    Ok(_) => saved += 1,
-                    Err(e) => failed.push(e.to_string()),
-                }
-                continue;
+    let handle = app.clone();
+    let (saved, indexed, eligible, failed, dir) = tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        fs::create_dir_all(&export.dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        let mut saved = 0usize;
+        let mut eligible = 0usize;
+        let mut failed = Vec::new();
+        for (idx, id) in target_ids.iter().enumerate() {
+            let n = idx + 1;
+            if let Err(e) = export.origin.check(&state) {
+                failed.extend((n..=target_ids.len()).map(|i| format!("第 {i} 项 · {e}")));
+                break;
             }
-            if item.kind == "gif" {
-                let out_path = dir.join(format!("YeahShot_Board_{ts}_{:02}.gif", idx + 1));
-                match state.board_for(incognito).read_media_bytes(id, BoardLod::Full, incognito) {
-                    Some((bytes, _)) => match fs::write(&out_path, bytes) {
-                        Ok(_) => saved += 1,
-                        Err(e) => failed.push(e.to_string()),
-                    },
-                    None => failed.push("未找到 GIF 数据".to_string()),
+            match export.save(&state, id, None, Some(n)) {
+                Ok((_, in_history)) => {
+                    saved += 1;
+                    eligible += usize::from(in_history);
                 }
-                continue;
+                Err(e) => failed.push(format!("第 {n} 项 · {e}")),
             }
         }
-        match state.board_for(incognito).decode_rgba(id, incognito) {
-            Ok((w, h, rgba)) => {
-                let ext = commands::default_ext_for_format_pub(&img_format);
-                let out_path = dir.join(format!("YeahShot_Board_{ts}_{:02}.{ext}", idx + 1));
-                match commands::write_rgba_by_settings_pub(out_path, &rgba, w, h, &img_format, img_quality, true) {
-                    Ok(final_path) => {
-                        saved += 1;
-                        if !incognito {
-                            let pstr = final_path.to_string_lossy().into_owned();
-                            state.history.add_screenshot(&rgba, w, h, pstr, hist_mb, hist_days);
-                            indexed += 1;
-                        }
-                    }
-                    Err(e) => failed.push(e),
-                }
-            }
-            Err(e) => failed.push(e),
-        }
-    }
+        let indexed = if state.settings.read().incognito_mode {
+            0
+        } else {
+            export.history.finish(export.hist_mb, export.hist_days)
+        };
+        Ok::<_, String>((saved, indexed, eligible, failed, export.dir))
+    }).await.map_err(|e| format!("保存任务中断：{e}"))??;
 
-    if view && saved > 0 {
-        crate::popup::navigate_settings(&app, "history".to_string());
+    let mut view_error = None;
+    if view && saved > 0 && origin.check(&state).is_ok() {
+        if indexed == saved && !state.settings.read().incognito_mode {
+            crate::popup::navigate_settings(&app, "history".to_string());
+        } else {
+            view_error = crate::platform::open_directory(&dir).err().map(|e| e.to_string());
+        }
     }
     Ok(serde_json::json!({
         "saved": saved,
         "failed": failed,
         "indexed": indexed,
-        "incognito": incognito
+        "notIndexed": eligible.saturating_sub(indexed),
+        "incognito": incognito,
+        "viewError": view_error
     }))
 }
 
 #[tauri::command]
 pub async fn compose_board_collage(
     app: AppHandle,
-    state: State<'_, AppState>,
     req: CollageRequest,
 ) -> Result<String, String> {
-    let incognito = state.settings.read().incognito_mode;
-    state.board_for(incognito).ensure_loaded(incognito);
+    tokio::task::spawn_blocking(move || export_collage(&app, req))
+        .await.map_err(|e| format!("拼图任务中断：{e}"))?
+}
 
-    let ordered_ids: Vec<String> = if !req.item_ids.is_empty() {
-        req.item_ids.clone()
-    } else if req.mode == "free" && !req.free_items.is_empty() {
-        req.free_items.iter().map(|f| f.id.clone()).collect()
-    } else {
-        state.board_for(incognito)
-            .layout
-            .read()
-            .items
-            .iter()
-            .map(|i| i.id.clone())
-            .collect()
-    };
-
-    if ordered_ids.is_empty() {
-        return Err("至少需要 1 张图片才能导出".to_string());
-    }
-    if req.mode != "free" && ordered_ids.len() < 2 {
-        return Err("至少需要 2 项素材".to_string());
-    }
-
-    let mut raw_rgba: Vec<(String, u32, u32, Vec<u8>)> = Vec::with_capacity(ordered_ids.len());
+fn export_collage(app: &AppHandle, mut req: CollageRequest) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let incognito = req.origin.incognito;
     let board = state.board_for(incognito);
-    for id in &ordered_ids {
-        let item = board.get_item(id, incognito).ok_or("画板内容已变化，请重新拼图")?;
-        let (w, h, rgba) = if item.kind == "text" {
-            let encoded = req.text_cards.get(id).ok_or("文字卡未加载，请重新拼图")?;
-            let bytes = BASE64.decode(encoded).map_err(|_| "文字卡读取失败")?;
-            let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                .map_err(|_| "文字卡读取失败")?.into_rgba8();
-            (image.width(), image.height(), image.into_raw())
-        } else {
-            board.decode_rgba(id, incognito).map_err(|_| "图片读取失败，请重新拼图")?
-        };
-        raw_rgba.push((id.clone(), w, h, rgba));
+    board.ensure_loaded(incognito);
+    let epoch = *board.import_epoch.lock();
+    req.origin.check(&state)?;
+    if req.item_ids.is_empty() || (req.mode != "free" && req.item_ids.len() < 2) {
+        return Err("拼图素材不足，请重新选择".into());
     }
-
-    let mode = req.mode.clone();
-    let free_items = req.free_items.clone();
-    let align_max = req.align_max;
-    let gap = req.gap;
-    let padding = req.padding;
-    let corner_radius = req.corner_radius;
-    let background = req.background.clone();
-
-    let (ow, oh, rgba, png_bytes) = tokio::task::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>, Vec<u8>), String> {
-        let mut decoded = Vec::with_capacity(raw_rgba.len());
-        for (id, w, h, bytes) in raw_rgba {
-            let im = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, bytes)
-                .ok_or_else(|| "构造原图缓冲失败".to_string())?;
-            decoded.push((id, im));
+    if !matches!(req.action.as_str(), "save" | "saveAs" | "copy") {
+        return Err("无法识别拼图操作".into());
+    }
+    let mut sources = Vec::with_capacity(req.item_ids.len());
+    let mut cards = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in &req.item_ids {
+        if !seen.insert(id) {
+            return Err("拼图素材重复，请重新选择".into());
         }
-        let (ow, oh, rgba) = compose_board_collage_rgba(
-            &mode,
-            &decoded,
-            &free_items,
-            align_max,
-            gap,
-            padding,
-            corner_radius,
-            &background,
-        )?;
-        let png = commands::encode_rgba_to_png_bytes(&rgba, ow, oh)
-            .ok_or_else(|| "拼图编码失败".to_string())?;
-        Ok((ow, oh, rgba, png))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+        let item = board.get_item(id, incognito).ok_or("画板内容已变化，请重新拼图")?;
+        let size = if item.kind == "text" {
+            let encoded = req.text_cards.remove(id).ok_or("文字卡未加载，请重新拼图")?;
+            let bytes = BASE64.decode(encoded).map_err(|_| "文字卡读取失败")?;
+            let size = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
+                .into_dimensions().map_err(|_| "文字卡读取失败")?;
+            cards.insert(id.as_str(), bytes);
+            size
+        } else {
+            (item.width, item.height)
+        };
+        sources.push((id.clone(), size));
+    }
+    let cards = parking_lot::Mutex::new(cards);
+    let (ow, oh, rgba) = compose_streamed(
+        &req.mode, &sources, &req.free_items, req.align_max, req.gap, req.padding,
+        req.corner_radius, &req.background, |idx| {
+            req.origin.check(&state)?;
+            let id = &sources[idx].0;
+            let card = cards.lock().remove(id.as_str());
+            if let Some(bytes) = card {
+                return image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                    .map(|im| im.into_rgba8()).map_err(|_| "文字卡读取失败".into());
+            }
+            let (w, h, bytes) = board.decode_rgba(id, incognito)
+                .map_err(|_| format!("第 {} 项图片读取失败，请检查原图", idx + 1))?;
+            RgbaImage::from_raw(w, h, bytes).ok_or_else(|| "图片尺寸异常".into())
+        },
+    )?;
+    let png_bytes = if req.add_to_board {
+        Some(commands::encode_rgba_to_png_bytes(&rgba, ow, oh).ok_or("拼图编码失败")?)
+    } else {
+        None
+    };
+    req.origin.check(&state)?;
+    drop(board.import_guard(epoch)?);
 
     let (img_format, img_quality, dir_str, hist_mb, hist_days) = {
         let s = state.settings.read();
@@ -2855,9 +3291,14 @@ pub async fn compose_board_collage(
     };
 
     let msg = if req.action == "save" || req.action == "saveAs" {
-        let automatic = req.custom_path.is_none();
+        let automatic = reserve_unique_name(req.custom_path.as_deref());
         let target_path = if let Some(p) = req.custom_path {
-            PathBuf::from(p)
+            let mut path = PathBuf::from(p);
+            if path.extension().is_none() { path.set_extension("png"); }
+            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+                return Err("请选择 PNG 格式".into());
+            }
+            path
         } else {
             let dir = PathBuf::from(dir_str);
             fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
@@ -2877,24 +3318,17 @@ pub async fn compose_board_collage(
         } else {
             &img_format
         };
-        let final_path = commands::write_rgba_by_settings_pub(
-            target_path,
-            &rgba,
-            ow,
-            oh,
-            eff_fmt,
-            img_quality,
-            automatic,
-        )?;
-        if !incognito {
+        let final_path = match png_bytes.as_deref() {
+            Some(png) if target_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) =>
+                commands::write_export_bytes(target_path, automatic, png)?,
+            _ => commands::write_rgba_by_settings_pub(target_path, &rgba, ow, oh, eff_fmt, img_quality, automatic)?,
+        };
+        if !incognito && !state.settings.read().incognito_mode {
             let pstr = final_path.to_string_lossy().into_owned();
             state.history.add_screenshot(&rgba, ow, oh, pstr, hist_mb, hist_days);
         }
         format!("已保存{mode_label} ({ow}×{oh})")
     } else {
-        if !incognito {
-            state.history.add_screenshot(&rgba, ow, oh, String::new(), hist_mb, hist_days);
-        }
         let mut cb = Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
         cb.set_image(ImageData {
             width: ow as usize,
@@ -2903,12 +3337,28 @@ pub async fn compose_board_collage(
         })
         .inspect(|_| crate::clipboard::watcher::mark_own())
         .map_err(|e| format!("复制拼图失败: {e}"))?;
+        drop(cb);
+        if !incognito && !state.settings.read().incognito_mode {
+            state.history.record_screenshot(&rgba, (ow, oh), String::new(), png_bytes.as_deref(), hist_mb, hist_days);
+        }
         format!("已复制{mode_label} ({ow}×{oh})")
     };
 
-    if req.add_to_board {
-        state.board_for(incognito).push_image(ow, oh, png_bytes, 0, true, None, incognito);
-        emit_board_updated(&app, &state);
+    if let Some(png) = png_bytes {
+        {
+            let settings = state.settings.read();
+            let Ok(_guard) = board.import_guard(epoch) else {
+                return Ok(format!("{msg}，画板已变化，未添加拼图"));
+            };
+            if !req.origin.matches(board, settings.incognito_mode) {
+                return Ok(format!("{msg}，画板已切换，未添加拼图"));
+            }
+            if board.count(incognito) >= MAX_BOARD_ITEMS {
+                return Ok(format!("{msg}，画板已满，未添加拼图"));
+            }
+            board.push_image(ow, oh, png, 0, true, None, incognito);
+        }
+        emit_board_updated(app, &state);
     }
     Ok(msg)
 }
@@ -2919,6 +3369,153 @@ mod tests {
 
     fn solid_img(w: u32, h: u32, rgba: [u8; 4]) -> RgbaImage {
         ImageBuffer::from_pixel(w, h, Rgba(rgba))
+    }
+
+    #[test]
+    fn regular_collages_fit_after_rounding_and_keep_every_tile() {
+        for mode in ["horizontal", "vertical", "grid"] {
+            for align in [true, false] {
+                for (n, w, h, gap, pad) in [(150, 100, 100, 0, 0), (9, 4000, 4000, 16, 20),
+                    (37, 300, 730, 1, 1), (150, 1, 18000, 64, 64)] {
+                    let sources = vec![(String::new(), (w,h)); n];
+                    let mut slots = vec![];
+                    let (ow,oh) = plan_regular_collage(mode, &sources, align, gap, pad, &mut slots).unwrap();
+                    assert!(ow <= 8192 && oh <= 8192 && ow as u64 * oh as u64 <= 48_000_000);
+                    assert_eq!(slots.len(), n);
+                    for (_,x,y,dw,dh) in slots {
+                        assert!(dw > 0 && dh > 0 && x + dw <= ow && y + dh <= oh);
+                    }
+                    if n == 150 && w == 100 && mode == "horizontal" { assert_eq!((ow,oh), (8100,54)); }
+                }
+            }
+        }
+    }
+
+    // Optional isolated benchmark. Files are read-only, numbered 0-1920.png
+    // through 149-1920.png. Run alone to keep memory samples meaningful.
+    #[test]
+    #[ignore = "requires local 150-image fixture directory"]
+    fn collage_150_photos() {
+        let dir = PathBuf::from(std::env::var_os("YS_COLLAGE_FIXTURES").unwrap());
+        let sources: Vec<_> = (0..150).map(|n| (n.to_string(), (1920, 1080))).collect();
+        let start = std::time::Instant::now();
+        let stats = parking_lot::Mutex::new((0usize, 0u64, std::time::Duration::ZERO));
+        let (w,h,rgba) = compose_streamed("grid", &sources, &[], true, 16, 20, 12, "dark", |idx| {
+            let tick = std::time::Instant::now();
+            let bytes = fs::read(dir.join(format!("{idx}-1920.png"))).unwrap();
+            let im = image::load_from_memory(&bytes).unwrap().into_rgba8();
+            let elapsed = tick.elapsed();
+            let mut stats = stats.lock();
+            stats.0 += 1;
+            stats.1 = stats.1.max(crate::platform::current_process_working_set_mib().unwrap_or(0));
+            stats.2 += elapsed;
+            Ok(im)
+        }).unwrap();
+        let (count, peak, decoding) = stats.into_inner();
+        assert_eq!(count, 150);
+        assert!(w <= 8192 && h <= 8192);
+        let render = start.elapsed();
+        let encoded = commands::encode_rgba_to_png_bytes(&rgba,w,h).unwrap();
+        println!("summed read+decode {:?}, render including decode {:?}, encode {:?}, sampled working set {peak} MiB",
+            decoding, render, start.elapsed() - render);
+        println!("{w}x{h}, {} PNG bytes, total {:?}, final working set {:?} MiB",
+            encoded.len(), start.elapsed(), crate::platform::current_process_working_set_mib());
+    }
+
+    #[test]
+    fn parallel_tiles_match_serial_blending_and_propagate_errors() {
+        let sources: Vec<_> = (0..7).map(|i| (i.to_string(), (512, 256))).collect();
+        let placements: Vec<_> = (0..7).map(|i| (i, i as u32, 0, 32, 32)).collect();
+        let render = |workers, fail| {
+            let mut canvas = RgbaImage::new(40, 32);
+            render_tiles(&mut canvas, &sources, &placements, 6, workers, |i| {
+                if fail && i == 1 {
+                    return Err("decode failed".to_string());
+                }
+                Ok(solid_img(512, 256, [i as u8 * 40, 80, 120, 128]))
+            })?;
+            Ok::<_, String>(canvas)
+        };
+        assert_eq!(render(1, false).unwrap(), render(3, false).unwrap());
+        assert_eq!(render(3, true).unwrap_err(), "decode failed");
+    }
+
+    #[test]
+    fn streamed_collage_checks_dimensions_and_stops_on_failure() {
+        let dims = vec![("a".into(), (2, 1)), ("b".into(), (2, 1)), ("c".into(), (2, 1))];
+        let read = parking_lot::Mutex::new(Vec::new());
+        let err = compose_streamed("horizontal", &dims, &[], false, 0, 0, 0, "transparent", |i| {
+            read.lock().push(i);
+            Ok(solid_img(if i == 1 { 3 } else { 2 }, 1, [255; 4]))
+        }).unwrap_err();
+        assert!(err.contains("尺寸"));
+        assert_eq!(*read.lock(), [0, 1]);
+        for mode in ["horizontal", "vertical", "grid"] {
+            let (w, h, pixels) = compose_streamed(mode, &dims, &[], false, 0, 0, 0, "transparent",
+                |i| Ok(solid_img(2, 1, [i as u8, 0, 0, 255]))).unwrap();
+            assert_eq!(pixels.len(), (w * h * 4) as usize);
+            assert_eq!(pixels.chunks_exact(4).filter(|p| p[0] == 2).count(), 2);
+        }
+        let extreme = vec![("a".into(), (100_000, 1)), ("b".into(), (1, 100_000))];
+        assert!(compose_streamed("horizontal", &extreme, &[], true, 16, 0, 0, "dark",
+            |_| panic!("must reject overflow before decode")).is_err());
+    }
+
+    #[test]
+    fn free_collage_keeps_distant_tiles_and_exact_padding() {
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let sources = vec![("a".into(), solid_img(1, 1, red)), ("b".into(), solid_img(1, 1, blue))];
+        let mut free = vec![
+            FreeCollageItem { id: "a".into(), x: -50000.0, y: 0.0, width: 1.0, height: 1.0, z_index: 1 },
+            FreeCollageItem { id: "b".into(), x: 50000.0, y: 0.0, width: 1.0, height: 1.0, z_index: 2 },
+        ];
+        let (w, h, pixels) = compose_board_collage_rgba("free", &sources, &free, false, 0, 2, 0, "transparent").unwrap();
+        let img = RgbaImage::from_raw(w, h, pixels).unwrap();
+        assert_eq!((w, h), (8192, 5));
+        assert_eq!(img[(2, 2)].0, red);
+        assert_eq!(img[(w-3, 2)].0, blue);
+        assert_eq!(img[(w-2, 2)][3], 0);
+        free[1].x = free[0].x;
+        free[1].z_index = -1;
+        let (_, _, pixels) = compose_board_collage_rgba("free", &sources, &free, false, 0, 0, 0, "transparent").unwrap();
+        assert_eq!(pixels, red);
+        free[1].id = "a".into();
+        assert!(compose_board_collage_rgba("free", &sources, &free, false, 0, 0, 0, "transparent").is_err());
+    }
+
+    #[test]
+    fn collage_blends_use_unrounded_alpha_for_color() {
+        // Compare every pair of 8-bit opacities against straight-alpha source over.
+        let mut src = solid_img(256, 256, [240, 30, 179, 0]);
+        let mut dst = solid_img(256, 256, [240, 210, 80, 0]);
+        for (x, y, pixel) in src.enumerate_pixels_mut() {
+            pixel[3] = x as u8;
+            dst[(x, y)][3] = y as u8;
+        }
+        blit_alpha(&mut dst, &src, 0, 0);
+        for (x, y, p) in dst.enumerate_pixels() {
+            let top = x as f64;
+            let bottom = y as f64 * (1.0 - top / 255.0);
+            let sum = top + bottom;
+            assert_eq!(p[3], sum.round() as u8);
+            assert_eq!(p[0], 240, "identical color changed at {x}, {y}");
+            if sum > 0.0 {
+                let expected = (30.0 * top + 210.0 * bottom) / sum;
+                assert!((p[1] as f64 - expected).abs() <= 0.500001);
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_tint_resized_collage_edges() {
+        let mut image = solid_img(2, 1, [0, 255, 0, 0]);
+        image[(0, 0)] = Rgba([255, 0, 0, 255]);
+        let resized = resize_collage_tile(image, 9, 1);
+        let middle = resized[(4, 0)];
+        assert!((120..=135).contains(&middle[3]));
+        assert_eq!(middle[0], 255);
+        assert_eq!(middle[1], 0);
     }
 
     #[test]
@@ -2986,6 +3583,46 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &get()));
         store.clear_all(true);
         assert!(store.shared_media(&item.id, BoardLod::Low, true).is_none());
+    }
+
+    #[test]
+    fn recover_latest_board_without_reviving_deleted_notes() {
+        let root = std::env::temp_dir().join(format!("ys-layout-recover-{}-{}", std::process::id(), Local::now().timestamp_micros()));
+        let board = BoardStore::open_at(root.clone());
+        board.push_text("obsolete".into(), None, None, None, None, false);
+        board.clear_all(false);
+        let item = board.push_image(2, 2, vec![42], 1, false, None, false);
+        let path = board.img_path(&item.id);
+        fs::remove_file(&path).unwrap();
+        fs::write(board.layout_path(), "{").unwrap();
+        let recovered = BoardStore::open_at(root.clone());
+        assert_eq!(recovered.count(false), 1);
+        recovered.try_persist_layout(false).unwrap();
+        fs::write(path, [42]).unwrap();
+        let reopened = BoardStore::open_at(root.clone());
+        assert_eq!(reopened.read_png_bytes(&item.id, false, false).unwrap(), [42]);
+        fs::remove_file(root.join("layout.backup.json")).unwrap();
+        fs::rename(board.layout_path(), root.join("layout.json.tmp")).unwrap();
+        assert_eq!(BoardStore::open_at(root.clone()).count(false), 1);
+        assert!(board.layout_path().is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_or_newer_board_is_not_overwritten_by_autosave() {
+        let root = std::env::temp_dir().join(format!("ys-layout-guard-{}-{}", std::process::id(), Local::now().timestamp_micros()));
+        fs::create_dir_all(&root).unwrap();
+        for raw in ["broken", r#"{"version":999,"items":[]}"#] {
+            let board = BoardStore::open_at(root.clone());
+            fs::write(board.layout_path(), raw).unwrap();
+            let item = board.push_image(1, 1, vec![9], 1, false, None, false);
+            assert!(board.state_dto(false).load_failed);
+            assert!(board.try_persist_layout(false).is_err());
+            assert_eq!(board.read_png_bytes(&item.id, false, false).unwrap(), [9]);
+            assert!(!board.img_path(&item.id).exists());
+            assert_eq!(fs::read_to_string(board.layout_path()).unwrap(), raw);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3187,5 +3824,77 @@ mod tests {
         assert!(dto.items.iter().any(|i| i.id == pinned.id), "pinned image must never be evicted");
         assert!(dto.items.iter().any(|i| i.id == extra.id));
         assert!(!dto.items.iter().any(|i| i.id == first_auto.id), "oldest unpinned auto image should rotate out");
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_exports_and_failed_replacement_preserve_existing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "ys-export-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dest = dir.join("同名.gif");
+        fs::write(&dest, b"original").unwrap();
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..8u8)
+                .map(|n| {
+                    let path = dest.clone();
+                    scope.spawn(move || commands::write_export_bytes(path, true, &[n]).unwrap())
+                })
+                .collect();
+            for (n, task) in tasks.into_iter().enumerate() {
+                assert_eq!(fs::read(task.join().unwrap()).unwrap(), [n as u8]);
+            }
+        });
+        for auto in [true, false] {
+            assert!(commands::write_export_file(dest.clone(), auto, |mut file| {
+                std::io::Write::write_all(&mut file, b"partial").unwrap();
+                Err("simulated disk error".into())
+            })
+            .is_err());
+            assert_eq!(fs::read(&dest).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 9);
+        }
+        commands::write_export_bytes(dest.clone(), false, b"replacement").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"replacement");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 9);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_origin_requires_both_board_and_privacy_mode() {
+        let store = BoardStore::new();
+        let origin = ExportOrigin { board_id: "default".into(), incognito: false };
+        assert!(origin.matches(&store, false));
+        assert!(!origin.matches(&store, true));
+        store.layout.write().board_id = "other".into();
+        assert!(!origin.matches(&store, false));
+    }
+
+    #[test]
+    fn only_exact_dialog_names_can_replace_files() {
+        assert!(reserve_unique_name(None));
+        assert!(reserve_unique_name(Some("dir.with.dot/同名")));
+        assert!(!reserve_unique_name(Some("同名.PNG")));
+    }
+
+    #[test]
+    fn transparent_cutout_survives_jpeg_default() {
+        let pixels = [255, 20, 3, 255, 1, 2, 3, 127];
+        assert_eq!(board_image_ext("jpg", &pixels[..4]), "jpg");
+        assert_eq!(board_image_ext("webp", &pixels), "webp");
+        let ext = board_image_ext("jpeg", &pixels);
+        assert_eq!(ext, "png");
+        let path = std::env::temp_dir().join(format!("ys-alpha-{}.{ext}", std::process::id()));
+        let path =
+            commands::write_rgba_by_settings_pub(path, &pixels, 2, 1, "jpeg", 90, true).unwrap();
+        assert_eq!(image::open(&path).unwrap().into_rgba8().into_raw(), pixels);
+        fs::remove_file(path).unwrap();
     }
 }

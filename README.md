@@ -124,6 +124,17 @@
 
 ---
 
+### 离线模型
+
+已有对应模型的用户无需重复下载。基础文字识别随软件提供。
+
+| 功能 | 国内下载 | 备用下载 |
+| :--- | :--- | :--- |
+| 智能抠图 · InSPyReNet-768（377 MiB） | [魔搭](https://www.modelscope.cn/models/ReyneX/YeahShot-InSPyReNet-768/files) | [Hugging Face](https://huggingface.co/ReyneX/YeahShot-Models/resolve/main/inspyrenet-768.onnx) |
+| 文字识别 · PP-OCRv6 | [魔搭](https://www.modelscope.cn/models/ReyneX/YeahShot-PP-OCRv6/files) | [均衡版 25 MiB](https://huggingface.co/ReyneX/YeahShot-Models/resolve/main/YeahShot-PP-OCRv6-small.zip) · [旗舰版 97 MiB](https://huggingface.co/ReyneX/YeahShot-Models/resolve/main/YeahShot-PP-OCRv6-medium.zip) |
+
+[离线安装说明](https://huggingface.co/ReyneX/YeahShot-Models) · [GitHub 备用下载与校验文件](https://github.com/UIRey/YeahShot/releases/tag/v2.13.1)
+
 ## ⌨️ 默认快捷键
 
 所有快捷键均可在设置面板自由修改并自动检测冲突：
@@ -170,8 +181,12 @@ npm run tauri build
 
 ## 🤝 参与贡献与反馈
 
-欢迎提交 Issue 反馈 Bug 或提出新点子，也非常欢迎 PR！
-- 反馈问题时建议在设置页导出脱敏诊断日志附带上传，方便快速复现。
+- **反馈邮箱** [nexrey777@gmail.com](mailto:nexrey777@gmail.com)
+- **QQ 群** `1108882660`
+- **GitHub** [提交问题或建议](https://github.com/UIRey/YeahShot/issues)
+
+反馈问题时，请尽量附上软件版本、复现步骤和截图。可在「设置 → 通用设置 → 关于与反馈」复制联系方式或导出脱敏诊断报告。
+
 - 如果 YeahShot 帮到了你，点个 ⭐ **Star** 就是对开源作者最大的鼓励！
 
 ---

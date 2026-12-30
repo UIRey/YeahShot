@@ -42,7 +42,7 @@ function makeBoardDto() {
     alwaysOnTop: false,
     hideOnCapture: true,
     incognito: false,
-    maxItems: 50,
+    maxItems: window.limitBoard || 50,
     groups: [],
     items: boardItems.map((i) => ({ ...i })),
   };
@@ -64,10 +64,18 @@ window.__TAURI_INTERNALS__ = {
   unregisterCallback(id) {
     callbacks.delete(id);
   },
-  async invoke(cmd, args = {}) {
+  async invoke(cmd, args = {},options = {}) {
     calls.push({ cmd, args });
     if (cmd==="board_reference") return "Ctrl+Alt+T";
-    if (cmd==="take_board_focus" && args.ids.includes("view-after-export")) return "view-after-export";
+    if (cmd==="take_board_focus" && args.ids.includes("view-after-export")) {
+      if(!window.gotFocus){window.gotFocus=true;return "view-after-export"}
+      if(args.ids.includes("inline-result") && !window.lateFocus){
+        window.lateFocus=true
+        await tick(340)
+        return "view-after-export"
+      }
+      return null
+    }
     if (cmd === "plugin:event|listen") {
       events[args.event] = args.handler;
       return args.handler;
@@ -131,6 +139,44 @@ window.__TAURI_INTERNALS__ = {
         },
       };
     }
+    if(cmd==="board_library"){
+      const state=makeBoardDto()
+      if(args.action==="rename")state.boardName=args.name
+      return {state,cards:[{name:state.boardName,id:"default",covers:[],count:state.items.length},{name:"参考",id:"other",covers:[],count:0}]}
+    }
+    if(cmd==="matting_output"){
+      if(!options.headers["x-session"]?.startsWith("edit-")||options.headers["x-action"]!=="insert")throw Error("bad editor output")
+      const item={...boardItems[0],id:"inline-result"}
+      boardItems.push(item)
+      return item.id
+    }
+    if(cmd==="matting_batch_item"){
+      const count=calls.filter(c=>c.cmd===cmd).length
+      if(count===1)throw Error("sample failed")
+      if(count===4){await tick(180); throw Error("cancelled")}
+      const item={...boardItems[0],id:"batch-"+count}
+      boardItems.push(item)
+      return item.id
+    }
+    if(cmd==="matting_board_item")return "edit-"+calls.length
+    if(cmd==="matting_source")return new Uint8Array([1,0,0,0,1,0,0,0,1,255,0,0,255]).buffer
+    if(cmd==="matting_preview")return new Uint8Array([255,0,0,255]).buffer
+    if (cmd === "plugin:dialog|save") return null;
+    if (cmd === "copy_history_thumbnail") throw new Error("原图不可用");
+    if (cmd === "plugin:dialog|message") return window.confirmBoardClear ? "清空" : "取消";
+    if (cmd === "clear_board") {
+      if (args.boardId!=="default" || args.incognito!==false || args.ids.length!==boardItems.length)
+        throw Error("invalid clear target")
+      const incoming={...boardItems[0],id:"post-clear"}
+      boardItems=[]
+      const dto=makeBoardDto()
+      emit("board-state-updated",dto)
+      await tick(20)
+      boardItems=[incoming]
+      emit("board-state-updated",makeBoardDto())
+      await tick(20)
+      return dto
+    }
     if (cmd === "get_board_state") return makeBoardDto();
     if (cmd === "save_board_layout") { if (window.failSave) throw Error("disk full"); return null; }
     if (cmd === "rename_board") return { ...makeBoardDto(), boardName: args.name };
@@ -159,6 +205,10 @@ window.__TAURI_INTERNALS__ = {
         textStyle: isClipText ? "note" : null,
       });
       return makeBoardDto();
+    }
+    if(cmd==="add_media_bytes_to_board" && args.name==="lazy.png"){
+      boardItems.push({...boardItems[0],id:"lazy"})
+      return makeBoardDto()
     }
     if (cmd === "add_text_to_board") {
       const id = "bd-" + seq++;
@@ -313,6 +363,9 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
     calls.some(c => c.cmd === "plugin:window|"+action && c.args.label === "settings"));
 
   document.documentElement.dataset.theme = "light";
+  const boardTools = getComputedStyle(document.querySelector(".ys-board-tools"));
+  if(!boardTools.backgroundImage.includes("linear-gradient") || boardTools.color!=="rgb(16, 27, 41)")
+    throw Error("board toolbar light contrast");
   const tools = ["透明度","穿透","置顶"].map(label => banner.querySelector('button[aria-label="'+label+'"]'));
   const lightToolbar = getComputedStyle(banner).backgroundColor === "rgb(250, 251, 252)" &&
     tools.every(b => !b.textContent.trim() && b.querySelector("svg") && b.offsetWidth === 28) &&
@@ -355,9 +408,37 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   if (getComputedStyle(document.querySelector("aside")).backgroundColor !== before) throw Error("dark sidebar");
   document.documentElement.dataset.theme = "light";
   // 2b. Also drag the GIF history item onto canvas!
-  const histCards = document.querySelectorAll("aside article");
-  const gifCard = histCards[0]; // today's GIF appears above yesterday's screenshot
-  const screenshotCard = histCards[1];
+  const gifCard = document.querySelector("aside button[title*='预览 GIF']").closest("article");
+  const screenshotCard = document.querySelector("aside button[title*='点击复制原图']").closest("article");
+  // Hold protocol errors so the two preview states can be tested deterministically.
+  const holdImageError = e => {
+    if (e.target instanceof HTMLImageElement) e.stopImmediatePropagation();
+  };
+  window.addEventListener("error", holdImageError, true);
+  screenshotCard.querySelector("button[title*='拖入']").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  await tick(60);
+  const saveOriginal = document.querySelector('button[title="另存为文件"]');
+  const copyOriginal = document.querySelector('button[title="复制原图到剪贴板"]');
+  saveOriginal.click();
+  await tick(40);
+  const cancelledSave = calls.some(c => c.cmd === "plugin:dialog|save") &&
+    !calls.some(c => c.cmd === "save_history_original") && !saveOriginal.textContent.includes("已保存");
+  copyOriginal.click();
+  await tick(40);
+  const copyFailure = document.body.textContent.includes("原图不可用") && !copyOriginal.textContent.includes("已复制");
+  window.removeEventListener("error", holdImageError, true);
+  document.querySelector('img[src*="history-original"]').dispatchEvent(new Event("error"));
+  await tick(60);
+  const missingOriginal = saveOriginal.disabled && copyOriginal.disabled &&
+    !document.querySelector('img[src*="history-original"]');
+  window.addEventListener("error", holdImageError, true);
+  document.querySelector('[role="alert"] button').click();
+  await tick(60);
+  const originalRetried = !!document.querySelector('img[src*="history-original"]');
+  document.querySelector('button[title="关闭 (Esc)"]').click();
+  window.removeEventListener("error", holdImageError, true);
+  await tick(50);
+  const beforeDragCopies = calls.filter(c => c.cmd === "copy_history_thumbnail").length;
   const scRect = screenshotCard.getBoundingClientRect();
   screenshotCard.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: scRect.left + 20, clientY: scRect.top + 20 }));
   window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 640, clientY: 260 }));
@@ -375,7 +456,7 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
 
   const histDropCall = calls.find((c) => c.cmd === "add_history_item_to_board" && c.args.id === "h-yesterday-1");
   const gifDropOk = !!document.querySelector('[data-board-kind="gif"]');
-  const noCopyOnDrag = !calls.some((c) => c.cmd === "copy_history_thumbnail");
+  const noCopyOnDrag = calls.filter(c => c.cmd === "copy_history_thumbnail").length === beforeDragCopies;
 
   // 3. Switch to Clipboard sidebar & drag BOTH clipboard image AND clipboard text onto canvas!
   document.querySelector('aside button:first-child').click();
@@ -440,6 +521,13 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
     boardItems.every(it => collageReq?.itemIds.includes(it.id) &&
       (it.kind !== "text" || collageReq.textCards[it.id]?.startsWith("iVBOR")));
 
+  emit("board-state-updated", { ...makeBoardDto(), saveFailed: true, loadFailed: true });
+  await tick(60);
+  if (!document.body.textContent.includes("已暂停自动保存") || document.body.textContent.includes("画板未保存"))
+    throw Error("Unreadable board should not offer a destructive retry");
+  emit("board-state-updated", makeBoardDto());
+  await tick(60);
+  if (document.body.textContent.includes("已暂停自动保存")) throw Error("Stale board warning");
   // 6. Viewport culling: push 48 spread-out items via board-state-updated and verify off-screen <img> are unloaded!
   const manyItems = [];
   for (let i = 0; i < 48; i++) {
@@ -533,6 +621,14 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   findBtn("设置").click();
   await tick(180);
   const settingsModalOpen = document.body.textContent.includes("默认目标语言");
+  findBtn("通用设置").click();
+  await tick(100);
+  const about = [...document.querySelectorAll("summary")].find(el => el.textContent.includes("关于与反馈"));
+  about.click();
+  const contactsStart = calls.length;
+  for (const button of about.parentElement.querySelectorAll('button[aria-label^="复制"]')) button.click();
+  await tick(80);
+  const feedbackCopied = calls.slice(contactsStart).filter(c => c.cmd === "copy_text").map(c => c.args.text);
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await tick(100);
   const settingsClosedOnEsc = !document.body.textContent.includes("默认目标语言");
@@ -571,19 +667,25 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   await tick(60);
   const topMenuClosedOutside = !document.querySelector('[role="menu"]');
 
-  // 10. Board inline click-to-rename persists via rename_board (B6)
-  document.querySelector('button[title="点击重命名画板"]').click();
+  // 10. Board switcher and rename
+  document.querySelector('button[title="切换画板 (Ctrl+K)"]').click();
   await tick(60);
-  const renameInput = document.querySelector('[role="banner"] input[type="text"]');
+  for(let k=0;k<10&&!document.querySelector('.boardLibrary button[title="重命名"]');k++)await tick(60)
+  const renameButton=document.querySelector('.boardLibrary button[title="重命名"]')
+  if(!renameButton)throw Error("board library: "+document.querySelector('.boardLibrary')?.innerText)
+  renameButton.click();
+  await tick(60);
+  const renameInput = document.querySelector('.boardLibrary form input');
   if (renameInput) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(renameInput, "设计灵感");
     renameInput.dispatchEvent(new Event("input", { bubbles: true }));
     await tick(30);
-    renameInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    renameInput.form.requestSubmit();
   }
   await tick(80);
-  const boardRenamed = calls.some((c) => c.cmd === "rename_board" && c.args.name === "设计灵感") && document.body.textContent.includes("设计灵感");
+  const boardRenamed = calls.some((c) => c.cmd === "board_library" && c.args.action==="rename" && c.args.name === "设计灵感") && document.body.textContent.includes("设计灵感");
 
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));await tick(60);
   // 11. Canvas right-click context menu closes cleanly on Esc AND on outside top-bar click (Bug 2)
   stageArea.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 500, clientY: 360 }));
   await tick(60);
@@ -645,12 +747,19 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   if (!toolbarCutout) throw Error("Missing board cutout");
   toolbarCutout.click();
   await tick(50);
+  for(let k=0;k<14&&!document.querySelector(".boardCutout .cut header");k++)await tick(60)
+  const editor=document.querySelector("dialog.boardCutout[open] .cut")
+  if(!editor||editor.querySelector('button[title="置顶"]'))throw Error("missing inline editor "+document.querySelector(".boardCutout")?.innerText)
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))
+  await tick(60)
+  if(document.querySelector(".boardCutout")||!calls.some(c=>c.cmd==="matting_close"))throw Error("session cleanup")
   viewItem.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:510,clientY:400}));
   await tick(50);
   const contextCutout=cutoutButtons().find(b=>b!==toolbarCutout);
   if (!contextCutout) throw Error("Missing menu cutout");
   contextCutout.click();
   await tick(50);
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));await tick(60);
   const cutouts=calls.filter(c=>c.cmd==="matting_board_item");
   const boardCutout=cutouts.length===2 && cutouts.every(c=>c.args.id===imported.id) && cutoutButtons().length===1;
   const autoFocused=Math.abs(parseFloat(viewItem.style.top)-36)<2 && !!viewItem.querySelector("img");
@@ -731,6 +840,100 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
   await scrollEnd();
   const clipped = rows().length < 50 && !!document.querySelector('[data-asset-row="c-499"]');
 
+  document.querySelector('button[title="整理画板"]').click()
+  await tick(150)
+  if(!document.querySelector(".boardLibrary.side .shelfOpen"))throw Error("organizer missing")
+  const destination=document.querySelector('[data-board-target="other"]')
+  destination.scrollIntoView({block:"nearest"})
+  const bounds=destination.getBoundingClientRect()
+  const coords={clientX:bounds.left+40,clientY:bounds.top+40,bubbles:true,ctrlKey:true,button:0}
+  const dragCard=document.querySelector("[data-board-item]")
+  dragCard.dispatchEvent(new PointerEvent("pointerdown",{...coords,clientX:500}))
+  window.dispatchEvent(new PointerEvent("pointermove",coords))
+  window.dispatchEvent(new PointerEvent("pointerup",coords))
+  await tick(140)
+  if(!calls.some(c=>c.cmd==="board_library"&&c.args.action==="copy"&&c.args.target==="other"&&c.args.ids.includes(dragCard.dataset.boardItem)))throw Error("ctrl drag transfer")
+
+  document.querySelector('button[title="整理画板"]').click()
+  await tick(80)
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",ctrlKey:true,cancelable:true}))
+  await tick(100)
+  if(!document.querySelector(".shelfBackdrop .shelfOpen"))throw Error("switcher missing")
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))
+  await tick(80)
+  boardItems=[imported]
+  emit("board-state-updated",makeBoardDto())
+  await tick(180)
+  const card=document.querySelector('[data-board-item="view-after-export"]')
+  card.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:510,clientY:400}))
+  await tick(80)
+  cutoutButtons().at(-1).click()
+  await tick(300)
+  const finish=document.querySelector('.cutFinish button[title="添加为新图"]')
+  if(!finish||finish.disabled)throw Error("no finish: "+document.querySelector(".boardCutout")?.innerText)
+  finish.click()
+  await tick(130)
+  if(document.querySelector(".boardCutout")||!document.querySelector('[data-board-item="inline-result"]')||!document.querySelector('[data-board-item="view-after-export"]'))throw Error("insert result "+document.querySelector(".boardCutout")?.innerText)
+  const clickBatch = async (name) => {
+    for(let retry=0; retry<20 && ![...document.querySelectorAll("button")].some(x=>x.textContent===name);retry++)await tick(25)
+    const b = [...document.querySelectorAll("button")].find(x=>x.textContent===name)
+    if(!b)throw Error("Missing "+name+" "+document.body.innerText.slice(-350).replaceAll(String.fromCharCode(10)," "))
+    b.click()
+  }
+  window.limitBoard=3
+  emit("board-state-updated",makeBoardDto())
+  await tick(150)
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"a",ctrlKey:true,bubbles:true}))
+  await tick(100)
+  await clickBatch("批量抠图")
+  await tick(120)
+  if(![...document.querySelectorAll(".boardCutout button")].find(x=>x.textContent==="开始抠图")?.disabled)throw Error("batch capacity")
+  await clickBatch("取消")
+  window.limitBoard=0
+  emit("board-state-updated",makeBoardDto())
+  await tick(180)
+  for(const cancel of [false,true]){
+    window.dispatchEvent(new KeyboardEvent("keydown",{key:"a",ctrlKey:true,bubbles:true}))
+    await tick(100)
+    await clickBatch("批量抠图")
+    await tick(120)
+    await clickBatch("开始抠图")
+    await tick(60)
+    if(cancel)await clickBatch("停止")
+    await tick(260)
+    const report=document.querySelector(".boardCutout")?.innerText||""
+    if(cancel ? !report.includes("已停止") : !report.includes("已添加 1 张")||!report.includes("sample failed"))throw Error("batch result "+report)
+    if(cancel){
+      if(!report.includes("剩余 2 张"))throw Error("incorrect pending count "+report)
+      await clickBatch("继续处理")
+      await tick(220)
+      if(!document.querySelector(".boardCutout")?.innerText.includes("已添加 3 张"))throw Error("resume")
+    }
+    await clickBatch("返回画板")
+    for(let k=0;k<20 && document.querySelector(".boardCutout");k++)await tick(25)
+    await tick(80)
+  }
+  if(calls.filter(c=>c.cmd==="matting_batch_item").length!==6||boardItems.length!==6) throw Error("batch count")
+  for (const yes of [false,true]){
+    window.confirmBoardClear=yes
+    document.querySelector('button[title="画板选项"]').click()
+    await tick(80)
+    await clickBatch("清空画板")
+    await tick(160)
+    if (yes && !document.querySelector('[data-board-item="post-clear"]'))throw Error("late clear erased new import")
+    if (boardItems.length!==(yes?1:6) || calls.filter(c=>c.cmd==="clear_board").length!==Number(yes)) throw Error("clear confirmation "+yes)
+  }
+  const local = new DataTransfer()
+  local.items.add(new File([new Uint8Array([1,2,3])],"lazy.png",{type:"image/png"}))
+  local.items.add(new File([""],"empty.txt",{type:"text/plain"}))
+  local.items.add(new File(["sample text"],"sample.txt",{type:"text/plain"}))
+  stageEl.dispatchEvent(new DragEvent("drop",{bubbles:true,cancelable:true,dataTransfer:local,clientX:440,clientY:255}))
+  for(let k=0;k<35 && !calls.some(c=>c.args?.text==="sample text");k++)await tick(30)
+  const media=calls.find(c=>c.args?.name==="lazy.png")
+  const note=calls.find(c=>c.args?.text==="sample text")
+  if(!media || media.args.base64Data!=="AQID" || !note || note.args.anchorX-media.args.anchorX!==384)throw Error("local file import")
+  await tick(80)
+  if(!document.body.innerText.includes("跳过 1 项"))throw Error("missing partial import report")
   parent.document.title = JSON.stringify({
     retainedAlpha, sliderOpen, sliderClosed, gradual, hintStillVisible, paged, clipped, boardCutout, autoFocused, restoredView, restoredBoard, traceResized,
     lightToolbar, trayCanvas, titleControls,
@@ -738,7 +941,7 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
     historySidebarOpen,
     histDropOk: !!histDropCall && typeof histDropCall.args.anchorX === "number",
     gifDropOk,
-    noCopyOnDrag,
+    cancelledSave, copyFailure, missingOriginal, originalRetried, noCopyOnDrag,
     clipDropOk: !!clipDropCall && typeof clipDropCall.args.anchorX === "number",
     textDropOk,
     webImgDropOk,
@@ -754,6 +957,7 @@ const findBtn = (txt) => [...document.querySelectorAll("button")].find((b) => b.
     crispScreenWidth,
     lodZoomOut2,
     settingsModalOpen,
+    feedbackCopied,
     settingsClosedOnEsc,
     quickTranslateOpen,
     quickTranslateClosed,
@@ -791,7 +995,7 @@ if(require.main !== module) { module.exports={entryCode,d}; } else try {
   fs.writeFileSync(
     path.join(d, "index.html"),
     '<meta charset="utf-8"><title>pending</title><style>' +
-      styles +
+      styles + fs.readFileSync(path.join(d,"test.css"),"utf8") +
       "body{margin:0;background:#1a1b1e}</style><div id=\"root\"></div><script src=\"test.js\"></script>",
   );
   fs.writeFileSync(
@@ -818,6 +1022,7 @@ if(require.main !== module) { module.exports={entryCode,d}; } else try {
   );
   assert.equal(run.status, 0, run.stderr);
   const raw = run.stdout.match(/<title>([\s\S]*?)<\/title>/)[1];
+  if(raw.startsWith("error"))console.error(raw);
   const result = JSON.parse(raw);
   console.log("Unified workspace E2E:", result);
   assert.equal(result.lightToolbar,true);
@@ -827,6 +1032,10 @@ if(require.main !== module) { module.exports={entryCode,d}; } else try {
   assert.equal(result.historySidebarOpen, true);
   assert.equal(result.histDropOk, true);
   assert.equal(result.gifDropOk, true);
+  assert.equal(result.cancelledSave, true);
+  assert.equal(result.copyFailure, true);
+  assert.equal(result.missingOriginal, true);
+  assert.equal(result.originalRetried, true);
   assert.equal(result.noCopyOnDrag, true);
   assert.equal(result.clipDropOk, true);
   assert.equal(result.textDropOk, true);
@@ -845,6 +1054,7 @@ if(require.main !== module) { module.exports={entryCode,d}; } else try {
   assert.equal(result.crispScreenWidth, true);
   assert.equal(result.lodZoomOut2, "low");
   assert.equal(result.settingsModalOpen, true);
+  assert.deepEqual(result.feedbackCopied, ["nexrey777@gmail.com", "1108882660"]);
   assert.equal(result.settingsClosedOnEsc, true);
   assert.equal(result.quickTranslateOpen, true);
   assert.equal(result.quickTranslateClosed, true);
